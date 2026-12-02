@@ -30,6 +30,17 @@ test("canonicalJson rejects undefined, bigint, unsafe integers, and negative zer
   assert.throws(() => canonicalJson(-0), CanonicalJsonError);
 });
 
+test("canonicalJson preserves high-precision finite binary64 round-trip values", () => {
+  const input = {
+    precision: 0.30000000000000004,
+    tiny: 5e-324,
+    minNormal: 2.2250738585072014e-308,
+  };
+  const canonical = canonicalJson(input);
+  assert.equal(canonical, "{\"minNormal\":2.2250738585072014e-308,\"precision\":0.30000000000000004,\"tiny\":5e-324}");
+  assert.deepEqual(parseCanonicalJson(canonical), input);
+});
+
 test("parseCanonicalJson rejects duplicates before canonical comparison", () => {
   assert.throws(
     () => parseCanonicalJson("{\"a\":1,\"a\":2}"),

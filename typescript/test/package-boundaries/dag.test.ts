@@ -84,3 +84,49 @@ test("module DAG checker detects cycles independent of the allow-list", () => {
     rmSync(fixture, { recursive: true, force: true });
   }
 });
+
+test("phase-0 portable module skeleton has positive controlplane composition coverage", () => {
+  const fixture = join(tmpdir(), `tenant-db-dag-phase0-positive-${process.pid}-${Date.now()}`);
+  try {
+    writeFixture(fixture, {
+      "core/index.ts": "export {};\n",
+      "sqlite/index.ts": "export {};\n",
+      "postgres/index.ts": "export {};\n",
+      "ownership/index.ts": "export {};\n",
+      "placement/index.ts": "export {};\n",
+      "transfer/index.ts": "export {};\n",
+      "routing/index.ts": "import {} from \"../placement/index.js\";\nexport {};\n",
+      "reconciler/index.ts": "export {};\n",
+      "controlplane/index.ts": "import {} from \"../sqlite/index.js\";\nimport {} from \"../postgres/index.js\";\nimport {} from \"../ownership/index.js\";\nimport {} from \"../placement/index.js\";\nimport {} from \"../transfer/index.js\";\nimport {} from \"../routing/index.js\";\nimport {} from \"../reconciler/index.js\";\nexport {};\n",
+    });
+    const result = runChecker(fixture);
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    assert.match(result.stdout, /module-dag: ok/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("phase-0 portable modules reject reverse control-plane and engine dependencies", () => {
+  const fixture = join(tmpdir(), `tenant-db-dag-phase0-negative-${process.pid}-${Date.now()}`);
+  try {
+    writeFixture(fixture, {
+      "core/index.ts": "export {};\n",
+      "sqlite/index.ts": "export {};\n",
+      "postgres/index.ts": "export {};\n",
+      "ownership/index.ts": "export {};\n",
+      "placement/index.ts": "import {} from \"../ownership/index.js\";\nexport {};\n",
+      "transfer/index.ts": "import {} from \"../postgres/index.js\";\nexport {};\n",
+      "routing/index.ts": "import {} from \"../ownership/index.js\";\nexport {};\n",
+      "reconciler/index.ts": "import {} from \"../sqlite/index.js\";\nexport {};\n",
+    });
+    const result = runChecker(fixture);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stdout, /placement must not depend on ownership/);
+    assert.match(result.stdout, /transfer must not depend on postgres/);
+    assert.match(result.stdout, /routing must not depend on ownership/);
+    assert.match(result.stdout, /reconciler must not depend on sqlite/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});

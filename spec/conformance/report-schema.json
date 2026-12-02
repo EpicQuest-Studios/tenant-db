@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://epicquest-studios.dev/tenant-db/conformance/report-schema.json",
+  "title": "tenant-db normalized core conformance report",
+  "description": "Version-1 normalized machine-readable report shared by language TCKs. Outcomes are sorted lexicographically by vectorId. The report contains no timings, local file paths, host/environment metadata, or other nondeterministic execution diagnostics.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "reportVersion",
+    "phase",
+    "status",
+    "vectorCount",
+    "passed",
+    "failed",
+    "skipped",
+    "outcomes"
+  ],
+  "properties": {
+    "reportVersion": {
+      "const": 1
+    },
+    "phase": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "enum": [
+        "pass",
+        "fail"
+      ]
+    },
+    "vectorCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "passed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "failed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "skipped": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "outcomes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "vectorId",
+          "status",
+          "operations"
+        ],
+        "properties": {
+          "vectorId": {
+            "type": "string",
+            "pattern": "^TDB-[A-Z0-9]+(?:-[A-Z0-9]+)+$"
+          },
+          "status": {
+            "enum": [
+              "pass",
+              "fail"
+            ]
+          },
+          "operations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "index",
+                "operation",
+                "status",
+                "actual",
+                "expected"
+              ],
+              "properties": {
+                "index": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "operation": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "status": {
+                  "enum": [
+                    "pass",
+                    "fail"
+                  ]
+                },
+                "actual": {
+                  "$ref": "#/$defs/result"
+                },
+                "expected": {
+                  "$ref": "#/$defs/result"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "result": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "value"
+          ],
+          "properties": {
+            "status": {
+              "const": "ok"
+            },
+            "value": true
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "error"
+          ],
+          "properties": {
+            "status": {
+              "const": "error"
+            },
+            "error": {
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": true
+            }
+          }
+        }
+      ]
+    }
+  }
+}

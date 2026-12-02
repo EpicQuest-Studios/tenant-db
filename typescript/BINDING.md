@@ -25,6 +25,12 @@ One npm package is published as `@epicquest-studios/tenant-db` with these canoni
 | `@epicquest-studios/tenant-db` | Backend-neutral core: identifiers, canonical JSON, timestamps, records, errors, invocation options, artifact envelope utilities, SPI/ports, runtime lifecycle types |
 | `@epicquest-studios/tenant-db/sqlite` | SQLite backend adapter, execution topology, lifecycle implementation, SQLite reconciliation executor |
 | `@epicquest-studios/tenant-db/postgres` | PostgreSQL backend adapter, QUERY/SCHEMA execution, lifecycle guard, PostgreSQL reconciliation executor |
+| `@epicquest-studios/tenant-db/ownership` | Ownership/fencing contracts-only module boundary in Phase 0 |
+| `@epicquest-studios/tenant-db/placement` | Placement namespace/resolution contracts-only module boundary in Phase 0 |
+| `@epicquest-studios/tenant-db/transfer` | Artifact transfer/staging contracts-only module boundary in Phase 0 |
+| `@epicquest-studios/tenant-db/routing` | Routing/forwarding contracts-only module boundary in Phase 0 |
+| `@epicquest-studios/tenant-db/reconciler` | schema-reconciler integration contracts-only module boundary in Phase 0 |
+| `@epicquest-studios/tenant-db/controlplane` | Control-plane composition contracts-only module boundary in Phase 0 |
 | `@epicquest-studios/tenant-db/testing` | Shared-vector TCK runner, deterministic barriers/gates, fake clock, failure injection, fixture utilities |
 | `@epicquest-studios/tenant-db/adapters/*` | Optional deployment/transport/replication adapters only when introduced; never required by embedded use |
 
@@ -43,17 +49,17 @@ The implemented core files and public names are:
 | `core/errors.ts` | `ERROR_CODES`, `ErrorCode`, `TenantDbError`, `TenantDbErrorWire`, `serializeTenantDbError`, `deserializeTenantDbError`, `tenantDbErrorToWireJson` |
 | `core/call-options.ts` | `CallOptions`, `OperationDeadline`, `assertOperationCanStart`, `throwIfCancelled`, `checkInvocation`, `PageRequest`, `Page`, `normalizePageRequest` |
 | `core/tdba1.ts` | `encodeTdba1Envelope`, `decodeTdba1Envelope`, `encodeTdba1EnvelopeStream`, `decodeTdba1EnvelopeStreamToStaging`, `canonicalTdba1HeaderJson`, `tdba1ManifestSha256` |
-| `core/tdbtar1.ts` | `buildTdbtar1Archive`, `validateTdbtar1Archive`, `validateTdbtar1EntryName`, `TDBTAR1_*` constants |
+| `core/tdbtar1.ts` | `buildTdbtar1Stream`, `validateTdbtar1Stream`, small-buffer conveniences `buildTdbtar1Archive`/`validateTdbtar1Archive`, `validateTdbtar1EntryName`, `TDBTAR1_*` constants |
 | `core/ports.ts` | `TenantDirectory`, `OwnershipStore`, `InstanceDirectory`, `PlacementResolver`, `Router`, `ForwardingAdapter`, `TransferTransport`, `StorageAdapter`, `StorageFence`, `ReplicationAdapter`, `KeyProvider`, `AuditSink`, observability and lifecycle ports |
 
-The `sqlite` and `postgres` subpaths are intentionally stubs in Phase 0 so packaging, dependency direction, and consumer import shape stabilize before engine implementation.
+The `sqlite`, `postgres`, `ownership`, `placement`, `transfer`, `routing`, `reconciler`, and `controlplane` subpaths are intentionally contracts-only stubs in Phase 0 so packaging, dependency direction, and consumer import shape stabilize before engine/control-plane implementation. Their placeholder modules contain no runtime engine, deployment, or control-plane behavior.
 
 ## 2. Type representation rules
 
 | Specification concept | TypeScript representation |
 |---|---|
 | Signed int64 (`ownerEpoch`, `recordVersion`, byte counts, schema versions, generations, sequences) | `bigint` internally; canonical JSON decimal string without leading zeroes |
-| Duration | `bigint` integer milliseconds (`DurationMilliseconds`) |
+| Duration | `bigint` signed integer nanoseconds (`DurationNanoseconds`) for canonical record fields |
 | UTC timestamp | branded canonical string `UtcTimestamp` in exact `YYYY-MM-DDTHH:MM:SS.sssZ` form |
 | `TenantId`, `TenantKey`, `DatabaseId`, `SchemaFingerprint` | branded strings plus runtime parsers |
 | `VirtualShardId`, `PhysicalShardIndex` | branded integers (`number`; exact because bounds are below 2^53) |
@@ -75,7 +81,7 @@ Internal APIs use `bigint`. Wire/control-plane JSON uses decimal strings. Valida
 
 ### 2.3 Duration rules
 
-Durations are integer millisecond `bigint` values. Public option names that are not canonical record fields carry the unit suffix `Ms` (for example `deadlineMs`) to prevent ambiguity. Canonical record field names remain the exact specification names.
+Canonical record durations are signed integer nanosecond `bigint` values (`DurationNanoseconds`), matching Go `time.Duration` precision and the shared wire contract. For example, a 24-hour `RetentionPolicy` duration serializes as `"86400000000000"`. Public option names that are not canonical record fields may remain millisecond conveniences only when they carry the explicit unit suffix `Ms` (for example `deadlineMs`); those conveniences are never canonical record duration fields and MUST NOT alter record wire bytes. Canonical record field names remain the exact specification names.
 
 ## 3. Canonical control-plane JSON
 
@@ -86,7 +92,7 @@ The binding implements canonical control-plane JSON as follows:
 3. Duplicate object keys rejected during parsing, including nested objects.
 4. Optional members omitted; `undefined` is not a JSON value.
 5. Signed int64 values are canonical decimal strings.
-6. JSON numbers are finite IEEE-754 binary64 values. Integer-valued numbers outside the exact safe-integer range are rejected because JSON parsing would silently change them. Fields whose specification type is an unsigned shard ID or bounded count must additionally satisfy their semantic integer range. Signed int64 fields never use JSON numbers; they always use decimal strings.
+6. Generic JSON numbers are finite IEEE-754 binary64 values in both TypeScript and Go; TypeScript represents them as JavaScript `number`. Integer-valued numbers outside the exact safe-integer range are rejected because JSON parsing would silently change them. Fields whose specification type is an unsigned shard ID or bounded count must additionally satisfy their semantic integer range. Signed int64 fields never use JSON numbers; they always use decimal strings.
 7. String escaping is the shortest RFC 8259 form used by ECMAScript `JSON.stringify`: quotation mark and reverse solidus are escaped; backspace, tab, line feed, form feed, and carriage return use their short escapes; other control characters use lowercase `\u00xx`; all other Unicode scalar characters are emitted directly as UTF-8. `/` is never escaped.
 8. Numbers serialize using the exact decimal lexical form specified for ECMAScript `Number::toString`/`JSON.stringify`, with no `-0`. Go must implement the same shortest-round-trip digit selection and decimal/exponent presentation rules rather than its default `%g` presentation when forms differ.
 9. Unknown fields in version-1 control-plane records are rejected rather than ignored.
@@ -140,7 +146,7 @@ interface CallOptions {
 
 - `signal` is the TypeScript cancellation token.
 - `deadlineMs` is an operation-enforced relative timeout in integer milliseconds. It is not merely a caller-side `Promise.race` timeout.
-- `operationId` and `traceId` are correlation metadata only; they never replace idempotency keys or durable operation IDs.
+- `operationId` is lowercase canonical UUIDv7 text when present. `operationId` and `traceId` are correlation metadata only; they never replace idempotency keys or durable operation IDs.
 
 Required behavior:
 
@@ -283,7 +289,7 @@ Tenant identity is explicit first. `AsyncLocalStorage` may provide ergonomics bu
 
 `TransferTransport` accepts and returns `AsyncIterable<Uint8Array>`. Implementations must stream bounded chunks and must not require whole-artifact memory materialization. Publication is atomic at the transport boundary: temporary unique staging object/stream first, independent verification second, conditional/atomic publication third, catalog transition last.
 
-`encodeTdba1EnvelopeStream` assumes the manifest was constructed after plaintext staging measurement, as required by SPEC.md §5.5. Bytes yielded by an encoder stream are staging bytes until iteration completes successfully. `decodeTdba1EnvelopeStreamToStaging` writes plaintext only to a caller-supplied staging sink; `commit()` is called only after trailing GCM tag, compression stream, payload length, and cleartext digest validation all pass. On failure `abort()` is invoked and staged plaintext must be discarded.
+`tdba1` canonical headers are bounded at 16 MiB (`TDBA1_MAX_HEADER_BYTES`) in both one-shot and streaming producers/consumers. `encodeTdba1EnvelopeStream` assumes the manifest was constructed after plaintext staging measurement, as required by SPEC.md §5.5. Bytes yielded by an encoder stream are staging bytes until iteration completes successfully. `decodeTdba1EnvelopeStreamToStaging` writes plaintext only to a caller-supplied staging sink; `commit()` is called only after trailing GCM tag, compression stream, payload length, and cleartext digest validation all pass. On failure `abort()` is invoked and staged plaintext must be discarded.
 
 ### 10.2 Keys
 
@@ -313,11 +319,12 @@ npm run typecheck
 npm run build
 npm test
 npm run check:boundaries
+npm run bench
 node ../scripts/check-module-dag.mjs
 ```
 
 ## 13. Shared conformance consumption
 
-`@epicquest-studios/tenant-db/testing` reads vector files from `spec/conformance/vectors/**/*.json`. Vector applicability is selected only by the explicit matrix fields (`phase`, `capability`, `mode`, `backend`, `deploymentProfile`, `languages`); implementations must not infer applicability from file location alone. Outcomes are machine-readable stable objects. Skips are permitted only when the vector's applicability matrix does not select the implementation or an explicitly declared backend capability is absent, and skips must be reported.
+`@epicquest-studios/tenant-db/testing` reads vector files from `spec/conformance/vectors/**/*.json`. Vector applicability is selected only by the explicit matrix fields (`phase`, `capability`, `mode`, `backend`, `deploymentProfile`, `languages`); implementations must not infer applicability from file location alone. Outcomes are machine-readable stable objects conforming to `spec/conformance/report-schema.json`: exactly `reportVersion`, `phase`, `status`, `vectorCount`, `passed`, `failed`, `skipped`, and `outcomes`; outcome arrays are sorted lexicographically by `vectorId`; operation entries contain only `index`, `operation`, `status`, `actual`, and `expected`; no timing, local file-path, host, or environment fields are emitted. The TypeScript emitter writes canonical JSON bytes. Skips are permitted only when the vector's applicability matrix does not select the implementation or an explicitly declared backend capability is absent, and skips are represented by the aggregate `skipped` count in the normalized core report.
 
 Conformance concurrency uses `DeterministicBarrier`, `DeterministicGate`, `FakeClock`, and `FailureInjector`. Real-time sleeps, random ordering, hidden wall-clock dependence, and uncontrolled failure injection are nonconforming test behavior.

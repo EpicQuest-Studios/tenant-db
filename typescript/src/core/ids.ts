@@ -109,7 +109,7 @@ export function validateShardNamespaceParameters(parameters: ShardNamespaceParam
   return parameters;
 }
 
-export function parseVirtualShardId(value: unknown, virtualShardCount = 4096): VirtualShardId {
+export function parseVirtualShardId(value: unknown, virtualShardCount = 1024): VirtualShardId {
   validateShardNamespaceParameters({ virtualShardCount, queryPhysicalShardGroupSize: 1 });
   if (!Number.isInteger(value) || (value as number) < 0 || (value as number) >= virtualShardCount) {
     throw new IdentifierValidationError(`VirtualShardId must be an integer in [0,${virtualShardCount})`);

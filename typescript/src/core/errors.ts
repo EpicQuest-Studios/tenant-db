@@ -236,6 +236,9 @@ export function deserializeTenantDbError(document: unknown): TenantDbError {
 
   let cause: TenantDbError | undefined;
   if (document.cause !== undefined) {
+    if (!isPlainObject(document.cause)) {
+      throw new ErrorWireValidationError("cause must be a nested TenantDbError object; array-form causes are forbidden");
+    }
     cause = deserializeTenantDbError(document.cause);
   }
 

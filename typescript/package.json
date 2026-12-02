@@ -20,6 +20,30 @@
       "types": "./dist/postgres/index.d.ts",
       "import": "./dist/postgres/index.js"
     },
+    "./ownership": {
+      "types": "./dist/ownership/index.d.ts",
+      "import": "./dist/ownership/index.js"
+    },
+    "./placement": {
+      "types": "./dist/placement/index.d.ts",
+      "import": "./dist/placement/index.js"
+    },
+    "./transfer": {
+      "types": "./dist/transfer/index.d.ts",
+      "import": "./dist/transfer/index.js"
+    },
+    "./routing": {
+      "types": "./dist/routing/index.d.ts",
+      "import": "./dist/routing/index.js"
+    },
+    "./reconciler": {
+      "types": "./dist/reconciler/index.d.ts",
+      "import": "./dist/reconciler/index.js"
+    },
+    "./controlplane": {
+      "types": "./dist/controlplane/index.d.ts",
+      "import": "./dist/controlplane/index.js"
+    },
     "./testing": {
       "types": "./dist/testing/index.d.ts",
       "import": "./dist/testing/index.js"
@@ -30,6 +54,12 @@
     "dist/core",
     "dist/sqlite",
     "dist/postgres",
+    "dist/ownership",
+    "dist/placement",
+    "dist/transfer",
+    "dist/routing",
+    "dist/reconciler",
+    "dist/controlplane",
     "dist/testing",
     "BINDING.md"
   ],
@@ -37,7 +67,8 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && tsc -p tsconfig.test.json && node --test '.test-dist/test/**/*.test.js'",
-    "check:boundaries": "node ../scripts/check-module-dag.mjs"
+    "check:boundaries": "node ../scripts/check-module-dag.mjs",
+    "bench": "npm run build && node benchmarks/core-bench.ts"
   },
   "devDependencies": {
     "@types/node": "26.6.6",

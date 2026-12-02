@@ -1,5 +1,6 @@
 import { canonicalJson, parseCanonicalJson, type JsonObject, type JsonValue } from "./canonical-json.js";
 import {
+  isPowerOfTwo,
   parseDatabaseId,
   parseSchemaFingerprint,
   parseTenantId,
@@ -276,8 +277,8 @@ export type AuditOutcome = (typeof AUDIT_OUTCOMES)[number];
 export const AUDIT_PRIVACY_CLASSES = ["public-operational", "control-plane-confidential", "privileged"] as const;
 export type AuditPrivacyClass = (typeof AUDIT_PRIVACY_CLASSES)[number];
 
-/** Durations are signed int64 milliseconds in the TypeScript binding. */
-export type DurationMilliseconds = bigint;
+/** Canonical record durations are signed int64 nanoseconds in the TypeScript binding. */
+export type DurationNanoseconds = bigint;
 
 export interface TenantRecord {
   readonly tenantId?: TenantId;
@@ -322,13 +323,13 @@ export interface LifecycleOperationRecord {
 
 export interface RetentionPolicy {
   readonly retentionClass: string;
-  readonly movementArtifactRetention: DurationMilliseconds;
-  readonly quarantineRetention: DurationMilliseconds;
-  readonly backupRetention: DurationMilliseconds;
-  readonly archiveRetention: DurationMilliseconds;
-  readonly exportRetention: DurationMilliseconds;
-  readonly downloadGrantTtl: DurationMilliseconds;
-  readonly privacyTombstoneRetention: DurationMilliseconds;
+  readonly movementArtifactRetention: DurationNanoseconds;
+  readonly quarantineRetention: DurationNanoseconds;
+  readonly backupRetention: DurationNanoseconds;
+  readonly archiveRetention: DurationNanoseconds;
+  readonly exportRetention: DurationNanoseconds;
+  readonly downloadGrantTtl: DurationNanoseconds;
+  readonly privacyTombstoneRetention: DurationNanoseconds;
   readonly requireExplicitProductionReview: boolean;
   readonly recordVersion: bigint;
 }
@@ -869,7 +870,14 @@ function serializeField(spec: FieldSpec, value: unknown, recordType: string, fie
   }
 }
 
-function createRecordCodec<T>(recordType: string, fields: RecordFields, requiredFields: readonly string[]): RecordCodec<T> {
+type RecordPostValidator<T> = (record: T) => void;
+
+function createRecordCodec<T>(
+  recordType: string,
+  fields: RecordFields,
+  requiredFields: readonly string[],
+  postValidate?: RecordPostValidator<T>,
+): RecordCodec<T> {
   const fieldNames = Object.keys(fields);
   for (const required of requiredFields) {
     if (!(required in fields)) {
@@ -901,6 +909,7 @@ function createRecordCodec<T>(recordType: string, fields: RecordFields, required
           result[field] = serializeField(spec, value, recordType, field);
         }
       }
+      postValidate?.(record);
       return result;
     },
     deserialize(document: unknown): T {
@@ -924,7 +933,9 @@ function createRecordCodec<T>(recordType: string, fields: RecordFields, required
           result[field] = deserializeField(spec, value, recordType, field);
         }
       }
-      return result as T;
+      const typedResult = result as T;
+      postValidate?.(typedResult);
+      return typedResult;
     },
   };
 }
@@ -946,6 +957,33 @@ const tenantKeyField: FieldSpec = { type: "tenantKey" };
 const databaseIdField: FieldSpec = { type: "databaseId" };
 const uuidV7Field: FieldSpec = { type: "uuidv7" };
 const schemaFingerprintField: FieldSpec = { type: "schemaFingerprint" };
+
+function validateTenantRecordCrossFields(record: TenantRecord): void {
+  if (record.isolation === "sqlite-database" && record.databaseId === undefined) {
+    throw new RecordValidationError("TenantRecord", "missing-field", "databaseId is required for sqlite-database", "databaseId");
+  }
+  if (record.isolation !== "sqlite-database" && record.databaseId !== undefined) {
+    throw new RecordValidationError("TenantRecord", "invalid-field-value", "databaseId is forbidden unless isolation is sqlite-database", "databaseId");
+  }
+  if (record.isolation === "sqlite-query" && record.physicalShardIndex === undefined) {
+    throw new RecordValidationError("TenantRecord", "missing-field", "physicalShardIndex is required for sqlite-query", "physicalShardIndex");
+  }
+  if (record.isolation !== "sqlite-query" && record.physicalShardIndex !== undefined) {
+    throw new RecordValidationError("TenantRecord", "invalid-field-value", "physicalShardIndex is forbidden unless isolation is sqlite-query", "physicalShardIndex");
+  }
+  if (record.isolation !== "postgres-schema" && record.schemaName !== undefined) {
+    throw new RecordValidationError("TenantRecord", "invalid-field-value", "schemaName is forbidden unless isolation is postgres-schema", "schemaName");
+  }
+}
+
+function validatePlacementNamespaceCrossFields(record: PlacementNamespace): void {
+  if (!isPowerOfTwo(record.virtualShardCount)) {
+    throw new RecordValidationError("PlacementNamespace", "invalid-field-value", "virtualShardCount must be a power of two in [256,4096]", "virtualShardCount");
+  }
+  if (!isPowerOfTwo(record.queryPhysicalShardGroupSize)) {
+    throw new RecordValidationError("PlacementNamespace", "invalid-field-value", "queryPhysicalShardGroupSize must be a power of two in [1,64]", "queryPhysicalShardGroupSize");
+  }
+}
 
 export const tenantRecordCodec = createRecordCodec<TenantRecord>(
   "TenantRecord",
@@ -969,6 +1007,7 @@ export const tenantRecordCodec = createRecordCodec<TenantRecord>(
     recordVersion: bigintField,
   },
   ["tenantKey", "isolation", "state", "lifecycleGeneration", "createdAt", "updatedAt", "recordVersion"],
+  validateTenantRecordCrossFields,
 );
 
 export const lifecycleOperationRecordCodec = createRecordCodec<LifecycleOperationRecord>(
@@ -1190,6 +1229,7 @@ export const placementNamespaceCodec = createRecordCodec<PlacementNamespace>(
     recordVersion: bigintField,
   },
   ["namespaceId", "virtualShardCount", "queryPhysicalShardGroupSize", "hashAlgorithm", "hashVersion", "state", "createdAt", "recordVersion"],
+  validatePlacementNamespaceCrossFields,
 );
 
 export const physicalShardRecordCodec = createRecordCodec<PhysicalShardRecord>(

@@ -718,5 +718,308 @@
         }
       ]
     }
+  },
+  {
+    "id": "TDB-CORE0-SER-012",
+    "specRef": "SPEC.md §§2.2,5.3",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "canonical-duration-serialization",
+    "operations": [
+      {
+        "op": "validate-record",
+        "recordType": "RetentionPolicy",
+        "document": {
+          "retentionClass": "standard",
+          "movementArtifactRetention": "86400000000000",
+          "quarantineRetention": "0",
+          "backupRetention": "9223372036854775807",
+          "archiveRetention": "-9223372036854775808",
+          "exportRetention": "1",
+          "downloadGrantTtl": "86400000000000",
+          "privacyTombstoneRetention": "0",
+          "requireExplicitProductionReview": true,
+          "recordVersion": "1"
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "retentionClass": "standard",
+              "movementArtifactRetention": "86400000000000",
+              "quarantineRetention": "0",
+              "backupRetention": "9223372036854775807",
+              "archiveRetention": "-9223372036854775808",
+              "exportRetention": "1",
+              "downloadGrantTtl": "86400000000000",
+              "privacyTombstoneRetention": "0",
+              "requireExplicitProductionReview": true,
+              "recordVersion": "1"
+            },
+            "canonical": "{\"archiveRetention\":\"-9223372036854775808\",\"backupRetention\":\"9223372036854775807\",\"downloadGrantTtl\":\"86400000000000\",\"exportRetention\":\"1\",\"movementArtifactRetention\":\"86400000000000\",\"privacyTombstoneRetention\":\"0\",\"quarantineRetention\":\"0\",\"recordVersion\":\"1\",\"requireExplicitProductionReview\":true,\"retentionClass\":\"standard\"}"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-SER-013",
+    "specRef": "SPEC.md §2.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "canonical-json-binary64-numbers",
+    "operations": [
+      {
+        "op": "canonicalize-json",
+        "input": {
+          "precision": 0.30000000000000004,
+          "tiny": 5e-324,
+          "minNormal": 2.2250738585072014e-308
+        }
+      },
+      {
+        "op": "parse-canonical-json",
+        "text": "{\"minNormal\":2.2250738585072014e-308,\"precision\":0.30000000000000004,\"tiny\":5e-324}"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "json": "{\"minNormal\":2.2250738585072014e-308,\"precision\":0.30000000000000004,\"tiny\":5e-324}"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "value": {
+              "precision": 0.30000000000000004,
+              "tiny": 5e-324,
+              "minNormal": 2.2250738585072014e-308
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-SER-014",
+    "specRef": "SPEC.md §§2.2,5.1",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "tenant-record-cross-field-validation",
+    "operations": [
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "postgres-query",
+          "state": "active",
+          "namespaceId": "default",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "shardId": 713,
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-database",
+          "state": "active",
+          "namespaceId": "default",
+          "shardId": 713,
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-query",
+          "state": "active",
+          "namespaceId": "default",
+          "shardId": 713,
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "postgres-schema",
+          "state": "active",
+          "namespaceId": "default",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "shardId": 713,
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1",
+          "schemaName": "tenant_schema"
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "missing-field"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "missing-field"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-SER-015",
+    "specRef": "SPEC.md §§2.2,5.8",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "placement-namespace-validation",
+    "operations": [
+      {
+        "op": "validate-record",
+        "recordType": "PlacementNamespace",
+        "document": {
+          "namespaceId": "default",
+          "virtualShardCount": 1024,
+          "queryPhysicalShardGroupSize": 16,
+          "hashAlgorithm": "sha256-first8be-mod-v",
+          "hashVersion": 1,
+          "state": "active",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "PlacementNamespace",
+        "document": {
+          "namespaceId": "default",
+          "virtualShardCount": 768,
+          "queryPhysicalShardGroupSize": 16,
+          "hashAlgorithm": "sha256-first8be-mod-v",
+          "hashVersion": 1,
+          "state": "active",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "PlacementNamespace",
+        "document": {
+          "namespaceId": "default",
+          "virtualShardCount": 1024,
+          "queryPhysicalShardGroupSize": 3,
+          "hashAlgorithm": "sha256-first8be-mod-v",
+          "hashVersion": 1,
+          "state": "active",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "namespaceId": "default",
+              "virtualShardCount": 1024,
+              "queryPhysicalShardGroupSize": 16,
+              "hashAlgorithm": "sha256-first8be-mod-v",
+              "hashVersion": 1,
+              "state": "active",
+              "createdAt": "2026-01-02T03:04:05.006Z",
+              "recordVersion": "1"
+            },
+            "canonical": "{\"createdAt\":\"2026-01-02T03:04:05.006Z\",\"hashAlgorithm\":\"sha256-first8be-mod-v\",\"hashVersion\":1,\"namespaceId\":\"default\",\"queryPhysicalShardGroupSize\":16,\"recordVersion\":\"1\",\"state\":\"active\",\"virtualShardCount\":1024}"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        }
+      ]
+    }
   }
 ]

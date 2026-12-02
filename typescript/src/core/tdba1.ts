@@ -17,12 +17,23 @@ export const TDBA1_GCM_TAG_LENGTH = 16;
 export const TDBA1_AES256_KEY_LENGTH = 32;
 export const TDBA1_GCM_NONCE_LENGTH = 12;
 export const TDBA1_MAX_ENCRYPTED_PAYLOAD_BYTES = 34359738368n;
+export const TDBA1_MAX_HEADER_BYTES = 16 * 1024 * 1024;
 
 export interface Tdba1EncryptionMaterial {
   /** Raw 256-bit AES-GCM data key. Callers must protect it and never log it. */
   readonly dataKey: Uint8Array;
   /** The exact 96-bit nonce whose base64url form is present in the manifest header. */
   readonly nonce: Uint8Array;
+}
+
+export interface Tdba1CodecOptions {
+  readonly encryptionMaterial?: Tdba1EncryptionMaterial;
+  /**
+   * Internal conformance-test seam for lowering the encrypted-payload cap.
+   * It may only lower the normative 32 GiB cap and is never a policy override
+   * for production artifact writers.
+   */
+  readonly maxEncryptedPayloadBytes?: bigint;
 }
 
 export interface EncodedTdba1Envelope {
@@ -49,6 +60,20 @@ function artifactError(code: "ARTIFACT_CORRUPT" | "ARTIFACT_FORMAT_UNSUPPORTED" 
     retryable: false,
     message,
   });
+}
+
+function encryptedPayloadCap(options: Tdba1CodecOptions, op: string): bigint {
+  const cap = options.maxEncryptedPayloadBytes ?? TDBA1_MAX_ENCRYPTED_PAYLOAD_BYTES;
+  if (typeof cap !== "bigint" || cap < BigInt(TDBA1_GCM_TAG_LENGTH) || cap > TDBA1_MAX_ENCRYPTED_PAYLOAD_BYTES) {
+    throw artifactError("ARTIFACT_FORMAT_UNSUPPORTED", op, "maxEncryptedPayloadBytes test seam must be a bigint in [16,32 GiB]");
+  }
+  return cap;
+}
+
+function assertEncryptedPayloadWithinCap(ciphertextByteLength: bigint, cap: bigint, op: string): void {
+  if (ciphertextByteLength + BigInt(TDBA1_GCM_TAG_LENGTH) > cap) {
+    throw artifactError("ARTIFACT_FORMAT_UNSUPPORTED", op, "ciphertext plus 16-byte GCM tag exceeds the 32 GiB tdba1 v1 limit");
+  }
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -103,9 +128,6 @@ export function validateTdba1Header(header: TenantArtifactManifestHeader): Tenan
     validateArtifactEncryption(header.encryption);
     if (header.payloadSha256 !== undefined) {
       throw artifactError("ARTIFACT_FORMAT_UNSUPPORTED", "tdba1.validateHeader", "encrypted artifact headers must omit payloadSha256");
-    }
-    if (header.payloadByteLength > TDBA1_MAX_ENCRYPTED_PAYLOAD_BYTES) {
-      throw artifactError("ARTIFACT_FORMAT_UNSUPPORTED", "tdba1.validateHeader", "encrypted payloadByteLength exceeds the 32 GiB tdba1 v1 limit");
     }
   } else if (header.payloadSha256 === undefined) {
     throw artifactError("ARTIFACT_FORMAT_UNSUPPORTED", "tdba1.validateHeader", "unencrypted artifact headers must include payloadSha256");
@@ -167,10 +189,165 @@ function sha256Bytes(value: Uint8Array): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
+export type ZstdFrameBlockType = "raw" | "rle" | "compressed";
+
+type ZstdScannerState = "magic" | "descriptor" | "frameHeader" | "blockHeader" | "blockContent" | "checksum" | "done";
+
+/**
+ * Incremental structural scanner for exactly one zstd data frame. It does not decode
+ * entropy-coded block contents; Node's zstd decoder does that after/while this scanner
+ * proves frame completeness, block layout, and absence of trailing bytes.
+ */
+class StrictZstdFrameScanner {
+  private state: ZstdScannerState = "magic";
+  private readonly smallBuffer = new Uint8Array(18);
+  private smallLength = 0;
+  private smallNeeded = 4;
+  private remainingBlockContent = 0;
+  private lastBlock = false;
+  private contentChecksum = false;
+  readonly blockTypes: ZstdFrameBlockType[] = [];
+
+  feed(chunk: Uint8Array): void {
+    let offset = 0;
+    while (offset < chunk.length) {
+      if (this.state === "done") {
+        throw artifactError("ARTIFACT_CORRUPT", "tdba1.zstd", "zstd payload has trailing bytes after its single data frame");
+      }
+      if (this.state === "blockContent") {
+        const count = Math.min(this.remainingBlockContent, chunk.length - offset);
+        this.remainingBlockContent -= count;
+        offset += count;
+        if (this.remainingBlockContent === 0) {
+          this.finishBlock();
+        }
+        continue;
+      }
+
+      const count = Math.min(this.smallNeeded - this.smallLength, chunk.length - offset);
+      this.smallBuffer.set(chunk.slice(offset, offset + count), this.smallLength);
+      this.smallLength += count;
+      offset += count;
+      if (this.smallLength === this.smallNeeded) {
+        this.processSmallInput();
+      }
+    }
+  }
+
+  finish(): void {
+    if (this.state !== "done") {
+      throw artifactError("ARTIFACT_CORRUPT", "tdba1.zstd", "zstd payload is truncated before the end of its single data frame");
+    }
+  }
+
+  private resetSmallInput(state: ZstdScannerState, needed: number): void {
+    this.state = state;
+    this.smallLength = 0;
+    this.smallNeeded = needed;
+  }
+
+  private processSmallInput(): void {
+    switch (this.state) {
+      case "magic": {
+        if (this.smallBuffer[0] !== 0x28 || this.smallBuffer[1] !== 0xb5 || this.smallBuffer[2] !== 0x2f || this.smallBuffer[3] !== 0xfd) {
+          throw artifactError("ARTIFACT_CORRUPT", "tdba1.zstd", "zstd payload does not start with the zstd data-frame magic number");
+        }
+        this.resetSmallInput("descriptor", 1);
+        return;
+      }
+      case "descriptor": {
+        const descriptor = this.smallBuffer[0] ?? 0;
+        if ((descriptor & 0x08) !== 0) {
+          throw artifactError("ARTIFACT_CORRUPT", "tdba1.zstd", "zstd frame header reserved bit is nonzero");
+        }
+        const frameContentSizeFlag = descriptor >>> 6;
+        const singleSegment = (descriptor & 0x20) !== 0;
+        this.contentChecksum = (descriptor & 0x04) !== 0;
+        const dictionaryIdFlag = descriptor & 0x03;
+        const dictionaryIdLength = dictionaryIdFlag === 0 ? 0 : dictionaryIdFlag === 1 ? 1 : dictionaryIdFlag === 2 ? 2 : 4;
+        const frameContentSizeLength = frameContentSizeFlag === 0
+          ? (singleSegment ? 1 : 0)
+          : frameContentSizeFlag === 1
+            ? 2
+            : frameContentSizeFlag === 2
+              ? 4
+              : 8;
+        const windowDescriptorLength = singleSegment ? 0 : 1;
+        const remainingHeaderLength = windowDescriptorLength + dictionaryIdLength + frameContentSizeLength;
+        if (remainingHeaderLength === 0) {
+          this.resetSmallInput("blockHeader", 3);
+        } else {
+          this.resetSmallInput("frameHeader", remainingHeaderLength);
+        }
+        return;
+      }
+      case "frameHeader":
+        this.resetSmallInput("blockHeader", 3);
+        return;
+      case "blockHeader": {
+        const blockHeader = (this.smallBuffer[0] ?? 0) | ((this.smallBuffer[1] ?? 0) << 8) | ((this.smallBuffer[2] ?? 0) << 16);
+        this.lastBlock = (blockHeader & 1) !== 0;
+        const blockType = (blockHeader >>> 1) & 0x03;
+        const blockSize = blockHeader >>> 3;
+        if (blockType === 3) {
+          throw artifactError("ARTIFACT_CORRUPT", "tdba1.zstd", "zstd block type is reserved");
+        }
+        this.blockTypes.push(blockType === 0 ? "raw" : blockType === 1 ? "rle" : "compressed");
+        this.remainingBlockContent = blockType === 1 ? 1 : blockSize;
+        this.smallLength = 0;
+        this.smallNeeded = 3;
+        if (this.remainingBlockContent === 0) {
+          this.finishBlock();
+        } else {
+          this.state = "blockContent";
+        }
+        return;
+      }
+      case "checksum":
+        this.state = "done";
+        return;
+      default:
+        throw new TypeError("invalid strict zstd scanner state");
+    }
+  }
+
+  private finishBlock(): void {
+    if (!this.lastBlock) {
+      this.resetSmallInput("blockHeader", 3);
+      return;
+    }
+    if (this.contentChecksum) {
+      this.resetSmallInput("checksum", 4);
+    } else {
+      this.state = "done";
+    }
+  }
+}
+
+export function inspectZstdFrameBlockTypes(frame: Uint8Array): readonly ZstdFrameBlockType[] {
+  const scanner = new StrictZstdFrameScanner();
+  scanner.feed(frame);
+  scanner.finish();
+  return scanner.blockTypes;
+}
+
+function validateSingleZstdFrame(frame: Uint8Array): void {
+  inspectZstdFrameBlockTypes(frame);
+}
+
+async function* strictZstdFrameChunks(input: AsyncIterable<Uint8Array>): AsyncIterable<Uint8Array> {
+  const scanner = new StrictZstdFrameScanner();
+  for await (const chunk of input) {
+    scanner.feed(chunk);
+    yield chunk;
+  }
+  scanner.finish();
+}
+
 export function encodeTdba1Envelope(
   header: TenantArtifactManifestHeader,
   payload: Uint8Array,
-  options: { readonly encryptionMaterial?: Tdba1EncryptionMaterial } = {},
+  options: Tdba1CodecOptions = {},
 ): EncodedTdba1Envelope {
   validateTdba1Header(header);
   if (BigInt(payload.length) !== header.payloadByteLength) {
@@ -182,12 +359,16 @@ export function encodeTdba1Envelope(
 
   const headerCanonicalJson = canonicalTdba1HeaderJson(header);
   const headerBytes = new TextEncoder().encode(headerCanonicalJson);
+  if (headerBytes.length > TDBA1_MAX_HEADER_BYTES) {
+    throw artifactError("ARTIFACT_FORMAT_UNSUPPORTED", "tdba1.encode", "canonical artifact header exceeds the 16 MiB tdba1 v1 limit");
+  }
   const prefix = tdba1Prefix(headerBytes.length);
   const aad = concatBytes(prefix, headerBytes);
 
   let processedPayload: Uint8Array;
   if (header.compression === "zstd") {
     processedPayload = new Uint8Array(zstdCompressSync(payload));
+    validateSingleZstdFrame(processedPayload);
   } else {
     processedPayload = new Uint8Array(payload);
   }
@@ -196,9 +377,7 @@ export function encodeTdba1Envelope(
   if (header.encryption === undefined) {
     storedPayload = processedPayload;
   } else {
-    if (BigInt(processedPayload.length) > TDBA1_MAX_ENCRYPTED_PAYLOAD_BYTES) {
-      throw artifactError("ARTIFACT_FORMAT_UNSUPPORTED", "tdba1.encode", "AES-256-GCM input exceeds the 32 GiB tdba1 v1 limit");
-    }
+    assertEncryptedPayloadWithinCap(BigInt(processedPayload.length), encryptedPayloadCap(options, "tdba1.encode"), "tdba1.encode");
     const material = validateEncryptionMaterial(header, options.encryptionMaterial, "tdba1.encode");
     const cipher = createCipheriv("aes-256-gcm", material.dataKey, material.nonce, { authTagLength: TDBA1_GCM_TAG_LENGTH });
     cipher.setAAD(aad);
@@ -218,7 +397,7 @@ export function encodeTdba1Envelope(
 
 export function decodeTdba1Envelope(
   envelope: Uint8Array,
-  options: { readonly encryptionMaterial?: Tdba1EncryptionMaterial } = {},
+  options: Tdba1CodecOptions = {},
 ): DecodedTdba1Envelope {
   if (envelope.length < TDBA1_PREFIX_LENGTH) {
     throw artifactError("ARTIFACT_CORRUPT", "tdba1.decode", "artifact is truncated before the fixed envelope prefix");
@@ -229,6 +408,9 @@ export function decodeTdba1Envelope(
   const headerByteLength = new DataView(envelope.buffer, envelope.byteOffset, envelope.byteLength).getUint32(6, false);
   if (headerByteLength === 0) {
     throw artifactError("ARTIFACT_CORRUPT", "tdba1.decode", "artifact header length is zero");
+  }
+  if (headerByteLength > TDBA1_MAX_HEADER_BYTES) {
+    throw artifactError("ARTIFACT_FORMAT_UNSUPPORTED", "tdba1.decode", "canonical artifact header length exceeds the 16 MiB tdba1 v1 limit");
   }
   if (envelope.length < TDBA1_PREFIX_LENGTH + headerByteLength) {
     throw artifactError("ARTIFACT_CORRUPT", "tdba1.decode", "artifact is truncated inside the canonical header");
@@ -255,9 +437,7 @@ export function decodeTdba1Envelope(
       throw artifactError("ARTIFACT_CORRUPT", "tdba1.decode", "encrypted artifact is truncated before its authentication tag");
     }
     const ciphertext = storedPayload.slice(0, storedPayload.length - TDBA1_GCM_TAG_LENGTH);
-    if (BigInt(ciphertext.length) > TDBA1_MAX_ENCRYPTED_PAYLOAD_BYTES) {
-      throw artifactError("ARTIFACT_FORMAT_UNSUPPORTED", "tdba1.decode", "AES-256-GCM input exceeds the 32 GiB tdba1 v1 limit");
-    }
+    assertEncryptedPayloadWithinCap(BigInt(ciphertext.length), encryptedPayloadCap(options, "tdba1.decode"), "tdba1.decode");
     const tag = storedPayload.slice(storedPayload.length - TDBA1_GCM_TAG_LENGTH);
     try {
       const decipher = createDecipheriv("aes-256-gcm", material.dataKey, material.nonce, { authTagLength: TDBA1_GCM_TAG_LENGTH });
@@ -271,6 +451,7 @@ export function decodeTdba1Envelope(
 
   let payload: Uint8Array;
   if (header.compression === "zstd") {
+    validateSingleZstdFrame(processedPayload);
     try {
       payload = new Uint8Array(zstdDecompressSync(processedPayload));
     } catch {
@@ -330,14 +511,18 @@ function asUint8Array(chunk: unknown): Uint8Array {
 }
 
 async function* zstdCompressChunks(input: AsyncIterable<Uint8Array>): AsyncIterable<Uint8Array> {
-  const compressed = Readable.from(input, { objectMode: false }).pipe(createZstdCompress());
+  const source = Readable.from(input, { objectMode: false });
+  const compressed = source.pipe(createZstdCompress());
+  source.once("error", (error) => compressed.destroy(error));
   for await (const chunk of compressed) {
     yield asUint8Array(chunk);
   }
 }
 
 async function* zstdDecompressChunks(input: AsyncIterable<Uint8Array>): AsyncIterable<Uint8Array> {
-  const decompressed = Readable.from(input, { objectMode: false }).pipe(createZstdDecompress());
+  const source = Readable.from(strictZstdFrameChunks(input), { objectMode: false });
+  const decompressed = source.pipe(createZstdDecompress());
+  source.once("error", (error) => decompressed.destroy(error));
   for await (const chunk of decompressed) {
     yield asUint8Array(chunk);
   }
@@ -362,11 +547,14 @@ async function* artifactStreamCorruptionErrors(input: AsyncIterable<Uint8Array>)
 export async function* encodeTdba1EnvelopeStream(
   header: TenantArtifactManifestHeader,
   payload: AsyncIterable<Uint8Array>,
-  options: { readonly encryptionMaterial?: Tdba1EncryptionMaterial } = {},
+  options: Tdba1CodecOptions = {},
 ): AsyncIterable<Uint8Array> {
   validateTdba1Header(header);
   const headerCanonicalJson = canonicalTdba1HeaderJson(header);
   const headerBytes = new TextEncoder().encode(headerCanonicalJson);
+  if (headerBytes.length > TDBA1_MAX_HEADER_BYTES) {
+    throw artifactError("ARTIFACT_FORMAT_UNSUPPORTED", "tdba1.encodeStream", "canonical artifact header exceeds the 16 MiB tdba1 v1 limit");
+  }
   const prefixBytes = tdba1Prefix(headerBytes.length);
   const aad = concatBytes(prefixBytes, headerBytes);
 
@@ -394,11 +582,10 @@ export async function* encodeTdba1EnvelopeStream(
     const cipher = createCipheriv("aes-256-gcm", material.dataKey, material.nonce, { authTagLength: TDBA1_GCM_TAG_LENGTH });
     cipher.setAAD(aad);
     let encryptionInputLength = 0n;
+    const cap = encryptedPayloadCap(options, "tdba1.encodeStream");
     for await (const chunk of compressed) {
       encryptionInputLength += BigInt(chunk.length);
-      if (encryptionInputLength > TDBA1_MAX_ENCRYPTED_PAYLOAD_BYTES) {
-        throw artifactError("ARTIFACT_FORMAT_UNSUPPORTED", "tdba1.encodeStream", "AES-256-GCM input exceeds the 32 GiB tdba1 v1 limit");
-      }
+      assertEncryptedPayloadWithinCap(encryptionInputLength, cap, "tdba1.encodeStream");
       const encryptedChunk = cipher.update(chunk);
       if (encryptedChunk.length !== 0) {
         yield new Uint8Array(encryptedChunk);
@@ -447,6 +634,9 @@ async function parseTdba1StreamPrefix(envelope: AsyncIterable<Uint8Array>): Prom
   const headerByteLength = new DataView(initial.buffer, initial.byteOffset, initial.byteLength).getUint32(6, false);
   if (headerByteLength === 0) {
     throw artifactError("ARTIFACT_CORRUPT", "tdba1.decodeStream", "artifact header length is zero");
+  }
+  if (headerByteLength > TDBA1_MAX_HEADER_BYTES) {
+    throw artifactError("ARTIFACT_FORMAT_UNSUPPORTED", "tdba1.decodeStream", "canonical artifact header length exceeds the 16 MiB tdba1 v1 limit");
   }
   while (bufferedLength < TDBA1_PREFIX_LENGTH + headerByteLength) {
     const next = await iterator.next();
@@ -523,7 +713,7 @@ class TrailingTagSplitter {
 export async function decodeTdba1EnvelopeStreamToStaging(
   envelope: AsyncIterable<Uint8Array>,
   sink: Tdba1StagingSink,
-  options: { readonly encryptionMaterial?: Tdba1EncryptionMaterial } = {},
+  options: Tdba1CodecOptions = {},
 ): Promise<Tdba1StreamMetadata> {
   try {
     const parsed = await parseTdba1StreamPrefix(envelope);
@@ -537,14 +727,13 @@ export async function decodeTdba1EnvelopeStreamToStaging(
       const material = validateEncryptionMaterial(header, options.encryptionMaterial, "tdba1.decodeStream");
       const splitter = new TrailingTagSplitter();
       let encryptionInputLength = 0n;
+      const cap = encryptedPayloadCap(options, "tdba1.decodeStream");
       const decipher = createDecipheriv("aes-256-gcm", material.dataKey, material.nonce, { authTagLength: TDBA1_GCM_TAG_LENGTH });
       decipher.setAAD(parsed.aad);
       for await (const chunk of parsed.payloadChunks) {
         for (const safeChunk of splitter.feed(chunk)) {
           encryptionInputLength += BigInt(safeChunk.length);
-          if (encryptionInputLength > TDBA1_MAX_ENCRYPTED_PAYLOAD_BYTES) {
-            throw artifactError("ARTIFACT_FORMAT_UNSUPPORTED", "tdba1.decodeStream", "AES-256-GCM input exceeds the 32 GiB tdba1 v1 limit");
-          }
+          assertEncryptedPayloadWithinCap(encryptionInputLength, cap, "tdba1.decodeStream");
           const plaintext = decipher.update(safeChunk);
           if (plaintext.length !== 0) {
             yield new Uint8Array(plaintext);

@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import {
+  TDBA1_PREFIX_LENGTH,
   TenantDbError,
   buildTdbtar1Archive,
+  buildTdbtar1Stream,
   bytesToHex,
   concatBytes,
   decodeTdba1Envelope,
@@ -11,7 +14,10 @@ import {
   encodeTdba1Envelope,
   encodeTdba1EnvelopeStream,
   hexToBytes,
+  inspectZstdFrameBlockTypes,
   validateTdbtar1Archive,
+  validateTdbtar1EntryName,
+  validateTdbtar1Stream,
 } from "../../src/core/index.js";
 
 const payload = new TextEncoder().encode("hello world");
@@ -193,5 +199,111 @@ test("tdbtar1 rejects forbidden typeflags and malformed archives", () => {
   assert.throws(
     () => validateTdbtar1Archive(archive.slice(0, 100)),
     (error: unknown) => error instanceof TenantDbError && error.code === "ARTIFACT_CORRUPT",
+  );
+});
+
+test("tdba1 encrypted payload cap is tag-inclusive at cap-16, cap-15, and cap boundaries", async () => {
+  for (const length of [16, 17, 32]) {
+    const headerWire = { ...encryptedManifest(), payloadByteLength: String(length) };
+    const header = deserializeTdba1Header(headerWire);
+    const plaintext = new Uint8Array(length);
+    const material = { encryptionMaterial: { dataKey, nonce } };
+    const capped = { ...material, maxEncryptedPayloadBytes: 32n };
+    if (length === 16) {
+      const encoded = encodeTdba1Envelope(header, plaintext, capped);
+      assert.deepEqual(decodeTdba1Envelope(encoded.bytes, capped).payload, plaintext);
+      const streamed = await collect(encodeTdba1EnvelopeStream(header, chunksOf(plaintext, 5), capped));
+      assert.equal(bytesToHex(streamed), bytesToHex(encoded.bytes));
+      continue;
+    }
+
+    assert.throws(
+      () => encodeTdba1Envelope(header, plaintext, capped),
+      (error: unknown) => error instanceof TenantDbError && error.code === "ARTIFACT_FORMAT_UNSUPPORTED",
+    );
+    await assert.rejects(
+      collect(encodeTdba1EnvelopeStream(header, chunksOf(plaintext, 5), capped)),
+      (error: unknown) => error instanceof TenantDbError && error.code === "ARTIFACT_FORMAT_UNSUPPORTED",
+    );
+
+    const decodableAtDefaultCap = encodeTdba1Envelope(header, plaintext, material);
+    assert.throws(
+      () => decodeTdba1Envelope(decodableAtDefaultCap.bytes, capped),
+      (error: unknown) => error instanceof TenantDbError && error.code === "ARTIFACT_FORMAT_UNSUPPORTED",
+    );
+    let aborted = false;
+    await assert.rejects(
+      decodeTdba1EnvelopeStreamToStaging(chunksOf(decodableAtDefaultCap.bytes, 7), {
+        write() { /* discard staged plaintext */ },
+        abort() { aborted = true; },
+      }, capped),
+      (error: unknown) => error instanceof TenantDbError && error.code === "ARTIFACT_FORMAT_UNSUPPORTED",
+    );
+    assert.equal(aborted, true);
+  }
+});
+
+test("zstd encoder emits a real compressed block and strict frame validation rejects malformed, truncated, and trailing bytes", () => {
+  const compressible = new TextEncoder().encode("a".repeat(256));
+  const digest = createHash("sha256").update(compressible).digest("hex");
+  const header = deserializeTdba1Header(manifest({
+    artifactId: "019b8f3a-0004-7000-8000-000000000004",
+    compression: "zstd",
+    payloadByteLength: String(compressible.length),
+    payloadSha256: digest,
+  }));
+  const encoded = encodeTdba1Envelope(header, compressible);
+  const storedPayload = encoded.bytes.slice(TDBA1_PREFIX_LENGTH + encoded.headerByteLength);
+  assert.deepEqual(inspectZstdFrameBlockTypes(storedPayload), ["compressed"]);
+  assert.deepEqual(decodeTdba1Envelope(encoded.bytes).payload, compressible);
+
+  const malformed = new Uint8Array(encoded.bytes);
+  malformed[TDBA1_PREFIX_LENGTH + encoded.headerByteLength] = (malformed[TDBA1_PREFIX_LENGTH + encoded.headerByteLength] ?? 0) ^ 1;
+  const trailing = concatBytes(encoded.bytes, new Uint8Array([0]));
+  for (const candidate of [malformed, encoded.bytes.slice(0, -1), trailing]) {
+    assert.throws(
+      () => decodeTdba1Envelope(candidate),
+      (error: unknown) => error instanceof TenantDbError && error.code === "ARTIFACT_CORRUPT",
+    );
+  }
+});
+
+test("streaming tdbtar1 builder is byte-identical to the buffer helper and streaming validator handles split chunks", async () => {
+  const first = new TextEncoder().encode("alpha");
+  const second = new TextEncoder().encode("beta");
+  const streamEntry = (name: string, data: Uint8Array) => ({ name, byteLength: data.length, stream: chunksOf(data, 2) });
+  const streamed = await collect(buildTdbtar1Stream([
+    streamEntry("tables/000002.csv", second),
+    streamEntry("tables/000001.csv", first),
+  ]));
+  const buffered = buildTdbtar1Archive([
+    { name: "tables/000002.csv", data: second },
+    { name: "tables/000001.csv", data: first },
+  ]);
+  assert.equal(bytesToHex(streamed), bytesToHex(buffered));
+  const result = await validateTdbtar1Stream(chunksOf(streamed, 7));
+  assert.deepEqual(result, validateTdbtar1Archive(buffered));
+  await assert.rejects(
+    validateTdbtar1Stream(chunksOf(streamed.slice(0, streamed.length - 1), 7)),
+    (error: unknown) => error instanceof TenantDbError && error.code === "ARTIFACT_CORRUPT",
+  );
+});
+
+test("tdbtar1 entry validation rejects empty interior path segments", () => {
+  assert.throws(
+    () => validateTdbtar1EntryName("tables//000001.csv"),
+    (error: unknown) => error instanceof TenantDbError && error.code === "ARTIFACT_FORMAT_UNSUPPORTED",
+  );
+  assert.throws(
+    () => validateTdbtar1EntryName("tables/../000001.csv"),
+    (error: unknown) => error instanceof TenantDbError && error.code === "ARTIFACT_FORMAT_UNSUPPORTED",
+  );
+});
+
+test("tdba1 rejects an oversized declared header before allocating it", () => {
+  const oversizedPrefix = hexToBytes("54444241310a01000001");
+  assert.throws(
+    () => decodeTdba1Envelope(oversizedPrefix),
+    (error: unknown) => error instanceof TenantDbError && error.code === "ARTIFACT_FORMAT_UNSUPPORTED",
   );
 });

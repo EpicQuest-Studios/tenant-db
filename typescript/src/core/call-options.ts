@@ -1,4 +1,5 @@
 import { TenantDbError } from "./errors.js";
+import { parseUuidV7 } from "./ids.js";
 
 export interface Clock {
   nowMilliseconds(): number;
@@ -33,6 +34,14 @@ export function validateDeadlineMilliseconds(value: number): number {
   return value;
 }
 
+export function validateOperationId(value: string): string {
+  try {
+    return parseUuidV7<string>(value, "operationId");
+  } catch {
+    throw new CallOptionsValidationError("operationId must be lowercase canonical UUIDv7 text when present");
+  }
+}
+
 export function throwIfCancelled(options: CallOptions | undefined, op: string): void {
   if (options?.signal?.aborted === true) {
     throw new TenantDbError("CANCELLED", {
@@ -45,6 +54,9 @@ export function throwIfCancelled(options: CallOptions | undefined, op: string): 
 
 export function assertOperationCanStart(options: CallOptions | undefined, op: string): void {
   throwIfCancelled(options, op);
+  if (options?.operationId !== undefined) {
+    validateOperationId(options.operationId);
+  }
   if (options?.deadlineMs !== undefined) {
     validateDeadlineMilliseconds(options.deadlineMs);
     if (options.deadlineMs === 0) {

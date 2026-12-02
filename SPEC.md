@@ -96,12 +96,14 @@ The consequences are accepted product constraints:
 Canonical control-plane JSON uses the exact camelCase field names in this document.
 
 1. Signed 64-bit integer fields (`ownerEpoch`, `recordVersion`, byte counts, versions, generations, sequences, epochs) serialize as decimal strings in canonical JSON. Language bindings expose native 64-bit integer/bigint types internally.
-2. Unsigned shard IDs and small bounded counts may serialize as JSON numbers when their maximum is below `2^53`.
-3. Timestamps serialize in UTC as `YYYY-MM-DDTHH:MM:SS.sssZ` with exactly three fractional digits.
-4. Enumerations are case-sensitive lowercase strings; multiword enum values use hyphens.
-5. Canonical JSON is UTF-8, has no insignificant whitespace, lexicographically sorts object keys, rejects duplicate keys, and does not depend on input field order for equality.
-6. Unknown fields are rejected for control-plane records at version 1 rather than silently ignored.
-7. Canonical serialization, hash vectors, Unicode handling, int64 boundary values, and round-trip equality are conformance-tested.
+2. Canonical duration fields are signed 64-bit integer **nanoseconds** and serialize as canonical decimal strings. For example, 24 hours is exactly `"86400000000000"`. Language bindings expose signed 64-bit integer/bigint duration values internally; operation-option conveniences that use another unit must carry an explicit unit suffix and MUST NOT change canonical record bytes.
+3. Unsigned shard IDs and small bounded counts may serialize as JSON numbers when their maximum is below `2^53`.
+4. Generic JSON numbers (including numbers inside extension objects such as error `details`) are finite IEEE-754 binary64 values in every language. Canonical serialization uses the shortest decimal/exponent lexical form that round-trips to the same binary64 value according to ECMAScript `Number::toString`/`JSON.stringify` rules, rejects `-0`, and rejects integer-valued numbers outside the exact safe-integer range unless a specification field explicitly defines a wider exact representation.
+5. Timestamps serialize in UTC as `YYYY-MM-DDTHH:MM:SS.sssZ` with exactly three fractional digits.
+6. Enumerations are case-sensitive lowercase strings; multiword enum values use hyphens.
+7. Canonical JSON is UTF-8, has no insignificant whitespace, lexicographically sorts object keys, rejects duplicate keys, and does not depend on input field order for equality.
+8. Unknown fields are rejected for control-plane records at version 1 rather than silently ignored.
+9. Canonical serialization, hash vectors, Unicode handling, duration units, generic-number round-trips, int64 boundary values, and round-trip equality are conformance-tested.
 
 ### 2.3 Privacy classification of identifiers
 
@@ -229,7 +231,7 @@ TenantRecord {
   namespaceId?: string                // sqlite modes with placement; default "default"
   databaseId?: DatabaseId             // required for sqlite-database; forbidden otherwise
   shardId?: VirtualShardId            // sqlite modes with distributed placement
-  physicalShardIndex?: integer        // sqlite-query only
+  physicalShardIndex?: integer        // required for sqlite-query; forbidden otherwise
   schemaName?: string                 // postgres-schema only
   schemaUnitId?: SchemaUnitId
   retentionClass?: string
@@ -414,11 +416,13 @@ Every cross-language artifact is a single immutable byte stream:
 "TDBA1\n" || uint32be(headerByteLength) || canonicalJson(header) || payloadBytes
 ```
 
+`headerByteLength` MUST be nonzero and MUST NOT exceed `16 MiB` (`16777216` bytes). This is a normative parser/producer bound, not merely an implementation heuristic; oversized headers fail `ARTIFACT_FORMAT_UNSUPPORTED` before implementations allocate or spool the declared header bytes.
+
 Processing order is mandatory:
 
 1. Serialize engine payload bytes (`sqlite` database image, deterministic POSIX ustar export bundle, PostgreSQL COPY bundle, or `pg_dump` custom bytes) into a staging file/stream first so exact `payloadByteLength` (and `payloadSha256` when unencrypted) is measured before emitting the header, then stream in bounded chunks without whole-artifact RAM materialization.
-2. If compression is `zstd`, compress the plaintext payload. `none` is the only other v1 value.
-3. If encryption is present, encrypt the compressed/plain payload with AES-256-GCM using a fresh random 256-bit data key and a fresh random 96-bit nonce. The encrypted payload bytes are exactly `ciphertext || tag`, where `tag` is the 16-byte GCM authentication tag. Single-pass AES-256-GCM encrypted payload length in `tdba1` v1 MUST NOT exceed `32 GiB` (`34359738368` bytes); larger payloads fail `ARTIFACT_FORMAT_UNSUPPORTED`.
+2. If compression is `zstd`, compress the plaintext payload as exactly one complete zstd data frame with no bytes before or after that frame. Consumers MUST reject malformed, truncated, concatenated/skippable-frame, or trailing-byte zstd payloads before trusting decompressed output. `none` is the only other v1 value.
+3. If encryption is present, encrypt the compressed/plain payload with AES-256-GCM using a fresh random 256-bit data key and a fresh random 96-bit nonce. The encrypted payload bytes are exactly `ciphertext || tag`, where `tag` is the 16-byte GCM authentication tag. Single-pass AES-256-GCM encrypted payload length in `tdba1` v1 MUST NOT exceed `32 GiB` (`34359738368` bytes); the capped quantity is exactly `byteLength(ciphertext) + 16`, not the plaintext `payloadByteLength` and not ciphertext length alone. Larger encrypted payloads fail `ARTIFACT_FORMAT_UNSUPPORTED`.
 4. The authenticated additional data is exactly the envelope magic, encoded header length, and canonical header bytes.
 5. The header is the canonical JSON projection of `TenantArtifactManifest` **excluding** `storedByteLength` and `storedSha256`. Those two values are catalog-only post-publication measurements of the complete envelope and MUST NOT be header members; embedding them would be circular.
 6. Publish the complete envelope atomically, then compute catalog `storedByteLength` as total envelope length and catalog `storedSha256` as SHA-256 over the exact complete envelope bytes.
@@ -435,7 +439,7 @@ ArtifactEncryption {
 }
 ```
 
-Deterministic table bundles use the portable POSIX.1-1988 `ustar` tar profile `tdbtar1`: regular files only; `magic = "ustar\0"`, `version = "00"`, `devmajor = 0`, `devminor = 0`; no PAX/GNU extensions, sparse entries, device nodes, links, sockets, or directories as semantic payload entries; relative member names matching `^[A-Za-z0-9._/-]{1,100}$` with no leading `/` or `.` and no `..` segment; single-member size strictly below `8 GiB` (`8589934592` bytes, failing larger members with `ARTIFACT_FORMAT_UNSUPPORTED`); members sorted bytewise by UTF-8 path; mode `0644`; uid/gid zero; uname/gname empty; mtime zero; typeflag `0`; standard zero end blocks. Table member filenames are deterministic ordinal names such as `tables/000001.csv`; logical table names live only in `manifest.json`. Producers and consumers MUST reject nonconforming profile entries rather than interpreting them leniently.
+Deterministic table bundles use the portable POSIX.1-1988 `ustar` tar profile `tdbtar1`: regular files only; `magic = "ustar\0"`, `version = "00"`, `devmajor = 0`, `devminor = 0`; no PAX/GNU extensions, sparse entries, device nodes, links, sockets, or directories as semantic payload entries; relative member names matching `^[A-Za-z0-9._/-]{1,100}$` with no leading `/` or `.`, no empty interior path segment (`//` is forbidden), and no `..` segment; single-member size strictly below `8 GiB` (`8589934592` bytes, failing larger members with `ARTIFACT_FORMAT_UNSUPPORTED`); members sorted bytewise by UTF-8 path; mode `0644`; uid/gid zero; uname/gname empty; mtime zero; typeflag `0`; standard zero end blocks. Numeric tar fields use fixed-width zero-padded octal digits terminated by NUL; in particular the standard ustar checksum field is exactly six octal digits followed by NUL and one space. Leading-space, base-256, unpadded, empty, or otherwise lenient numeric forms are nonconforming. Table member filenames are deterministic ordinal names such as `tables/000001.csv`; logical table names live only in `manifest.json`. Producers and consumers MUST reject nonconforming profile entries rather than interpreting them leniently.
 
 Format-version rejection, trailing corruption, compression/encryption ordering, digest validation, streaming verification, and cross-language decrypt/decompress/validate round-trips are conformance-tested.
 

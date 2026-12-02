@@ -4394,5 +4394,48 @@
         }
       ]
     }
+  },
+  {
+    "id": "TDB-CORE0-ERR-050",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-rejection",
+    "operations": [
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "DATABASE_BUSY",
+          "op": "tenant-db.test.arrayCause",
+          "retryable": false,
+          "message": "safe diagnostic",
+          "cause": [
+            {
+              "code": "TENANT_NOT_FOUND",
+              "op": "tenant-db.test.cause",
+              "retryable": false,
+              "message": "legacy array cause"
+            }
+          ]
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-error-wire"
+          }
+        }
+      ]
+    }
   }
 ]

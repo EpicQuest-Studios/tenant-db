@@ -8,6 +8,7 @@
 spec/conformance/
   README.md
   vector-schema.json
+  report-schema.json
   traceability.md
   vectors/
     core/       # backend-neutral core-0 vectors
@@ -76,7 +77,8 @@ The core-0 TypeScript TCK implements these language-neutral operations:
 | `serialize-error` / `deserialize-error` | Validate typed-error wire shape and typed reconstruction |
 | `simulate-prestart` | Prove pre-start cancellation/deadline behavior and zero side effects |
 | `deadline-check` | Exercise operation-enforced deadline boundaries using a fake clock |
-| `encode-tdba1` / `decode-tdba1` | Exercise canonical artifact-header framing, digests, compression/encryption, and rejection behavior |
+| `encode-tdba1` / `decode-tdba1` | Exercise canonical artifact-header framing, digests, compression/encryption, cap enforcement, and rejection behavior |
+| `roundtrip-tdba1` | Encode then decode a payload and report whether zstd storage used a real compressed block |
 | `validate-tdbtar1` | Validate the deterministic POSIX ustar `tdbtar1` table-bundle profile |
 
 `TenantId` is the only normative input for tenant placement hashing (SPEC.md §5.8). `hash-virtual-shard` also accepts other canonical identifier strings in core-0 so both languages prove they use identical UTF-8 byte input, big-endian digest interpretation, and modulus arithmetic for identifier-related hash vectors; those additional cases do not redefine placement authority.
@@ -104,21 +106,22 @@ Artifact vectors store exact lowercase hexadecimal envelope bytes. The fixed non
 
 ## Machine-readable outcomes
 
-Runners produce a report shaped like:
+Runners produce the normalized report contract defined exactly by `report-schema.json`:
 
 ```json
 {
   "reportVersion": 1,
   "phase": "core-0",
   "status": "pass",
-  "vectorCount": 72,
-  "passed": 72,
+  "vectorCount": 82,
+  "passed": 82,
   "failed": 0,
   "skipped": 0,
-  "outcomes": [],
-  "skippedOutcomes": []
+  "outcomes": []
 }
 ```
+
+Every outcome has exactly `vectorId`, `status`, and `operations`; every operation outcome has exactly `index`, `operation`, `status`, `actual`, and `expected`. Outcomes are sorted lexicographically by `vectorId`. Reports contain no timings, local file paths, host/environment metadata, or other nondeterministic execution diagnostics, and no optional side-channel arrays such as `skippedOutcomes` in the normalized core shape. Emitters write canonical JSON bytes.
 
 Outcome comparison is canonical structural equality, not object key ordering. Reports must include vector IDs and operation indexes for failures so a TypeScript/Go diff can be investigated without log scraping.
 

@@ -45,12 +45,16 @@ test("TenantDbError wire round-trip preserves stable fields and nested typed cau
   assert.match(tenantDbErrorToWireJson(error), /"code":"OWNER_MOVED"/);
 });
 
-test("error wire rejects unknown fields/codes and malformed int64 strings", () => {
+test("error wire rejects unknown fields/codes, malformed int64 strings, and array-form causes", () => {
   const valid = { code: "DATABASE_BUSY", op: "x", retryable: false, message: "safe" };
   assert.throws(() => deserializeTenantDbError({ ...valid, code: "UNKNOWN" }), /stable tenant-db error code/);
   assert.throws(() => deserializeTenantDbError({ ...valid, extra: true }), /unknown TenantDbError wire field/);
   assert.throws(() => deserializeTenantDbError({ ...valid, ownerEpoch: "01" }), /signed-int64/);
   assert.throws(() => deserializeTenantDbError({ ...valid, ownerEpoch: "-0" }), /signed-int64/);
+  assert.throws(
+    () => deserializeTenantDbError({ ...valid, cause: [{ code: "TENANT_NOT_FOUND", op: "cause", retryable: false, message: "legacy" }] }),
+    /cause/,
+  );
 });
 
 test("pre-aborted AbortSignal prevents start and returns CANCELLED", () => {
@@ -84,4 +88,12 @@ test("pagination normalization enforces default and bounds", () => {
   for (const limit of [0, 501, 1.5]) {
     assert.throws(() => normalizePageRequest({ limit }), /page limit/);
   }
+});
+
+test("operationId invocation metadata requires canonical UUIDv7 text when present", () => {
+  assert.doesNotThrow(() => assertOperationCanStart({ operationId: "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b" }, "test.operationId"));
+  assert.throws(
+    () => assertOperationCanStart({ operationId: "not-a-uuid" }, "test.operationId"),
+    /operationId must be lowercase canonical UUIDv7/,
+  );
 });

@@ -12,12 +12,17 @@ This matrix maps normative specification sections to stable test IDs. IDs are ne
 | SPEC.md §2.2 | Exact UTC timestamp validation with three fractional digits | `TDB-CORE0-SER-003`, `TDB-CORE0-SER-004` | `vectors/core/core-0-serialization.json` |
 | SPEC.md §2.2 | Duplicate-key rejection | `TDB-CORE0-SER-008` | `vectors/core/core-0-serialization.json` |
 | SPEC.md §2.2 | Unknown-field rejection for version-1 control-plane records | `TDB-CORE0-SER-009` | `vectors/core/core-0-serialization.json` |
+| SPEC.md §§2.2,5.3 | Canonical signed int64 nanosecond durations, including 24h/zero/int64 boundaries | `TDB-CORE0-SER-012` | `vectors/core/core-0-serialization.json` |
+| SPEC.md §2.2 | Finite high-precision binary64 generic JSON number round-trips | `TDB-CORE0-SER-013` | `vectors/core/core-0-serialization.json` |
+| SPEC.md §§2.2,5.1 | `TenantRecord` mode-specific cross-field required/forbidden validation | `TDB-CORE0-SER-014` | `vectors/core/core-0-serialization.json` |
+| SPEC.md §§2.2,5.8 | `PlacementNamespace` power-of-two dimension validation | `TDB-CORE0-SER-015` | `vectors/core/core-0-serialization.json` |
 | SPEC.md §§2.2,5.1 | `TenantRecord` canonical round-trip and exact field names | `TDB-CORE0-SER-010` | `vectors/core/core-0-serialization.json` |
 | SPEC.md §§2.1,5.8 | `sha256-first8be-mod-v` tenant placement hash goldens | `TDB-CORE0-SER-005` | `vectors/core/core-0-serialization.json` |
 | SPEC.md §§2.1,5.8 | Canonical UTF-8 hash input/digest arithmetic for identifier representations | `TDB-CORE0-SER-006` | `vectors/core/core-0-serialization.json` |
 | SPEC.md §5.8 | SQLite QUERY physical shard derivation and `sq-N` naming | `TDB-CORE0-SER-007` | `vectors/core/core-0-serialization.json` |
 | SPEC.md §7.2 | Typed-error serialization/deserialization for all 48 stable codes | `TDB-CORE0-ERR-001` through `TDB-CORE0-ERR-048` | `vectors/core/core-0-errors-and-cancellation.json` |
 | SPEC.md §7.2 | Unknown error code/field and malformed int64 rejection | `TDB-CORE0-ERR-049` | `vectors/core/core-0-errors-and-cancellation.json` |
+| SPEC.md §7.2 | Legacy array-form typed-error `cause` rejection | `TDB-CORE0-ERR-050` | `vectors/core/core-0-errors-and-cancellation.json` |
 | SPEC.md §§7.1,7.2 | Pre-start cancellation prevents side effects and returns `CANCELLED` | `TDB-CORE0-CANCEL-001` | `vectors/core/core-0-errors-and-cancellation.json` |
 | SPEC.md §§7.1,7.2 | Operation-enforced deadline maps to `DEADLINE_EXCEEDED`; cancellation precedence is explicit | `TDB-CORE0-CANCEL-002` | `vectors/core/core-0-errors-and-cancellation.json` |
 | SPEC.md §7.1 | Deterministic deadline boundary without sleeps | `TDB-CORE0-CANCEL-003` | `vectors/core/core-0-errors-and-cancellation.json` |
@@ -26,10 +31,15 @@ This matrix maps normative specification sections to stable test IDs. IDs are ne
 | SPEC.md §5.5 | `tdba1` compression envelope decode/validation round-trip | `TDB-CORE0-ART-003` | `vectors/core/core-0-artifact-envelope.json` |
 | SPEC.md §5.5 | Bad magic and truncated header rejection | `TDB-CORE0-ART-004` | `vectors/core/core-0-artifact-envelope.json` |
 | SPEC.md §5.5 | Tampered AAD/tag rejection before plaintext trust | `TDB-CORE0-ART-005` | `vectors/core/core-0-artifact-envelope.json` |
-| SPEC.md §5.5 | Payload length/digest mismatch and encrypted >32 GiB metadata rejection | `TDB-CORE0-ART-006` | `vectors/core/core-0-artifact-envelope.json` |
+| SPEC.md §5.5 | Payload length/digest mismatch and rejection without conflating plaintext length with the encrypted-payload cap | `TDB-CORE0-ART-006` | `vectors/core/core-0-artifact-envelope.json` |
 | SPEC.md §§2.2,5.5 | Circular catalog fields and duplicate keys rejected in artifact headers | `TDB-CORE0-ART-007` | `vectors/core/core-0-artifact-envelope.json` |
+| SPEC.md §5.5 | Real compressed-block zstd `tdba1` decode/round-trip | `TDB-CORE0-ART-008` | `vectors/core/core-0-artifact-envelope.json` |
+| SPEC.md §5.5 | Malformed, truncated, and trailing-byte single-frame zstd rejection | `TDB-CORE0-ART-009` | `vectors/core/core-0-artifact-envelope.json` |
+| SPEC.md §5.5 | Tag-inclusive AES-GCM encrypted-payload cap boundary (`cap-16` pass, `cap-15`/`cap` fail) | `TDB-CORE0-ART-010` | `vectors/core/core-0-artifact-envelope.json` |
+| SPEC.md §5.5 | Normative 16 MiB `tdba1` header-size bound rejection before allocation | `TDB-CORE0-ART-011` | `vectors/core/core-0-artifact-envelope.json` |
 | SPEC.md §5.5 | Valid deterministic `tdbtar1` profile goldens | `TDB-CORE0-TAR-001` | `vectors/core/core-0-artifact-envelope.json` |
 | SPEC.md §5.5 | `tdbtar1` nonconforming magic/type/name/order/padding/trailer/truncation rejection | `TDB-CORE0-TAR-002` | `vectors/core/core-0-artifact-envelope.json` |
+| SPEC.md §5.5 | `tdbtar1` empty-interior-path-segment and non-zero-padded octal rejection | `TDB-CORE0-TAR-003` | `vectors/core/core-0-artifact-envelope.json` |
 | SPEC.md §4.2 | Acyclic module dependency direction; illegal import fails checker | `TDB-CORE0-BOUNDARY-001` | `typescript/test/package-boundaries/dag.test.ts` + `scripts/check-module-dag.mjs` |
 | SPEC.md §4.4 | No Kubernetes/cloud/orchestrator/driver leakage into portable modules | `TDB-CORE0-BOUNDARY-002` | `typescript/test/package-boundaries/dag.test.ts` + `scripts/check-module-dag.mjs` |
 | SPEC.md §15 | Shared-vector loading and machine-readable core-0 outcomes | `TDB-CORE0-TCK-001` | `typescript/test/conformance/core0.test.ts` |

@@ -36,7 +36,15 @@ import {
   RecordValidationError,
   type RecordCodecName,
 } from "../core/records.js";
-import { decodeTdba1Envelope, deserializeTdba1Header, encodeTdba1Envelope, type Tdba1EncryptionMaterial } from "../core/tdba1.js";
+import {
+  decodeTdba1Envelope,
+  deserializeTdba1Header,
+  encodeTdba1Envelope,
+  inspectZstdFrameBlockTypes,
+  TDBA1_PREFIX_LENGTH,
+  type Tdba1CodecOptions,
+  type Tdba1EncryptionMaterial,
+} from "../core/tdba1.js";
 import { validateTdbtar1Archive } from "../core/tdbtar1.js";
 import { parseUtcTimestamp, TimestampValidationError } from "../core/timestamps.js";
 import { FakeClock } from "./fake-clock.js";
@@ -64,19 +72,13 @@ export interface OperationOutcome {
   readonly operation: string;
   readonly status: "pass" | "fail";
   readonly actual: TckResult;
-  readonly expected: TckResult | undefined;
+  readonly expected: TckResult;
 }
 
 export interface VectorOutcome {
   readonly vectorId: string;
   readonly status: "pass" | "fail";
   readonly operations: readonly OperationOutcome[];
-  readonly failure?: string;
-}
-
-export interface SkippedVectorOutcome {
-  readonly vectorId: string;
-  readonly reason: string;
 }
 
 export interface MachineReadableTckReport {
@@ -88,7 +90,6 @@ export interface MachineReadableTckReport {
   readonly failed: number;
   readonly skipped: number;
   readonly outcomes: readonly VectorOutcome[];
-  readonly skippedOutcomes: readonly SkippedVectorOutcome[];
 }
 
 export interface VectorSelection {
@@ -167,6 +168,25 @@ function encryptionMaterial(operation: Record<string, unknown>): Tdba1Encryption
     dataKey: hexToBytes(requiredString(operation.dataKeyHex, "dataKeyHex")),
     nonce: hexToBytes(requiredString(operation.nonceHex, "nonceHex")),
   };
+}
+
+function tdba1Options(operation: Record<string, unknown>): Tdba1CodecOptions {
+  const material = encryptionMaterial(operation);
+  const options: {
+    encryptionMaterial?: Tdba1EncryptionMaterial;
+    maxEncryptedPayloadBytes?: bigint;
+  } = {};
+  if (material !== undefined) {
+    options.encryptionMaterial = material;
+  }
+  if (operation.maxEncryptedPayloadBytes !== undefined) {
+    const lexical = requiredString(operation.maxEncryptedPayloadBytes, "maxEncryptedPayloadBytes");
+    if (!/^(?:0|[1-9]\d*)$/.test(lexical)) {
+      throw new TypeError("maxEncryptedPayloadBytes must be a canonical nonnegative decimal string");
+    }
+    options.maxEncryptedPayloadBytes = BigInt(lexical);
+  }
+  return options;
 }
 
 function simulatePrestart(operation: Record<string, unknown>): JsonValue {
@@ -291,11 +311,10 @@ function executeOperation(operationDocument: JsonObject, vector: ConformanceVect
         return ok(deadlineCheck(operation));
       case "encode-tdba1": {
         const header = deserializeTdba1Header(operation.header);
-        const material = encryptionMaterial(operation);
         const encoded = encodeTdba1Envelope(
           header,
           hexToBytes(requiredString(operation.payloadHex, "payloadHex")),
-          material === undefined ? {} : { encryptionMaterial: material },
+          tdba1Options(operation),
         );
         return ok({
           envelopeHex: bytesToHex(encoded.bytes),
@@ -306,10 +325,9 @@ function executeOperation(operationDocument: JsonObject, vector: ConformanceVect
         });
       }
       case "decode-tdba1": {
-        const material = encryptionMaterial(operation);
         const decoded = decodeTdba1Envelope(
           hexToBytes(requiredString(operation.envelopeHex, "envelopeHex")),
-          material === undefined ? {} : { encryptionMaterial: material },
+          tdba1Options(operation),
         );
         return ok({
           payloadHex: bytesToHex(decoded.payload),
@@ -317,6 +335,21 @@ function executeOperation(operationDocument: JsonObject, vector: ConformanceVect
           headerByteLength: decoded.headerByteLength,
           storedByteLength: decoded.storedByteLength.toString(),
           storedSha256: decoded.storedSha256,
+        });
+      }
+      case "roundtrip-tdba1": {
+        const header = deserializeTdba1Header(operation.header);
+        const payload = hexToBytes(requiredString(operation.payloadHex, "payloadHex"));
+        const options = tdba1Options(operation);
+        const encoded = encodeTdba1Envelope(header, payload, options);
+        const storedPayload = encoded.bytes.slice(TDBA1_PREFIX_LENGTH + encoded.headerByteLength);
+        const blockTypes = header.compression === "zstd" && header.encryption === undefined
+          ? inspectZstdFrameBlockTypes(storedPayload)
+          : [];
+        const decoded = decodeTdba1Envelope(encoded.bytes, options);
+        return ok({
+          payloadHex: bytesToHex(decoded.payload),
+          usesCompressedZstdBlock: blockTypes.includes("compressed"),
         });
       }
       case "validate-tdbtar1": {
@@ -434,13 +467,17 @@ export async function loadVectorDirectory(path: string): Promise<readonly Confor
   return vectors;
 }
 
+function missingExpectedResult(): TckResult {
+  return { status: "error", error: { kind: "missing-expected-result" } };
+}
+
 export function runVector(vector: ConformanceVector): VectorOutcome {
   const expectedResults = vector.expected.results;
   const outcomes: OperationOutcome[] = [];
   const count = Math.max(vector.operations.length, Array.isArray(expectedResults) ? expectedResults.length : 0);
   for (let index = 0; index < count; index += 1) {
     const operationDocument = vector.operations[index];
-    const expected = (Array.isArray(expectedResults) ? expectedResults[index] : undefined) as TckResult | undefined;
+    const expected = ((Array.isArray(expectedResults) ? expectedResults[index] : undefined) as TckResult | undefined) ?? missingExpectedResult();
     if (operationDocument === undefined) {
       outcomes.push({
         index,
@@ -456,7 +493,7 @@ export function runVector(vector: ConformanceVector): VectorOutcome {
     outcomes.push({
       index,
       operation: operationName,
-      status: expected !== undefined && outcomeEquals(actual, expected) ? "pass" : "fail",
+      status: outcomeEquals(actual, expected) ? "pass" : "fail",
       actual,
       expected,
     });
@@ -466,7 +503,6 @@ export function runVector(vector: ConformanceVector): VectorOutcome {
     vectorId: vector.id,
     status: failed === 0 ? "pass" : "fail",
     operations: outcomes,
-    ...(failed === 0 ? {} : { failure: `${failed} operation(s) did not match expected results` }),
   };
 }
 
@@ -476,14 +512,15 @@ export function runVectors(
 ): MachineReadableTckReport {
   const normalizedSelection = normalizeSelection(selection);
   const selected: ConformanceVector[] = [];
-  const skippedOutcomes: SkippedVectorOutcome[] = [];
+  let skipped = 0;
   for (const vector of vectors) {
     if (vectorMatchesSelection(vector, normalizedSelection)) {
       selected.push(vector);
     } else {
-      skippedOutcomes.push({ vectorId: vector.id, reason: "applicability-matrix" });
+      skipped += 1;
     }
   }
+  selected.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
   const outcomes = selected.map((vector) => runVector(vector));
   const passed = outcomes.filter((outcome) => outcome.status === "pass").length;
   return {
@@ -493,9 +530,8 @@ export function runVectors(
     vectorCount: outcomes.length,
     passed,
     failed: outcomes.length - passed,
-    skipped: skippedOutcomes.length,
+    skipped,
     outcomes,
-    skippedOutcomes,
   };
 }
 
@@ -507,7 +543,7 @@ export async function runVectorDirectory(
 }
 
 export function machineReadableReportJson(report: MachineReadableTckReport): string {
-  return `${JSON.stringify(report, null, 2)}\n`;
+  return `${canonicalJson(report as unknown as JsonValue)}\n`;
 }
 
 export function base64UrlEncodeBytesForVector(value: Uint8Array): string {

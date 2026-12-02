@@ -11,6 +11,12 @@ export interface Tdbtar1EntryInput {
   readonly data: Uint8Array;
 }
 
+export interface Tdbtar1StreamEntryInput {
+  readonly name: string;
+  readonly byteLength: number;
+  readonly stream: AsyncIterable<Uint8Array>;
+}
+
 export interface Tdbtar1EntryInfo {
   readonly name: string;
   readonly byteLength: number;
@@ -117,6 +123,9 @@ function validateMemberName(name: string): string {
   if (name.endsWith("/")) {
     throw profileError("directories are not semantic tdbtar1 payload entries");
   }
+  if (name.split("/").some((segment) => segment.length === 0)) {
+    throw profileError("member name must not contain empty interior path segments");
+  }
   if (name.split("/").includes("..")) {
     throw profileError("member name must not contain a '..' path segment");
   }
@@ -180,28 +189,71 @@ export function validateTdbtar1EntryName(name: string): string {
   return validateMemberName(name);
 }
 
+function validateMemberForBuild(name: string, byteLength: number, seen: ReadonlySet<string>): void {
+  validateMemberName(name);
+  if (seen.has(name)) {
+    throw profileError(`duplicate member name ${name}`);
+  }
+  if (!Number.isSafeInteger(byteLength) || byteLength < 0 || BigInt(byteLength) >= TDBTAR1_MAX_MEMBER_BYTES) {
+    throw profileError("single tdbtar1 member size must be a safe integer strictly below 8 GiB");
+  }
+}
+
+function memberPaddingLength(byteLength: number): number {
+  return (TDBTAR1_BLOCK_SIZE - (byteLength % TDBTAR1_BLOCK_SIZE)) % TDBTAR1_BLOCK_SIZE;
+}
+
 export function buildTdbtar1Archive(entries: readonly Tdbtar1EntryInput[]): Uint8Array {
   const sorted = [...entries].sort((left, right) => compareUtf8Strings(left.name, right.name));
   const seen = new Set<string>();
   const chunks: Uint8Array[] = [];
   for (const entry of sorted) {
-    validateMemberName(entry.name);
-    if (seen.has(entry.name)) {
-      throw profileError(`duplicate member name ${entry.name}`);
-    }
+    validateMemberForBuild(entry.name, entry.data.length, seen);
     seen.add(entry.name);
-    if (BigInt(entry.data.length) >= TDBTAR1_MAX_MEMBER_BYTES) {
-      throw profileError("single tdbtar1 member size must be strictly below 8 GiB");
-    }
     chunks.push(buildHeader(entry.name, entry.data.length));
     chunks.push(entry.data);
-    const paddingLength = (TDBTAR1_BLOCK_SIZE - (entry.data.length % TDBTAR1_BLOCK_SIZE)) % TDBTAR1_BLOCK_SIZE;
+    const paddingLength = memberPaddingLength(entry.data.length);
     if (paddingLength !== 0) {
       chunks.push(new Uint8Array(paddingLength));
     }
   }
   chunks.push(new Uint8Array(TDBTAR1_BLOCK_SIZE * 2));
   return concatBytes(...chunks);
+}
+
+/**
+ * Streaming tdbtar1 producer for large archives. Entries are sorted by metadata only;
+ * member payload bytes are consumed one entry at a time and are never buffered as a whole.
+ */
+export async function* buildTdbtar1Stream(entries: readonly Tdbtar1StreamEntryInput[]): AsyncIterable<Uint8Array> {
+  const sorted = [...entries].sort((left, right) => compareUtf8Strings(left.name, right.name));
+  const seen = new Set<string>();
+  for (const entry of sorted) {
+    validateMemberForBuild(entry.name, entry.byteLength, seen);
+    seen.add(entry.name);
+    yield buildHeader(entry.name, entry.byteLength);
+    let actualLength = 0;
+    for await (const chunk of entry.stream) {
+      if (!(chunk instanceof Uint8Array)) {
+        throw corruptError("tdbtar1 member streams must yield Uint8Array chunks");
+      }
+      actualLength += chunk.length;
+      if (actualLength > entry.byteLength) {
+        throw corruptError(`tdbtar1 member ${entry.name} stream exceeds its declared byteLength`);
+      }
+      if (chunk.length !== 0) {
+        yield chunk;
+      }
+    }
+    if (actualLength !== entry.byteLength) {
+      throw corruptError(`tdbtar1 member ${entry.name} stream ended before its declared byteLength`);
+    }
+    const paddingLength = memberPaddingLength(entry.byteLength);
+    if (paddingLength !== 0) {
+      yield new Uint8Array(paddingLength);
+    }
+  }
+  yield new Uint8Array(TDBTAR1_BLOCK_SIZE * 2);
 }
 
 function validateHeader(block: Uint8Array): { readonly name: string; readonly byteLength: number } {
@@ -276,5 +328,123 @@ export function validateTdbtar1Archive(archive: Uint8Array): Tdbtar1ValidationRe
     }
     entries.push({ name: header.name, byteLength: header.byteLength, dataOffset });
     offset = nextOffset;
+  }
+}
+
+class TarChunkCursor {
+  private readonly iterator: AsyncIterator<Uint8Array>;
+  private chunk: Uint8Array | undefined;
+  private chunkOffset = 0;
+  private inputEnded = false;
+
+  constructor(input: AsyncIterable<Uint8Array>) {
+    this.iterator = input[Symbol.asyncIterator]();
+  }
+
+  private async ensureChunk(): Promise<boolean> {
+    for (;;) {
+      if (this.chunk !== undefined && this.chunkOffset < this.chunk.length) {
+        return true;
+      }
+      if (this.inputEnded) {
+        return false;
+      }
+      const next = await this.iterator.next();
+      if (next.done === true) {
+        this.inputEnded = true;
+        return false;
+      }
+      if (!(next.value instanceof Uint8Array)) {
+        throw corruptError("tdbtar1 archive streams must yield Uint8Array chunks");
+      }
+      if (next.value.length !== 0) {
+        this.chunk = next.value;
+        this.chunkOffset = 0;
+      }
+    }
+  }
+
+  async readBlock(truncationMessage: string): Promise<Uint8Array> {
+    const result = new Uint8Array(TDBTAR1_BLOCK_SIZE);
+    let written = 0;
+    while (written < TDBTAR1_BLOCK_SIZE) {
+      if (!(await this.ensureChunk())) {
+        throw corruptError(truncationMessage);
+      }
+      const chunk = this.chunk;
+      if (chunk === undefined) {
+        throw new TypeError("tdbtar1 stream cursor invariant violation");
+      }
+      const count = Math.min(TDBTAR1_BLOCK_SIZE - written, chunk.length - this.chunkOffset);
+      result.set(chunk.slice(this.chunkOffset, this.chunkOffset + count), written);
+      this.chunkOffset += count;
+      written += count;
+    }
+    return result;
+  }
+
+  async skipBytes(byteLength: number, truncationMessage: string, mustBeZero: boolean): Promise<void> {
+    let remaining = byteLength;
+    while (remaining > 0) {
+      if (!(await this.ensureChunk())) {
+        throw corruptError(truncationMessage);
+      }
+      const chunk = this.chunk;
+      if (chunk === undefined) {
+        throw new TypeError("tdbtar1 stream cursor invariant violation");
+      }
+      const count = Math.min(remaining, chunk.length - this.chunkOffset);
+      if (mustBeZero) {
+        for (let index = this.chunkOffset; index < this.chunkOffset + count; index += 1) {
+          if ((chunk[index] ?? 0) !== 0) {
+            throw profileError("member data padding must be zero");
+          }
+        }
+      }
+      this.chunkOffset += count;
+      remaining -= count;
+    }
+  }
+
+  async hasMoreBytes(): Promise<boolean> {
+    return this.ensureChunk();
+  }
+}
+
+/**
+ * Streaming tdbtar1 validator. Member payloads are skipped incrementally rather than
+ * materialized, while headers, ordering, lexical profile rules, padding, and the exact
+ * two-zero-block trailer are still fully validated.
+ */
+export async function validateTdbtar1Stream(archive: AsyncIterable<Uint8Array>): Promise<Tdbtar1ValidationResult> {
+  const cursor = new TarChunkCursor(archive);
+  const entries: Tdbtar1EntryInfo[] = [];
+  let offset = 0;
+  let previousName: string | undefined;
+  for (;;) {
+    const block = await cursor.readBlock("tar archive is truncated inside a member header or before its zero end blocks");
+    offset += TDBTAR1_BLOCK_SIZE;
+    if (isZeroBlock(block)) {
+      const secondEndBlock = await cursor.readBlock("tar archive is truncated before its second zero end block");
+      offset += TDBTAR1_BLOCK_SIZE;
+      if (!isZeroBlock(secondEndBlock)) {
+        throw profileError("tdbtar1 second end block must be zero");
+      }
+      if (await cursor.hasMoreBytes()) {
+        throw profileError("tdbtar1 archives must end with exactly two zero blocks and no trailing bytes");
+      }
+      return { entries, byteLength: offset };
+    }
+    const header = validateHeader(block);
+    if (previousName !== undefined && compareUtf8Strings(previousName, header.name) >= 0) {
+      throw profileError("tdbtar1 member names must be sorted strictly in UTF-8 byte order");
+    }
+    previousName = header.name;
+    const dataOffset = offset;
+    const paddingLength = memberPaddingLength(header.byteLength);
+    await cursor.skipBytes(header.byteLength, "tar archive is truncated inside member data", false);
+    await cursor.skipBytes(paddingLength, "tar archive is truncated inside member data padding", true);
+    offset += header.byteLength + paddingLength;
+    entries.push({ name: header.name, byteLength: header.byteLength, dataOffset });
   }
 }
