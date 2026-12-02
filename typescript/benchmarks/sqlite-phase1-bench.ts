@@ -28,6 +28,38 @@ async function provisionRuntime(mode: "direct" | "worker") {
   }, `bench-${mode}`);
   return { storageRoot, standalone, provisioned };
 }
+
+async function provisioningBenchmark() {
+  const storageRoot = mkdtempSync(path.join(tmpdir(), "tenant-db-bench-provision-"));
+  const standalone = createStandaloneSqliteRuntime({ storageRoot, instanceId: "bench-instance" as InstanceId, executionMode: "direct" });
+  let sequence = 0;
+  try {
+    return await measure(async () => {
+      sequence += 1;
+      await standalone.runtime.provisionTenant({
+        tenantId: `bench-provision-${sequence}` as TenantId, actorRef: "bench", reason: "benchmark", targetSchemaVersion: 1n,
+        desiredSchemaSql: "CREATE TABLE items(id INTEGER PRIMARY KEY, value INTEGER);",
+      }, `bench-provision-${sequence}`);
+    }, 12);
+  } finally {
+    await standalone.runtime.close().catch(() => undefined);
+    rmSync(storageRoot, { recursive: true, force: true });
+  }
+}
+
+async function reopenRecoveryBenchmark() {
+  const fixture = await provisionRuntime("direct");
+  try {
+    return await measure(async () => {
+      await fixture.standalone.runtime.handles.evict(fixture.provisioned.databaseId, "bench-reopen", 1000);
+      await fixture.standalone.runtime.withTenant("bench" as TenantId, (db) => db.query("SELECT 1 AS one"));
+    }, 20);
+  } finally {
+    await fixture.standalone.runtime.close().catch(() => undefined);
+    rmSync(fixture.storageRoot, { recursive: true, force: true });
+  }
+}
+
 async function roundTripBenchmark(mode: "direct" | "worker") {
   const fixture = await provisionRuntime(mode);
   try {
@@ -46,6 +78,8 @@ observer.observe({ entryTypes: ["eventLoopDelay"] });
 const started = performance.now();
 const direct = await roundTripBenchmark("direct");
 const worker = await roundTripBenchmark("worker");
+const provisioning = await provisioningBenchmark();
+const reopenRecovery = await reopenRecoveryBenchmark();
 await new Promise((resolve) => setTimeout(resolve, 30));
 observer.disconnect();
 const workerAddedLatencyP99Micros = worker.p99Micros - direct.p99Micros;
@@ -60,11 +94,12 @@ const report = {
     workerAddedLatencyP99TargetMet: workerAddedLatencyP99Micros < 500,
     eventLoopP99DelayMs: percentile(eventLoopDelays.length > 0 ? eventLoopDelays : [0], 99),
     eventLoopP99TargetMs: 5,
+    provisioning,
+    reopenRecovery,
   },
   unmeasuredTargets: [
     "128-open-database memory model target: no numeric target is fixed in Draft 0.2.0; PoolReport resource accounting is implemented but the memory gate is not claimed",
-    "tenant provisioning p95 target: deferred until representative measurements are collected on the supported hardware matrix",
-    "500 reopen/recovery target: deferred until representative measurements are collected on the supported hardware matrix",
+    "numeric provisioning p95 and reopen/recovery targets are not fixed in Draft 0.2.0; both are now measured and emitted as machine-readable data",
   ],
   durationMs: performance.now() - started,
 };

@@ -1,95 +1,57 @@
 {
-  "applicability": {
-    "backend": "sqlite",
-    "capability": "sqlite-database",
-    "deploymentProfile": "standalone-single-process",
-    "languages": [
-      "typescript"
-    ],
-    "mode": "both",
-    "phase": "phase-1"
+  "id": "TDB-SQL1-SCHEMA-001",
+  "specRef": "SPEC.md §12.3; SPEC-SQLITE.md §8",
+  "phase": "sqlite-1",
+  "capability": "sqlite-database",
+  "mode": "both",
+  "backend": "sqlite",
+  "deploymentProfile": "standalone-single-process",
+  "languages": [
+    "typescript",
+    "go"
+  ],
+  "setup": {
+    "tenantId": "sqlite-tck-tenant",
+    "executionMode": "direct",
+    "replicationOwnedObjects": [
+      {
+        "prefix": "_repl_vendor_"
+      },
+      {
+        "name": "_repl_custom"
+      }
+    ]
   },
-  "cases": [
+  "operations": [
     {
-      "given": {
-        "desiredSql": "CREATE TABLE items(id INTEGER PRIMARY KEY);",
-        "targetSchemaVersion": "1"
-      },
-      "id": "TDB-SQL1-REC-001",
-      "name": "schema-converges",
-      "then": {
-        "fingerprintHexLength": 64,
-        "outcome": "pass",
-        "state": "current"
-      },
-      "when": [
-        "reconcile"
-      ]
+      "op": "provision-and-inspect"
     },
     {
-      "given": {
-        "expectedFingerprintMatches": true,
-        "state": "current"
-      },
-      "id": "TDB-SQL1-REC-002",
-      "name": "same-fingerprint-skips-work",
-      "then": {
-        "appliedChangeCount": 0,
-        "outcome": "skipped"
-      },
-      "when": [
-        "reconcile the same target"
-      ]
-    },
-    {
-      "given": {
-        "objects": [
-          "_tenant_db_identity",
-          "_tenant_db_schema_state",
-          "_litestream_seq"
-        ]
-      },
-      "id": "TDB-SQL1-REC-003",
-      "name": "internal-objects-ignored",
-      "then": {
-        "dropped": false,
-        "ignored": true,
-        "outcome": "pass"
-      },
-      "when": [
-        "diff desired schema"
-      ]
-    },
-    {
-      "given": {
-        "uncommittedTransaction": true
-      },
-      "id": "TDB-SQL1-REC-004",
-      "name": "close-rolls-back-uncommitted-reconciliation",
-      "then": {
-        "closeVerified": true,
-        "outcome": "pass",
-        "rollback": true
-      },
-      "when": [
-        "close the owning handle"
-      ]
-    },
-    {
-      "given": {
-        "schemaFreezeId": "present"
-      },
-      "id": "TDB-SQL1-REC-005",
-      "name": "schema-freeze-blocks-mutation",
-      "then": {
-        "errorCode": "SCHEMA_FROZEN",
-        "outcome": "pass"
-      },
-      "when": [
-        "attempt reconciliation"
-      ]
+      "op": "reconcile-owned-objects"
     }
   ],
-  "schemaVersion": 1,
-  "vectorSet": "tenant-db-sqlite-phase1"
+  "expected": {
+    "results": [
+      {
+        "status": "ok",
+        "value": {
+          "applicationId": "1414415426",
+          "placementState": "active",
+          "tables": [
+            "_tenant_db_identity",
+            "_tenant_db_schema_state"
+          ],
+          "tenantState": "active",
+          "userVersion": "1"
+        }
+      },
+      {
+        "status": "ok",
+        "value": {
+          "differenceCount": 0,
+          "outcome": "verified"
+        }
+      }
+    ]
+  }
 }

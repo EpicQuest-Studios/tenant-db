@@ -270,6 +270,13 @@ Declarative transaction batches are the preferred worker-mode write path for pur
 
 The default SQLite driver is Node's built-in `node:sqlite`, feature-detected across Node `>=24.15.0` and Node 26 naming aliases. `better-sqlite3` may exist only as an optional peer adapter after passing conformance; it is never required by core/default installation.
 
+
+### 8.1 Process-lane cancellation and SQL error mapping
+
+`node:sqlite` is synchronous and exposes no interrupt handle. Worker mode therefore uses a dedicated terminable OS-process lane for each open tenant database rather than pretending that `worker_threads` can preempt a blocked native SQLite call. Cancellation or drain-deadline expiry SIGKILLs only the affected database lane; the parent treats observed process exit as verified connection closure because all SQLite file descriptors owned by that process are closed by the kernel. Normal close still uses the SQLite close path and verifies statement/object accounting. Direct mode cannot preempt the caller thread; it enforces per-database invocation serialization so close and suspended asynchronous reconciliation work cannot overlap.
+
+SQLite driver errors are mapped to the narrow stable taxonomy in SPEC.md. `SQLITE_BUSY`/`LOCKED` map to retryable `DATABASE_BUSY`, interruption to `CANCELLED`, corruption/foreign-image errors to `DATABASE_CORRUPT`, full/NOMEM resource failures to `RESOURCE_EXHAUSTED`, and otherwise unclassified statement/constraint errors to `MIGRATION_FAILED` because Draft 0.2.0 intentionally has no generic SQL-statement error code. SQL text, bind values, and row payloads never enter worker error details; only privacy-safe numeric/extended driver codes are retained.
+
 ## 9. PostgreSQL driver and tenant context
 
 The reference PostgreSQL driver adapter is `postgres` (postgres.js) pinned to the organizationally verified 4.1.x line when introduced. It remains confined to the PostgreSQL backend/adapter dependency boundary and is never a core transitive dependency. `sql.begin` connection pinning, transaction-local tenant context, savepoints, reset behavior, and cursor streaming must satisfy `SPEC-PG.md` exactly.

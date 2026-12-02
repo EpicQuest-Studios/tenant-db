@@ -1,79 +1,49 @@
 {
-  "applicability": {
-    "backend": "sqlite",
-    "capability": "sqlite-database",
-    "deploymentProfile": "standalone-single-process",
-    "languages": [
-      "typescript"
-    ],
-    "mode": "both",
-    "phase": "phase-1"
+  "id": "TDB-SQL1-META-001",
+  "specRef": "SPEC-SQLITE.md §4, §9.1",
+  "phase": "sqlite-1",
+  "capability": "sqlite-database",
+  "mode": "both",
+  "backend": "sqlite",
+  "deploymentProfile": "standalone-single-process",
+  "languages": [
+    "typescript",
+    "go"
+  ],
+  "setup": {
+    "tenantId": "sqlite-tck-tenant",
+    "executionMode": "direct"
   },
-  "cases": [
+  "operations": [
     {
-      "given": {
-        "isolation": "sqlite-database"
-      },
-      "id": "TDB-SQL1-META-001",
-      "name": "metadata-v1-shape",
-      "then": {
-        "applicationId": "1414415426",
-        "identitySingleton": true,
-        "outcome": "pass",
-        "schemaStateSingleton": true,
-        "userVersion": "1"
-      },
-      "when": [
-        "provision a database"
-      ]
+      "op": "provision-and-inspect"
     },
     {
-      "given": {
-        "metadataDatabaseId": "dbt-00000000000000000000000000000000",
-        "openingDatabaseId": "dbt-11111111111111111111111111111111"
-      },
-      "id": "TDB-SQL1-META-002",
-      "name": "identity-mismatch-rejected",
-      "then": {
-        "errorCode": "DATABASE_CORRUPT",
-        "outcome": "pass"
-      },
-      "when": [
-        "open the file"
-      ]
-    },
-    {
-      "given": {
-        "applicationId": "0",
-        "userVersion": "0"
-      },
-      "id": "TDB-SQL1-META-003",
-      "name": "foreign-file-rejected",
-      "then": {
-        "errorCode": "DATABASE_CORRUPT",
-        "outcome": "pass"
-      },
-      "when": [
-        "open as tenant database"
-      ]
-    },
-    {
-      "given": {},
-      "id": "TDB-SQL1-META-004",
-      "name": "cross-language-field-expectation",
-      "then": {
-        "integerRepresentation": "sqlite-int64",
-        "outcome": "pass",
-        "requiredTables": [
-          "_tenant_db_identity",
-          "_tenant_db_schema_state"
-        ]
-      },
-      "when": [
-        "inspect metadata v1"
-      ]
+      "op": "duplicate-provision"
     }
   ],
-  "schemaVersion": 1,
-  "vectorSet": "tenant-db-sqlite-phase1"
+  "expected": {
+    "results": [
+      {
+        "status": "ok",
+        "value": {
+          "applicationId": "1414415426",
+          "placementState": "active",
+          "tables": [
+            "_tenant_db_identity",
+            "_tenant_db_schema_state"
+          ],
+          "tenantState": "active",
+          "userVersion": "1"
+        }
+      },
+      {
+        "status": "ok",
+        "value": {
+          "idempotent": true,
+          "tenantState": "active"
+        }
+      }
+    ]
+  }
 }

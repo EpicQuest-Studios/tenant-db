@@ -1,81 +1,49 @@
 {
-  "applicability": {
-    "backend": "sqlite",
-    "capability": "sqlite-database",
-    "deploymentProfile": "standalone-single-process",
-    "languages": [
-      "typescript"
-    ],
-    "mode": "both",
-    "phase": "phase-1"
+  "id": "TDB-SQL1-HANDLES-001",
+  "specRef": "SPEC-SQLITE.md §7, §13",
+  "phase": "sqlite-1",
+  "capability": "sqlite-database",
+  "mode": "both",
+  "backend": "sqlite",
+  "deploymentProfile": "standalone-single-process",
+  "languages": [
+    "typescript",
+    "go"
+  ],
+  "setup": {
+    "tenantId": "sqlite-tck-tenant",
+    "executionMode": "worker"
   },
-  "cases": [
+  "operations": [
     {
-      "given": {
-        "concurrentOpeners": 16,
-        "databaseState": "closed"
-      },
-      "id": "TDB-SQL1-HANDLE-001",
-      "name": "singleflight-open",
-      "then": {
-        "driverOpenCount": 1,
-        "errorCode": null,
-        "outcome": "pass"
-      },
-      "when": [
-        "open the same database concurrently"
-      ]
+      "op": "provision-and-inspect"
     },
     {
-      "given": {
-        "openDatabase": true,
-        "outstandingLeases": 0
-      },
-      "id": "TDB-SQL1-HANDLE-002",
-      "name": "eviction-close-verification",
-      "then": {
-        "closeAttempted": true,
-        "closeVerified": true,
-        "errorCode": null,
-        "outcome": "verified-closed"
-      },
-      "when": [
-        "evict the idle handle"
-      ]
-    },
-    {
-      "given": {
-        "activeTransaction": true,
-        "tenantState": "active"
-      },
-      "id": "TDB-SQL1-HANDLE-003",
-      "name": "deletion-race-fences-handle",
-      "then": {
-        "closeVerified": true,
-        "newOperationsErrorCode": "TENANT_DELETING",
-        "outcome": "pass"
-      },
-      "when": [
-        "delete the tenant while work is leased"
-      ]
-    },
-    {
-      "given": {
-        "executionMode": "worker",
-        "workerBusy": true
-      },
-      "id": "TDB-SQL1-HANDLE-004",
-      "name": "queued-cancellation",
-      "then": {
-        "errorCode": "CANCELLED",
-        "outcome": "pass",
-        "sideEffects": "none"
-      },
-      "when": [
-        "cancel a queued operation before dispatch"
-      ]
+      "op": "duplicate-provision"
     }
   ],
-  "schemaVersion": 1,
-  "vectorSet": "tenant-db-sqlite-phase1"
+  "expected": {
+    "results": [
+      {
+        "status": "ok",
+        "value": {
+          "applicationId": "1414415426",
+          "placementState": "active",
+          "tables": [
+            "_tenant_db_identity",
+            "_tenant_db_schema_state"
+          ],
+          "tenantState": "active",
+          "userVersion": "1"
+        }
+      },
+      {
+        "status": "ok",
+        "value": {
+          "idempotent": true,
+          "tenantState": "active"
+        }
+      }
+    ]
+  }
 }

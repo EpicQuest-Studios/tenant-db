@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, statSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { TenantDbError } from "../core/errors.js";
@@ -174,4 +174,49 @@ export function sidecarState(paths: SqliteFileSetPaths): "wal-present" | "wal-em
   } catch {
     return "unknown";
   }
+}
+
+
+export type SqliteStagingPurpose = "movement" | "restore" | "archive" | "export" | "erasure" | "backup" | "restore-test" | "provision";
+
+/** Canonical staging location. Provisioning uses the dedicated binding-level
+ * purpose `provision` because SPEC-SQLITE §2.1 has no provisioning enum value. */
+export function stagingDatabaseFileSet(
+  storageRoot: string,
+  purpose: SqliteStagingPurpose,
+  operationId: string,
+  databaseId: DatabaseId,
+): SqliteFileSetPaths {
+  if (!/^[0-9a-f-]{36}$/.test(operationId)) throw storageError("sqlite.stagingDatabaseFileSet", "operationId must be canonical UUID text");
+  const root = canonicalStorageRoot(storageRoot);
+  const validDatabaseId = parseDatabaseId(databaseId);
+  const shardDirectory = path.join(root, "sqlite", "staging", purpose, operationId);
+  const databasePath = path.join(shardDirectory, `${validDatabaseId}.db`);
+  const relative = path.relative(root, databasePath);
+  if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) {
+    throw storageError("sqlite.stagingDatabaseFileSet", "staging database path escapes storageRoot");
+  }
+  return { databasePath, walPath: `${databasePath}-wal`, shmPath: `${databasePath}-shm`, shardDirectory };
+}
+
+/** Atomically publish a verified staged SQLite image into its canonical shard path. */
+export function publishStagedFileSet(storageRoot: string, staging: SqliteFileSetPaths, target: SqliteFileSetPaths): void {
+  const root = canonicalStorageRoot(storageRoot);
+  rejectSymlinkTraversal(root, staging.databasePath, "sqlite.publishStagedFileSet");
+  rejectSymlinkTraversal(root, target.databasePath, "sqlite.publishStagedFileSet");
+  if (!existsSync(staging.databasePath)) throw storageError("sqlite.publishStagedFileSet", "staged database file is missing");
+  if (existsSync(target.databasePath)) throw storageError("sqlite.publishStagedFileSet", "canonical database file already exists");
+  if (existsSync(staging.walPath) && statSync(staging.walPath).size !== 0) {
+    throw storageError("sqlite.publishStagedFileSet", "staged database has a non-empty WAL and is not publishable");
+  }
+  mkdirSync(path.dirname(target.databasePath), { recursive: true, mode: 0o700 });
+  chmodSync(path.dirname(target.databasePath), 0o700);
+  fsyncFileAndContainingDirectory(staging.databasePath);
+  renameSync(staging.databasePath, target.databasePath);
+  chmodSync(target.databasePath, 0o600);
+  for (const sidecar of [staging.walPath, staging.shmPath]) {
+    if (existsSync(sidecar) && statSync(sidecar).size === 0) rmSync(sidecar, { force: true });
+  }
+  fsyncDirectory(path.dirname(target.databasePath));
+  fsyncDirectory(staging.shardDirectory);
 }

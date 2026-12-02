@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createStandaloneSqliteRuntime, type StandaloneSqliteRuntime } from "../../src/controlplane/index.js";
-import { parseTenantId, TenantDbError, type InstanceId, type TenantId } from "../../src/core/index.js";
+import { parseTenantId, TenantDbError, type InstanceId, type TenantId, type TenantTransaction } from "../../src/core/index.js";
 import { detectNodeSqliteFeatures } from "../../src/sqlite/index.js";
 
 function tid(value: string): TenantId { return parseTenantId(value); }
@@ -211,4 +211,114 @@ test("suspended, deleting, and deleted lifecycle states fail closed with stable 
     assert.equal(deleted.closeVerified, true);
     await assert.rejects(f.standalone.runtime.withTenant(tid("acme"), async () => undefined), (error: unknown) => error instanceof TenantDbError && error.code === "TENANT_DELETED");
   } finally { await f.cleanup(); }
+});
+
+
+test("nested savepoint facades are invalidated on release, rollback, and at every depth", async () => {
+  const f = fixture({ executionMode: "direct" });
+  try {
+    await provision(f.standalone);
+    await f.standalone.runtime.withTenant(tid("acme"), async (db) => {
+      await db.transaction(async (tx) => {
+        let capturedNested: TenantTransaction | undefined;
+        let capturedDeep: TenantTransaction | undefined;
+        await tx.transaction(async (nested) => {
+          await nested.execute("INSERT INTO items(name) VALUES ('inside-savepoint')");
+          await nested.transaction(async (deep) => {
+            capturedDeep = deep;
+            await deep.execute("INSERT INTO items(name) VALUES ('inside-deep-savepoint')");
+          });
+          await assert.rejects(capturedDeep!.execute("INSERT INTO items(name) VALUES ('escaped-deep-write')"), (error: unknown) => error instanceof TenantDbError && error.code === "DATABASE_CLOSED");
+          capturedNested = nested;
+        });
+        await assert.rejects(capturedNested!.execute("INSERT INTO items(name) VALUES ('escaped-write')"), (error: unknown) => error instanceof TenantDbError && error.code === "DATABASE_CLOSED");
+        let rollbackCaptured: TenantTransaction | undefined;
+        await assert.rejects(tx.transaction(async (nested) => {
+          rollbackCaptured = nested;
+          await nested.execute("INSERT INTO items(name) VALUES ('rolled-back-savepoint')");
+          throw new Error("rollback savepoint");
+        }), /rollback savepoint/);
+        await assert.rejects(rollbackCaptured!.execute("INSERT INTO items(name) VALUES ('escaped-rollback-write')"), (error: unknown) => error instanceof TenantDbError && error.code === "DATABASE_CLOSED");
+      });
+      const rows = await db.query<{ name: string }>("SELECT name FROM items WHERE name LIKE '%savepoint' OR name LIKE 'escaped%' ORDER BY name");
+      assert.deepEqual(rows.map((row) => row.name), ["inside-deep-savepoint", "inside-savepoint"]);
+    });
+  } finally { await f.cleanup(); }
+});
+
+test("transaction callback timeout invalidates root and nested facades before continuation", async () => {
+  const f = fixture({ executionMode: "direct" });
+  try {
+    await provision(f.standalone);
+    await f.standalone.runtime.withTenant(tid("acme"), async (db) => {
+      let capturedRoot: TenantTransaction | undefined;
+      let capturedNested: TenantTransaction | undefined;
+      await assert.rejects(db.transaction(async (tx) => {
+        capturedRoot = tx;
+        await tx.transaction(async (nested) => {
+          capturedNested = nested;
+        });
+        return await new Promise<void>(() => undefined);
+      }, { timeoutMs: 5 }), (error: unknown) => error instanceof TenantDbError && error.code === "DEADLINE_EXCEEDED");
+      await assert.rejects(capturedRoot!.execute("INSERT INTO items(name) VALUES ('timeout-root-escape')"), (error: unknown) => error instanceof TenantDbError && error.code === "DATABASE_CLOSED");
+      await assert.rejects(capturedNested!.execute("INSERT INTO items(name) VALUES ('timeout-nested-escape')"), (error: unknown) => error instanceof TenantDbError && error.code === "DATABASE_CLOSED");
+      const rows = await db.query("SELECT COUNT(*) AS n FROM items WHERE name LIKE 'timeout-%'");
+      assert.equal((rows[0] as { n: bigint }).n, 0n);
+    });
+  } finally { await f.cleanup(); }
+});
+
+test("worker forced close is wall-clock bounded while a long SQLite operation is running", async () => {
+  const f = fixture({ executionMode: "worker" });
+  try {
+    const result = await provision(f.standalone);
+    let operationError: unknown;
+    const operation = f.standalone.runtime.withTenant(tid("acme"), async (db) => {
+      await db.query("WITH RECURSIVE cnt(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM cnt WHERE x < 2000000000) SELECT count(*) AS c FROM cnt");
+    }).catch((error) => { operationError = error; });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(f.standalone.runtime.backend.queueMetrics().running, 1);
+    const started = performance.now();
+    const close = await f.standalone.runtime.handles.fence(result.databaseId, "bounded-close-test", 50, true);
+    const elapsed = performance.now() - started;
+    await operation;
+    assert.equal(close.closeVerified, true);
+    assert.equal(elapsed < 1000, true, `forced close took ${elapsed}ms`);
+    assert.equal(operationError instanceof TenantDbError, true);
+    assert.equal(["CANCELLED", "DATABASE_CLOSED", "OWNER_FENCED"].includes((operationError as TenantDbError).code), true);
+  } finally { await f.cleanup(); }
+});
+
+test("standalone embedded registry is durable across restart and uses canonical cross-language schema tables", async () => {
+  const f = fixture({ executionMode: "direct" });
+  try {
+    const first = await provision(f.standalone);
+    await f.standalone.runtime.close();
+
+    const DatabaseSync = (await import("node:sqlite")).DatabaseSync;
+    const registry = new DatabaseSync(path.join(f.storageRoot, "controlplane", "registry.db"));
+    try {
+      const tables = registry.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('_tenant_registry_metadata','_tenant_registry_idempotency','tenant_records','lifecycle_operations','placements','schema_units') ORDER BY name").all() as {name:string}[];
+      assert.deepEqual(tables.map((row) => row.name), ["_tenant_registry_idempotency","_tenant_registry_metadata","lifecycle_operations","placements","schema_units","tenant_records"]);
+      const metadata = registry.prepare("SELECT registry_schema_version FROM _tenant_registry_metadata WHERE singleton=1").get() as {registry_schema_version:bigint|number};
+      assert.equal(Number(metadata.registry_schema_version), 1);
+    } finally { registry.close(); }
+
+    const restarted = createStandaloneSqliteRuntime({ storageRoot: f.storageRoot, instanceId: "test-instance" as InstanceId, executionMode: "direct" });
+    try {
+      const tenant = await restarted.tenantDirectory.getTenantById(tid("acme"));
+      assert.equal(tenant.state, "active");
+      assert.equal(tenant.databaseId, first.databaseId);
+      const placement = await restarted.ownershipStore.getPlacement(first.databaseId);
+      assert.equal(placement.state, "active");
+      await restarted.runtime.withTenant(tid("acme"), async (db) => {
+        const rows = await db.query("SELECT count(*) AS n FROM items");
+        assert.equal(typeof (rows[0] as {n:bigint}).n, "bigint");
+      });
+    } finally {
+      await restarted.runtime.close().catch(() => undefined);
+    }
+  } finally {
+    rmSync(f.storageRoot, { recursive: true, force: true });
+  }
 });

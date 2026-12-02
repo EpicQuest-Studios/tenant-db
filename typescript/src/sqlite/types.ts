@@ -288,6 +288,7 @@ export interface SqliteBackend {
   invoke<T = unknown>(request: SqliteBackendRequest, options?: CallOptions): Promise<T>;
   workerIndexFor(databaseId: DatabaseId): number | undefined;
   queueMetrics(): SqliteQueueMetrics;
+  cancelDatabase(databaseId: DatabaseId, generation: bigint, reason: string): Promise<void>;
   close(options?: CallOptions): Promise<void>;
 }
 

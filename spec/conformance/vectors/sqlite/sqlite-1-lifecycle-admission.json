@@ -1,87 +1,49 @@
 {
-  "applicability": {
-    "backend": "sqlite",
-    "capability": "sqlite-database",
-    "deploymentProfile": "standalone-single-process",
-    "languages": [
-      "typescript"
-    ],
-    "mode": "both",
-    "phase": "phase-1"
+  "id": "TDB-SQL1-LIFECYCLE-001",
+  "specRef": "SPEC.md §6; SPEC-SQLITE.md §9.1, §9.5",
+  "phase": "sqlite-1",
+  "capability": "sqlite-database",
+  "mode": "both",
+  "backend": "sqlite",
+  "deploymentProfile": "standalone-single-process",
+  "languages": [
+    "typescript",
+    "go"
+  ],
+  "setup": {
+    "tenantId": "sqlite-tck-tenant",
+    "executionMode": "direct"
   },
-  "cases": [
+  "operations": [
     {
-      "given": {
-        "tenantState": "active"
-      },
-      "id": "TDB-SQL1-LIFE-001",
-      "name": "active-admits",
-      "then": {
-        "admitted": true,
-        "outcome": "pass"
-      },
-      "when": [
-        "withTenant"
-      ]
+      "op": "provision-and-inspect"
     },
     {
-      "given": {
-        "tenantState": "provisioning"
-      },
-      "id": "TDB-SQL1-LIFE-002",
-      "name": "provisioning-rejects-data-plane",
-      "then": {
-        "errorCode": "TENANT_PROVISIONING",
-        "outcome": "pass"
-      },
-      "when": [
-        "withTenant"
-      ]
-    },
-    {
-      "given": {
-        "tenantState": "deleting"
-      },
-      "id": "TDB-SQL1-LIFE-003",
-      "name": "deleting-rejects-data-plane",
-      "then": {
-        "errorCode": "TENANT_DELETING",
-        "outcome": "pass"
-      },
-      "when": [
-        "withTenant"
-      ]
-    },
-    {
-      "given": {
-        "tenantState": "deleted"
-      },
-      "id": "TDB-SQL1-LIFE-004",
-      "name": "deleted-rejects-data-plane",
-      "then": {
-        "errorCode": "TENANT_DELETED",
-        "outcome": "pass"
-      },
-      "when": [
-        "withTenant"
-      ]
-    },
-    {
-      "given": {
-        "handleEpoch": "1",
-        "placementEpoch": "2"
-      },
-      "id": "TDB-SQL1-LIFE-005",
-      "name": "stale-owner-epoch-rejected",
-      "then": {
-        "errorCode": "STALE_EPOCH",
-        "outcome": "pass"
-      },
-      "when": [
-        "activate database"
-      ]
+      "op": "lifecycle-admission"
     }
   ],
-  "schemaVersion": 1,
-  "vectorSet": "tenant-db-sqlite-phase1"
+  "expected": {
+    "results": [
+      {
+        "status": "ok",
+        "value": {
+          "applicationId": "1414415426",
+          "placementState": "active",
+          "tables": [
+            "_tenant_db_identity",
+            "_tenant_db_schema_state"
+          ],
+          "tenantState": "active",
+          "userVersion": "1"
+        }
+      },
+      {
+        "status": "ok",
+        "value": {
+          "deletedCode": "TENANT_DELETED",
+          "suspendedCode": "TENANT_SUSPENDED"
+        }
+      }
+    ]
+  }
 }

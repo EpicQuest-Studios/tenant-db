@@ -214,6 +214,9 @@ export class SqliteHandleManager {
     const deadlineMs = Date.parse(token.deadlineAt);
     let cancelled = 0;
     if (Date.now() >= deadlineMs || entry.state === "fenced" || entry.state === "deleting") {
+      if (entry.leases.size > 0) {
+        await this.backend.cancelDatabase(token.databaseId, entry.generation, token.reason);
+      }
       for (const lease of [...entry.leases.values()]) {
         lease.cancel();
         lease.release();
