@@ -313,26 +313,6 @@ func ContextError(op string, err error) error {
 	return err
 }
 
-// SerializedCause is the binding-defined canonical representation of one
-// element in a cause chain. Untyped causes carry only type and message; callers
-// must not attach privacy-unsafe error text.
-type SerializedCause struct {
-	Type    string    `json:"type"`
-	Message string    `json:"message"`
-	Code    ErrorCode `json:"code,omitempty"`
-	Op      string    `json:"op,omitempty"`
-}
-
-func (c SerializedCause) Error() string { return c.Message }
-
-type serializedCauseError struct {
-	SerializedCause
-	cause error
-}
-
-func (e *serializedCauseError) Error() string { return e.Message }
-func (e *serializedCauseError) Unwrap() error { return e.cause }
-
 type errorWire struct {
 	Code          ErrorCode      `json:"code"`
 	Op            string         `json:"op"`
@@ -368,20 +348,6 @@ func (e *Error) UnmarshalJSON(data []byte) error {
 	return UnmarshalCanonical(data, e)
 }
 
-func deserializeCauseChain(chain []SerializedCause) error {
-	var cause error
-	for i := len(chain) - 1; i >= 0; i-- {
-		entry := chain[i]
-		if entry.Code != "" {
-			cause = &Error{Code: entry.Code, Op: entry.Op, Message: entry.Message, Cause: cause}
-		} else {
-			copied := entry
-			cause = &serializedCauseError{SerializedCause: copied, cause: cause}
-		}
-	}
-	return cause
-}
-
 func (e *Error) decodeCanonicalJSON(root any) error {
 	var wire errorWire
 	if err := decodeCanonicalValue(root, reflect.ValueOf(&wire).Elem(), "$"); err != nil {
@@ -397,14 +363,7 @@ func (e *Error) decodeCanonicalJSON(root any) error {
 		}
 		cause = nested
 	case []any:
-		// Accept the original Go binding's array chain for compatibility with
-		// already-persisted Phase 0 payloads. New serialization always uses the
-		// cross-language nested typed-cause object.
-		var chain []SerializedCause
-		if err := decodeCanonicalValue(encodedCause, reflect.ValueOf(&chain).Elem(), "$.cause"); err != nil {
-			return err
-		}
-		cause = deserializeCauseChain(chain)
+		return fmt.Errorf("$.cause: expected typed-error object, got legacy array form")
 	default:
 		return fmt.Errorf("$.cause: expected typed-error object")
 	}

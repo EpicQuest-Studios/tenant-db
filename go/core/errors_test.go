@@ -100,22 +100,11 @@ func TestErrorCanonicalWireRoundTrip(t *testing.T) {
 	}
 }
 
-func TestErrorWireAcceptsLegacyGoCauseArrayAndSerializesNestedCause(t *testing.T) {
+func TestErrorWireRejectsLegacyGoCauseArray(t *testing.T) {
 	input := []byte(`{"cause":[{"code":"STALE_EPOCH","message":"newer epoch exists","op":"ownership.cas","type":"tenantdb.Error"}],"code":"OWNER_FENCED","message":"owner generation fenced","op":"ownership.validate","retryable":false}`)
 	var out Error
-	if err := json.Unmarshal(input, &out); err != nil {
-		t.Fatalf("legacy array-chain decode: %v", err)
-	}
-	cause, ok := out.Cause.(*Error)
-	if !ok || cause.Code != ErrorCodeStaleEpoch {
-		t.Fatalf("legacy typed cause not reconstructed: %#v", out.Cause)
-	}
-	data, err := json.Marshal(&out)
-	if err != nil {
-		t.Fatalf("reserialize: %v", err)
-	}
-	if !strings.Contains(string(data), `"cause":{"code":"STALE_EPOCH"`) || strings.Contains(string(data), `"type":"tenantdb.Error"`) {
-		t.Fatalf("legacy cause was not migrated to nested typed wire form: %s", data)
+	if err := json.Unmarshal(input, &out); err == nil || !strings.Contains(err.Error(), "legacy array form") {
+		t.Fatalf("legacy array-chain cause was not rejected cleanly: %v", err)
 	}
 }
 

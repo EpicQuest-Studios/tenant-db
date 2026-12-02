@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
+	"github.com/klauspost/compress/zstd"
 )
 
 // Vector is the runner's Phase 0 vector envelope. It accepts both the original
@@ -227,54 +228,60 @@ const (
 	OutcomeSkip OutcomeStatus = "skip"
 )
 
-// OperationResult is the machine-readable outcome for one operation inside a
-// shared-schema vector. Actual and Expected use the language-neutral
-// {"status","value"|"error"} result envelope.
+// OperationResult is the normalized machine-readable outcome for one operation
+// inside a vector. Actual and Expected use the language-neutral
+// {"status","value"|"error"} result envelope for shared-schema core-0 vectors.
 type OperationResult struct {
 	Index     int           `json:"index"`
 	Operation string        `json:"operation"`
 	Status    OutcomeStatus `json:"status"`
-	Actual    any           `json:"actual,omitempty"`
+	Actual    any           `json:"actual"`
 	Expected  any           `json:"expected,omitempty"`
-	Error     string        `json:"error,omitempty"`
+	Error     string        `json:"-"`
 }
 
-// VectorResult is the machine-readable outcome for one vector.
+// VectorResult is the normalized machine-readable outcome for one vector.
 type VectorResult struct {
-	ID            string            `json:"id"`
-	Operation     string            `json:"operation"`
-	Status        OutcomeStatus     `json:"status"`
-	Actual        any               `json:"actual,omitempty"`
-	Expected      any               `json:"expected,omitempty"`
-	Operations    []OperationResult `json:"operations,omitempty"`
-	Error         string            `json:"error,omitempty"`
-	ErrorCode     string            `json:"errorCode,omitempty"`
-	DurationNanos int64             `json:"durationNanos"`
-	File          string            `json:"file,omitempty"`
+	VectorID   string            `json:"vectorId"`
+	Status     OutcomeStatus     `json:"status"`
+	Operations []OperationResult `json:"operations"`
+	Error      string            `json:"-"`
+	ErrorCode  string            `json:"-"`
+	File       string            `json:"-"`
 }
 
-// Report is the machine-readable core-0 conformance report.
+// Report is the normalized, deterministic machine-readable core-0 conformance
+// report shared with TypeScript. It intentionally excludes timing data, local
+// file paths, language labels, and other environment diagnostics.
 type Report struct {
-	Language string         `json:"language"`
-	Suite    string         `json:"suite"`
-	Total    int            `json:"total"`
-	Passed   int            `json:"passed"`
-	Failed   int            `json:"failed"`
-	Skipped  int            `json:"skipped"`
-	Results  []VectorResult `json:"results"`
+	ReportVersion int            `json:"reportVersion"`
+	Phase         string         `json:"phase"`
+	Status        OutcomeStatus  `json:"status"`
+	VectorCount   int            `json:"vectorCount"`
+	Passed        int            `json:"passed"`
+	Failed        int            `json:"failed"`
+	Skipped       int            `json:"skipped"`
+	Outcomes      []VectorResult `json:"outcomes"`
 }
 
 func (r *Report) add(result VectorResult) {
-	r.Total++
 	switch result.Status {
 	case OutcomePass:
 		r.Passed++
 	case OutcomeFail:
 		r.Failed++
-	case OutcomeSkip:
-		r.Skipped++
 	}
-	r.Results = append(r.Results, result)
+	r.Outcomes = append(r.Outcomes, result)
+	r.VectorCount = len(r.Outcomes)
+}
+
+func (r *Report) finish() {
+	sort.Slice(r.Outcomes, func(i, j int) bool { return r.Outcomes[i].VectorID < r.Outcomes[j].VectorID })
+	if r.Failed == 0 {
+		r.Status = OutcomePass
+	} else {
+		r.Status = OutcomeFail
+	}
 }
 
 // RunCore0Vectors loads and executes core-0 vectors from dir. JSON files may
@@ -295,13 +302,11 @@ func RunCore0Vectors(ctx context.Context, dir string, options RunOptions) (*Repo
 	if err != nil {
 		return nil, err
 	}
-	report := &Report{Language: options.Language, Suite: "core-0", Results: make([]VectorResult, 0, len(vectors))}
+	report := &Report{ReportVersion: 1, Phase: "core-0", Status: OutcomePass, Outcomes: make([]VectorResult, 0, len(vectors))}
 	for _, item := range vectors {
-		result := VectorResult{ID: item.Vector.ID, Operation: vectorOperationLabel(item.Vector), File: item.File}
+		result := VectorResult{VectorID: item.Vector.ID, File: item.File}
 		if !appliesToGoCore0(item.Vector) {
-			result.Status = OutcomeSkip
-			result.Error = "vector applicability does not include go/core-0"
-			report.add(result)
+			report.Skipped++
 			continue
 		}
 		start := options.Clock.Now()
@@ -331,9 +336,18 @@ func RunCore0Vectors(ctx context.Context, dir string, options RunOptions) (*Repo
 			evalErr = err
 			pass = false
 		}
-		result.DurationNanos = options.Clock.Now().Sub(start).Nanoseconds()
-		result.Actual = canonicalOutcomeValue(actual)
-		result.Expected = expectation
+		_ = options.Clock.Now().Sub(start)
+		actual = canonicalOutcomeValue(actual)
+		if len(result.Operations) == 0 {
+			operationStatus := OutcomeFail
+			if pass {
+				operationStatus = OutcomePass
+			}
+			result.Operations = []OperationResult{{
+				Index: 0, Operation: vectorOperationLabel(item.Vector), Status: operationStatus,
+				Actual: actual, Expected: expectation,
+			}}
+		}
 		if pass {
 			result.Status = OutcomePass
 		} else {
@@ -346,9 +360,15 @@ func RunCore0Vectors(ctx context.Context, dir string, options RunOptions) (*Repo
 			} else {
 				result.Error = "actual outcome does not match expectation"
 			}
+			for i := range result.Operations {
+				if result.Operations[i].Status == OutcomeFail {
+					result.Operations[i].Error = result.Error
+				}
+			}
 		}
 		report.add(result)
 	}
+	report.finish()
 	return report, nil
 }
 
@@ -682,7 +702,6 @@ func canonicalOutcomeValue(v any) any {
 	}
 	var out any
 	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
 	if err := dec.Decode(&out); err != nil {
 		return string(data)
 	}
@@ -692,7 +711,16 @@ func canonicalOutcomeValue(v any) any {
 // CoreVectorEvaluator implements the small Phase 0 core operation vocabulary.
 // Additional operation families are registered/wired as shared vector schema
 // categories land; unsupported operations fail explicitly rather than passing.
-type CoreVectorEvaluator struct{}
+type CoreVectorEvaluator struct {
+	assertOperationCanStart func(context.Context, core.CallOptions, time.Time) error
+}
+
+func (e CoreVectorEvaluator) assertCanStart(ctx context.Context, options core.CallOptions, now time.Time) error {
+	if e.assertOperationCanStart != nil {
+		return e.assertOperationCanStart(ctx, options, now)
+	}
+	return core.AssertOperationCanStart(ctx, options, now)
+}
 
 func (CoreVectorEvaluator) Evaluate(ctx context.Context, vector Vector) (any, error) {
 	if err := core.ContextError("tck.vector", ctx.Err()); err != nil {
@@ -981,7 +1009,7 @@ func decodeHexField(operation map[string]any, key string) ([]byte, error) {
 // EvaluateOperation implements every operation in the language-neutral core-0
 // shared-vector schema. Operations return the value member of the language-neutral
 // result envelope; errors are normalized by the runner into stable code/kind objects.
-func (CoreVectorEvaluator) EvaluateOperation(ctx context.Context, vector Vector, operation map[string]any, index int) (any, error) {
+func (evaluator CoreVectorEvaluator) EvaluateOperation(ctx context.Context, vector Vector, operation map[string]any, index int) (any, error) {
 	_ = vector
 	_ = index
 	if err := core.ContextError("tck.vector.operation", ctx.Err()); err != nil {
@@ -1009,7 +1037,7 @@ func (CoreVectorEvaluator) EvaluateOperation(ctx context.Context, vector Vector,
 	case "deserialize-error":
 		return evaluateSharedDeserializeError(operation)
 	case "simulate-prestart":
-		return evaluateSharedSimulatePrestart(operation), nil
+		return evaluatorEvaluateSharedSimulatePrestart(ctx, evaluator, operation)
 	case "deadline-check":
 		return evaluateSharedDeadlineCheck(operation)
 	case "encode-tdba1":
@@ -1063,7 +1091,6 @@ func parseStrictCanonicalJSON(text string) (any, error) {
 	}
 	var value any
 	dec := json.NewDecoder(bytes.NewReader(canonical))
-	dec.UseNumber()
 	if err := dec.Decode(&value); err != nil {
 		return nil, newKindError("invalid-json", err.Error())
 	}
@@ -1096,7 +1123,6 @@ func evaluateSharedValidateRecord(operation map[string]any) (any, error) {
 	}
 	var wire any
 	dec := json.NewDecoder(bytes.NewReader(wireBytes))
-	dec.UseNumber()
 	if err := dec.Decode(&wire); err != nil {
 		return nil, err
 	}
@@ -1284,7 +1310,6 @@ func sharedErrorWire(document any) (*core.Error, any, error) {
 	}
 	var wire any
 	dec := json.NewDecoder(bytes.NewReader(wireBytes))
-	dec.UseNumber()
 	if err := dec.Decode(&wire); err != nil {
 		return nil, nil, invalidErrorWire(err.Error())
 	}
@@ -1295,17 +1320,31 @@ func invalidErrorWire(message string) error {
 	return newKindError("invalid-error-wire", message)
 }
 
-func evaluateSharedSimulatePrestart(operation map[string]any) any {
+func evaluatorEvaluateSharedSimulatePrestart(ctx context.Context, evaluator CoreVectorEvaluator, operation map[string]any) (any, error) {
+	callCtx := ctx
 	if optionalOperationBool(operation, "signalAborted") {
-		return map[string]any{"outcome": "error", "code": "CANCELLED", "sideEffectCount": 0}
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		callCtx = cancelled
 	}
+	options := core.CallOptions{Context: callCtx}
 	if deadlineValue, exists := operation["deadlineMs"]; exists {
-		deadline, err := operationInt64(deadlineValue, "deadlineMs")
-		if err == nil && deadline == 0 {
-			return map[string]any{"outcome": "error", "code": "DEADLINE_EXCEEDED", "sideEffectCount": 0}
+		deadlineMS, err := operationInt64(deadlineValue, "deadlineMs")
+		if err != nil {
+			return nil, err
 		}
+		deadline := time.Duration(deadlineMS) * time.Millisecond
+		options.Deadline = &deadline
 	}
-	return map[string]any{"outcome": "completed", "sideEffectCount": 1}
+	sideEffectCount := 0
+	if err := evaluator.assertCanStart(callCtx, options, time.UnixMilli(0).UTC()); err != nil {
+		if code, ok := core.CodeOf(err); ok {
+			return map[string]any{"outcome": "error", "code": string(code), "sideEffectCount": sideEffectCount}, nil
+		}
+		return nil, err
+	}
+	sideEffectCount++
+	return map[string]any{"outcome": "completed", "sideEffectCount": sideEffectCount}, nil
 }
 
 func evaluateSharedDeadlineCheck(operation map[string]any) (any, error) {
@@ -1314,7 +1353,7 @@ func evaluateSharedDeadlineCheck(operation map[string]any) (any, error) {
 		// TypeScript defaults a missing startMs to zero.
 		start = 0
 	}
-	deadline, err := requiredOperationInt64(operation, "deadlineMs")
+	deadlineMS, err := requiredOperationInt64(operation, "deadlineMs")
 	if err != nil {
 		return nil, err
 	}
@@ -1322,13 +1361,21 @@ func evaluateSharedDeadlineCheck(operation map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	check := func(now int64) string {
-		if now-start >= deadline {
-			return "DEADLINE_EXCEEDED"
+	startTime := time.UnixMilli(start).UTC()
+	deadline, err := core.NewOperationDeadline(time.Duration(deadlineMS)*time.Millisecond, startTime)
+	if err != nil {
+		return nil, err
+	}
+	check := func(now time.Time) string {
+		if err := deadline.Check("tck.deadlineCheck", now); err != nil {
+			if code, ok := core.CodeOf(err); ok {
+				return string(code)
+			}
+			return "unexpected-error"
 		}
 		return "ok"
 	}
-	return map[string]any{"before": check(start), "advanceMs": int(advance), "after": check(start + advance)}, nil
+	return map[string]any{"before": check(startTime), "advanceMs": int(advance), "after": check(startTime.Add(time.Duration(advance) * time.Millisecond))}, nil
 }
 
 func evaluateSharedEncodeTDBA1(ctx context.Context, operation map[string]any) (any, error) {
@@ -1458,11 +1505,10 @@ func evaluateSharedValidateTDBTAR1(operation map[string]any) (any, error) {
 	return map[string]any{"valid": true, "byteLength": len(archive), "entries": entries}, nil
 }
 
-// conformanceZstdCodec is a deliberately small, standard-library-only zstd
-// frame hook for the core-0 shared vectors. The current golden vector uses a
-// valid single-segment frame containing raw blocks; compressed-block decoding is
-// an adapter responsibility outside core-0. Encoding emits valid raw-block
-// frames, which is sufficient for deterministic hook round trips.
+// conformanceZstdCodec is the real streaming zstd adapter used by the Go TCK.
+// It lives outside core so core retains zero external dependencies while the
+// conformance harness verifies ordinary compressed zstd frames, not merely a
+// raw/RLE subset.
 type conformanceZstdCodec struct{}
 
 var conformanceZstdOnce sync.Once
@@ -1476,193 +1522,15 @@ func ensureConformanceZstdCodec() error {
 }
 
 func (conformanceZstdCodec) NewWriter(dst io.Writer) (io.WriteCloser, error) {
-	return &rawZstdFrameWriter{dst: dst}, nil
+	return zstd.NewWriter(dst, zstd.WithEncoderConcurrency(1))
 }
 
 func (conformanceZstdCodec) NewReader(src io.Reader) (io.ReadCloser, error) {
-	return &rawZstdFrameReader{src: src}, nil
-}
-
-type rawZstdFrameReader struct {
-	src     io.Reader
-	payload []byte
-	offset  int
-	loaded  bool
-	err     error
-}
-
-func (r *rawZstdFrameReader) Read(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
+	decoder, err := zstd.NewReader(src, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		return nil, err
 	}
-	if !r.loaded {
-		r.loaded = true
-		var compressed []byte
-		compressed, r.err = io.ReadAll(r.src)
-		if r.err == nil {
-			r.payload, r.err = decompressRawZstdFrame(compressed)
-		}
-	}
-	if r.err != nil {
-		return 0, r.err
-	}
-	if r.offset >= len(r.payload) {
-		return 0, io.EOF
-	}
-	n := copy(p, r.payload[r.offset:])
-	r.offset += n
-	return n, nil
-}
-
-func (r *rawZstdFrameReader) Close() error { return nil }
-
-type rawZstdFrameWriter struct {
-	dst    io.Writer
-	buf    bytes.Buffer
-	closed bool
-}
-
-func (w *rawZstdFrameWriter) Write(p []byte) (int, error) {
-	if w.closed {
-		return 0, errors.New("zstd frame writer is closed")
-	}
-	return w.buf.Write(p)
-}
-
-func (w *rawZstdFrameWriter) Close() error {
-	if w.closed {
-		return nil
-	}
-	w.closed = true
-	frame := compressRawZstdFrame(w.buf.Bytes())
-	_, err := writeAll(w.dst, frame)
-	return err
-}
-
-func writeAll(w io.Writer, data []byte) (int, error) {
-	total := 0
-	for len(data) != 0 {
-		n, err := w.Write(data)
-		total += n
-		data = data[n:]
-		if err != nil {
-			return total, err
-		}
-		if n == 0 {
-			return total, io.ErrShortWrite
-		}
-	}
-	return total, nil
-}
-
-func compressRawZstdFrame(payload []byte) []byte {
-	var out bytes.Buffer
-	out.Write([]byte{0x28, 0xb5, 0x2f, 0xfd})
-	// No content-size or checksum fields; a zero window descriptor selects the
-	// minimum window and is valid for the tiny deterministic conformance payloads.
-	out.WriteByte(0x00)
-	out.WriteByte(0x00)
-	const maxRawBlock = 128 * 1024
-	if len(payload) == 0 {
-		writeZstdBlockHeader(&out, true, 0, 0)
-		return out.Bytes()
-	}
-	for offset := 0; offset < len(payload); {
-		size := len(payload) - offset
-		if size > maxRawBlock {
-			size = maxRawBlock
-		}
-		last := offset+size == len(payload)
-		writeZstdBlockHeader(&out, last, 0, size)
-		out.Write(payload[offset : offset+size])
-		offset += size
-	}
-	return out.Bytes()
-}
-
-func writeZstdBlockHeader(out *bytes.Buffer, last bool, blockType int, size int) {
-	value := uint32(size)<<3 | uint32(blockType&0x3)<<1
-	if last {
-		value |= 1
-	}
-	out.WriteByte(byte(value))
-	out.WriteByte(byte(value >> 8))
-	out.WriteByte(byte(value >> 16))
-}
-
-func decompressRawZstdFrame(data []byte) ([]byte, error) {
-	if len(data) < 5 || !bytes.Equal(data[:4], []byte{0x28, 0xb5, 0x2f, 0xfd}) {
-		return nil, errors.New("invalid zstd frame magic")
-	}
-	pos := 4
-	descriptor := data[pos]
-	pos++
-	fcsFlag := descriptor >> 6
-	singleSegment := descriptor&0x20 != 0
-	contentChecksum := descriptor&0x04 != 0
-	dictionaryIDFlag := descriptor & 0x03
-	if contentChecksum {
-		return nil, errors.New("zstd content checksum frames are outside the conformance raw-frame subset")
-	}
-	if !singleSegment {
-		pos++ // window descriptor
-	}
-	dictionarySizes := []int{0, 1, 2, 4}
-	pos += dictionarySizes[dictionaryIDFlag]
-	frameContentSizeBytes := 0
-	switch fcsFlag {
-	case 0:
-		if singleSegment {
-			frameContentSizeBytes = 1
-		}
-	case 1:
-		frameContentSizeBytes = 2
-	case 2:
-		frameContentSizeBytes = 4
-	case 3:
-		frameContentSizeBytes = 8
-	}
-	pos += frameContentSizeBytes
-	if pos > len(data) {
-		return nil, errors.New("truncated zstd frame header")
-	}
-	var out bytes.Buffer
-	for {
-		if pos+3 > len(data) {
-			return nil, errors.New("truncated zstd block header")
-		}
-		header := int(data[pos]) | int(data[pos+1])<<8 | int(data[pos+2])<<16
-		pos += 3
-		last := header&1 != 0
-		blockType := (header >> 1) & 0x3
-		size := header >> 3
-		switch blockType {
-		case 0:
-			if pos+size > len(data) {
-				return nil, errors.New("truncated raw zstd block")
-			}
-			out.Write(data[pos : pos+size])
-			pos += size
-		case 1:
-			if pos >= len(data) {
-				return nil, errors.New("truncated RLE zstd block")
-			}
-			value := data[pos]
-			pos++
-			out.Write(bytes.Repeat([]byte{value}, size))
-		case 2:
-			return nil, errors.New("compressed zstd blocks require an external zstd adapter")
-		default:
-			return nil, errors.New("reserved zstd block type")
-		}
-		if last {
-			break
-		}
-	}
-	if pos != len(data) {
-		return nil, errors.New("trailing bytes after zstd frame")
-	}
-	return out.Bytes(), nil
+	return decoder.IOReadCloser(), nil
 }
 
 // WriteReportJSON writes a deterministic machine-readable report.
