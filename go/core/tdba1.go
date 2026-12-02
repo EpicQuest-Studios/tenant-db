@@ -487,9 +487,6 @@ func ReadEnvelope(ctx context.Context, src io.Reader, dst io.Writer, options Env
 		if capErr != nil {
 			return nil, WrapError(ErrorCodeArtifactFormatUnsupported, "tdba1.read", "invalid artifact encryption cap", false, capErr)
 		}
-		if manifest.Compression == ArtifactCompressionNone && manifest.PayloadByteLength > encryptedPayloadCap-16 {
-			return nil, NewError(ErrorCodeArtifactFormatUnsupported, "tdba1.read", "AES-256-GCM artifact payload exceeds 32 GiB", false)
-		}
 		decryptor, err = newGCMDecryptReaderWithLimit(ctxSrc, dataKey, nonce, aad, encryptedPayloadCap)
 		if err != nil {
 			return nil, WrapError(ErrorCodeArtifactFormatUnsupported, "tdba1.read", "cannot initialize artifact decryption", false, err)

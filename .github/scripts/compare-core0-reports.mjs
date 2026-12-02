@@ -6,11 +6,12 @@
 // contract; Go keeps only the normalized outcomes surface.
 import { readFile, writeFile } from 'node:fs/promises';
 
-const [tsPath, goPath, tsOut = '/tmp/ts-core0-normalized.json', goOut = '/tmp/go-core0-normalized.json'] = process.argv.slice(2);
-if (!tsPath || !goPath) {
-  console.error('usage: compare-core0-reports.mjs <typescript-report.json> <go-report.json> [ts-normalized-out] [go-normalized-out]');
+const args = process.argv.slice(2);
+if (args.length === 1 || args.length > 4) {
+  console.error('usage: compare-core0-reports.mjs [typescript-report.json go-report.json] [ts-normalized-out] [go-normalized-out]');
   process.exit(64);
 }
+const [tsPath = '/tmp/ts-core0-report.json', goPath = '/tmp/go-core0-report.json', tsOut = '/tmp/ts-core0-normalized.json', goOut = '/tmp/go-core0-normalized.json'] = args;
 
 function normalize(value) {
   if (Array.isArray(value)) {

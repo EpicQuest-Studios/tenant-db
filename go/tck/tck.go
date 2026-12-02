@@ -1006,6 +1006,76 @@ func decodeHexField(operation map[string]any, key string) ([]byte, error) {
 	return decoded, nil
 }
 
+func operationMaxEncryptedPayloadBytes(operation map[string]any) (int64, error) {
+	raw, exists := operation["maxEncryptedPayloadBytes"]
+	if !exists {
+		return 0, nil
+	}
+	text, ok := raw.(string)
+	if !ok || !canonicalNonnegativeDecimalString(text) {
+		return 0, errors.New("maxEncryptedPayloadBytes must be a canonical nonnegative decimal string")
+	}
+	value, err := strconv.ParseInt(text, 10, 64)
+	if err != nil {
+		return int64(9223372036854775807), nil
+	}
+	if value == 0 {
+		return 0, core.NewError(core.ErrorCodeArtifactFormatUnsupported, "tdba1.options", "maxEncryptedPayloadBytes test seam must include the 16-byte GCM tag", false)
+	}
+	return value, nil
+}
+
+func canonicalNonnegativeDecimalString(text string) bool {
+	if text == "" {
+		return false
+	}
+	if len(text) > 1 && text[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(text); i++ {
+		if text[i] < '0' || text[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func tdba1WriteOptions(operation map[string]any) (core.EnvelopeWriteOptions, error) {
+	options := core.EnvelopeWriteOptions{}
+	var err error
+	if _, exists := operation["dataKeyHex"]; exists {
+		options.DataKey, err = decodeHexField(operation, "dataKeyHex")
+		if err != nil {
+			return options, err
+		}
+		options.Nonce, err = decodeHexField(operation, "nonceHex")
+		if err != nil {
+			return options, err
+		}
+	}
+	options.MaxEncryptedPayloadBytes, err = operationMaxEncryptedPayloadBytes(operation)
+	if err != nil {
+		return options, err
+	}
+	return options, nil
+}
+
+func tdba1ReadOptions(operation map[string]any) (core.EnvelopeReadOptions, error) {
+	options := core.EnvelopeReadOptions{}
+	var err error
+	if _, exists := operation["dataKeyHex"]; exists {
+		options.DataKey, err = decodeHexField(operation, "dataKeyHex")
+		if err != nil {
+			return options, err
+		}
+	}
+	options.MaxEncryptedPayloadBytes, err = operationMaxEncryptedPayloadBytes(operation)
+	if err != nil {
+		return options, err
+	}
+	return options, nil
+}
+
 // EvaluateOperation implements every operation in the language-neutral core-0
 // shared-vector schema. Operations return the value member of the language-neutral
 // result envelope; errors are normalized by the runner into stable code/kind objects.
@@ -1044,6 +1114,8 @@ func (evaluator CoreVectorEvaluator) EvaluateOperation(ctx context.Context, vect
 		return evaluateSharedEncodeTDBA1(ctx, operation)
 	case "decode-tdba1":
 		return evaluateSharedDecodeTDBA1(ctx, operation)
+	case "roundtrip-tdba1":
+		return evaluateSharedRoundtripTDBA1(ctx, operation)
 	case "validate-tdbtar1":
 		return evaluateSharedValidateTDBTAR1(operation)
 	default:
@@ -1102,18 +1174,28 @@ func evaluateSharedValidateRecord(operation map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if recordType != "TenantRecord" {
-		return nil, fmt.Errorf("unknown recordType %q", recordType)
-	}
 	document, exists := operation["document"]
 	if !exists {
 		return nil, errors.New("validate-record requires document")
 	}
+	switch recordType {
+	case "TenantRecord":
+		return validateSharedRecord[core.TenantRecord](document)
+	case "RetentionPolicy":
+		return validateSharedRecord[core.RetentionPolicy](document)
+	case "PlacementNamespace":
+		return validateSharedRecord[core.PlacementNamespace](document)
+	default:
+		return nil, fmt.Errorf("unknown recordType %q", recordType)
+	}
+}
+
+func validateSharedRecord[T any](document any) (any, error) {
 	documentBytes, err := core.MarshalCanonical(document)
 	if err != nil {
 		return nil, recordValidationError(err)
 	}
-	var record core.TenantRecord
+	var record T
 	if err := core.UnmarshalCanonical(documentBytes, &record); err != nil {
 		return nil, recordValidationError(err)
 	}
@@ -1134,7 +1216,9 @@ func recordValidationError(err error) error {
 	switch {
 	case strings.Contains(message, "unknown field"):
 		return newKindError("unknown-field", message)
-	case strings.Contains(message, "missing required field"):
+	case strings.Contains(message, "missing required field"),
+		strings.Contains(message, "databaseId is required"),
+		strings.Contains(message, "physicalShardIndex is required"):
 		return newKindError("missing-field", message)
 	case strings.Contains(message, "value out of range"):
 		return newKindError("invalid-field-value", message)
@@ -1379,6 +1463,9 @@ func evaluateSharedDeadlineCheck(operation map[string]any) (any, error) {
 }
 
 func evaluateSharedEncodeTDBA1(ctx context.Context, operation map[string]any) (any, error) {
+	if err := ensureConformanceZstdCodec(); err != nil {
+		return nil, err
+	}
 	manifest, err := operationManifest(operation)
 	if err != nil {
 		return nil, err
@@ -1387,16 +1474,9 @@ func evaluateSharedEncodeTDBA1(ctx context.Context, operation map[string]any) (a
 	if err != nil {
 		return nil, err
 	}
-	options := core.EnvelopeWriteOptions{}
-	if _, exists := operation["dataKeyHex"]; exists {
-		options.DataKey, err = decodeHexField(operation, "dataKeyHex")
-		if err != nil {
-			return nil, err
-		}
-		options.Nonce, err = decodeHexField(operation, "nonceHex")
-		if err != nil {
-			return nil, err
-		}
+	options, err := tdba1WriteOptions(operation)
+	if err != nil {
+		return nil, err
 	}
 	var envelope bytes.Buffer
 	written, err := core.WriteEnvelope(ctx, &envelope, manifest, bytes.NewReader(payload), options)
@@ -1449,12 +1529,9 @@ func evaluateSharedDecodeTDBA1(ctx context.Context, operation map[string]any) (a
 	if err != nil {
 		return nil, err
 	}
-	options := core.EnvelopeReadOptions{}
-	if _, exists := operation["dataKeyHex"]; exists {
-		options.DataKey, err = decodeHexField(operation, "dataKeyHex")
-		if err != nil {
-			return nil, err
-		}
+	options, err := tdba1ReadOptions(operation)
+	if err != nil {
+		return nil, err
 	}
 	var plaintext bytes.Buffer
 	if _, err := core.ReadEnvelope(ctx, bytes.NewReader(envelope), &plaintext, options); err != nil {
@@ -1476,6 +1553,158 @@ func evaluateSharedDecodeTDBA1(ctx context.Context, operation map[string]any) (a
 		"storedByteLength":    strconv.Itoa(len(envelope)),
 		"storedSha256":        core.SHA256Hex(envelope),
 	}, nil
+}
+
+func evaluateSharedRoundtripTDBA1(ctx context.Context, operation map[string]any) (any, error) {
+	if err := ensureConformanceZstdCodec(); err != nil {
+		return nil, err
+	}
+	manifest, err := operationManifest(operation)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := decodeHexField(operation, "payloadHex")
+	if err != nil {
+		return nil, err
+	}
+	writeOptions, err := tdba1WriteOptions(operation)
+	if err != nil {
+		return nil, err
+	}
+	var envelope bytes.Buffer
+	written, err := core.WriteEnvelope(ctx, &envelope, manifest, bytes.NewReader(payload), writeOptions)
+	if err != nil {
+		return nil, err
+	}
+	header, err := core.CanonicalManifestHeader(written.Manifest)
+	if err != nil {
+		return nil, err
+	}
+	payloadStart := len(core.TDBA1Magic) + 4 + len(header)
+	if payloadStart > envelope.Len() {
+		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, "tdba1.roundtrip", "encoded artifact is truncated inside its canonical header", false)
+	}
+	usesCompressedZstdBlock := false
+	if written.Manifest.Compression == core.ArtifactCompressionZstd && written.Manifest.Encryption == nil {
+		blockTypes, err := inspectZstdFrameBlockTypes(envelope.Bytes()[payloadStart:])
+		if err != nil {
+			return nil, err
+		}
+		for _, blockType := range blockTypes {
+			if blockType == "compressed" {
+				usesCompressedZstdBlock = true
+				break
+			}
+		}
+	}
+	readOptions, err := tdba1ReadOptions(operation)
+	if err != nil {
+		return nil, err
+	}
+	var plaintext bytes.Buffer
+	if _, err := core.ReadEnvelope(ctx, bytes.NewReader(envelope.Bytes()), &plaintext, readOptions); err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"payloadHex":              hex.EncodeToString(plaintext.Bytes()),
+		"usesCompressedZstdBlock": usesCompressedZstdBlock,
+	}, nil
+}
+
+func inspectZstdFrameBlockTypes(frame []byte) ([]string, error) {
+	corrupt := func(message string) error {
+		return core.NewError(core.ErrorCodeArtifactCorrupt, "tdba1.zstd", message, false)
+	}
+	if len(frame) < 4 || frame[0] != 0x28 || frame[1] != 0xb5 || frame[2] != 0x2f || frame[3] != 0xfd {
+		return nil, corrupt("zstd payload does not start with the zstd data-frame magic number")
+	}
+	offset := 4
+	if len(frame) == offset {
+		return nil, corrupt("zstd payload is truncated before the frame header descriptor")
+	}
+	descriptor := frame[offset]
+	offset++
+	if descriptor&0x08 != 0 {
+		return nil, corrupt("zstd frame header reserved bit is nonzero")
+	}
+	frameContentSizeFlag := descriptor >> 6
+	singleSegment := descriptor&0x20 != 0
+	contentChecksum := descriptor&0x04 != 0
+	dictionaryIDFlag := descriptor & 0x03
+	dictionaryIDLength := 0
+	switch dictionaryIDFlag {
+	case 1:
+		dictionaryIDLength = 1
+	case 2:
+		dictionaryIDLength = 2
+	case 3:
+		dictionaryIDLength = 4
+	}
+	frameContentSizeLength := 0
+	switch frameContentSizeFlag {
+	case 0:
+		if singleSegment {
+			frameContentSizeLength = 1
+		}
+	case 1:
+		frameContentSizeLength = 2
+	case 2:
+		frameContentSizeLength = 4
+	case 3:
+		frameContentSizeLength = 8
+	}
+	windowDescriptorLength := 1
+	if singleSegment {
+		windowDescriptorLength = 0
+	}
+	remainingHeaderLength := windowDescriptorLength + dictionaryIDLength + frameContentSizeLength
+	if len(frame)-offset < remainingHeaderLength {
+		return nil, corrupt("zstd payload is truncated inside the frame header")
+	}
+	offset += remainingHeaderLength
+	blockTypes := make([]string, 0, 1)
+	for {
+		if len(frame)-offset < 3 {
+			return nil, corrupt("zstd payload is truncated before a block header")
+		}
+		blockHeader := uint32(frame[offset]) | uint32(frame[offset+1])<<8 | uint32(frame[offset+2])<<16
+		offset += 3
+		lastBlock := blockHeader&1 != 0
+		blockType := (blockHeader >> 1) & 0x03
+		blockSize := int(blockHeader >> 3)
+		if blockType == 3 {
+			return nil, corrupt("zstd block type is reserved")
+		}
+		switch blockType {
+		case 0:
+			blockTypes = append(blockTypes, "raw")
+		case 1:
+			blockTypes = append(blockTypes, "rle")
+		case 2:
+			blockTypes = append(blockTypes, "compressed")
+		}
+		contentLength := blockSize
+		if blockType == 1 {
+			contentLength = 1
+		}
+		if len(frame)-offset < contentLength {
+			return nil, corrupt("zstd payload is truncated inside block content")
+		}
+		offset += contentLength
+		if lastBlock {
+			break
+		}
+	}
+	if contentChecksum {
+		if len(frame)-offset < 4 {
+			return nil, corrupt("zstd payload is truncated before its content checksum")
+		}
+		offset += 4
+	}
+	if offset != len(frame) {
+		return nil, corrupt("zstd payload has trailing bytes after its single data frame")
+	}
+	return blockTypes, nil
 }
 
 func evaluateSharedValidateTDBTAR1(operation map[string]any) (any, error) {
@@ -1522,7 +1751,281 @@ func ensureConformanceZstdCodec() error {
 }
 
 func (conformanceZstdCodec) NewWriter(dst io.Writer) (io.WriteCloser, error) {
-	return zstd.NewWriter(dst, zstd.WithEncoderConcurrency(1))
+	transformed := newZstdCompressedBlockWriter(dst)
+	encoder, err := zstd.NewWriter(transformed, zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		return nil, err
+	}
+	return &conformanceZstdWriter{encoder: encoder, transformed: transformed}, nil
+}
+
+type conformanceZstdWriter struct {
+	encoder     *zstd.Encoder
+	transformed *zstdCompressedBlockWriter
+}
+
+func (w *conformanceZstdWriter) Write(p []byte) (int, error) {
+	return w.encoder.Write(p)
+}
+
+func (w *conformanceZstdWriter) Close() error {
+	closeErr := w.encoder.Close()
+	if err := w.transformed.finish(); closeErr == nil && err != nil {
+		closeErr = err
+	}
+	return closeErr
+}
+
+type zstdCompressedBlockState uint8
+
+const (
+	zstdCompressedStateMagic zstdCompressedBlockState = iota
+	zstdCompressedStateDescriptor
+	zstdCompressedStateFrameHeader
+	zstdCompressedStateBlockHeader
+	zstdCompressedStateBlockContent
+	zstdCompressedStateChecksum
+	zstdCompressedStateDone
+)
+
+type zstdCompressedBlockWriter struct {
+	dst                   io.Writer
+	state                 zstdCompressedBlockState
+	small                 [18]byte
+	smallLength           int
+	smallNeeded           int
+	remainingBlockContent int
+	lastBlock             bool
+	contentChecksum       bool
+	rleBlock              bool
+	err                   error
+}
+
+func newZstdCompressedBlockWriter(dst io.Writer) *zstdCompressedBlockWriter {
+	return &zstdCompressedBlockWriter{dst: dst, state: zstdCompressedStateMagic, smallNeeded: 4}
+}
+
+func (w *zstdCompressedBlockWriter) Write(p []byte) (int, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
+	consumed := 0
+	for consumed < len(p) {
+		if w.state == zstdCompressedStateDone {
+			w.err = errors.New("zstd payload has trailing bytes after its single data frame")
+			return consumed, w.err
+		}
+		if w.state == zstdCompressedStateBlockContent {
+			count := min(w.remainingBlockContent, len(p)-consumed)
+			chunk := p[consumed : consumed+count]
+			if w.rleBlock {
+				for _, value := range chunk {
+					if err := w.writeAll([]byte{value, 0}); err != nil {
+						w.err = err
+						return consumed, err
+					}
+					consumed++
+					w.remainingBlockContent--
+				}
+			} else {
+				if err := w.writeAll(chunk); err != nil {
+					w.err = err
+					return consumed, err
+				}
+				consumed += count
+				w.remainingBlockContent -= count
+			}
+			if w.remainingBlockContent == 0 {
+				w.finishBlock()
+			}
+			continue
+		}
+
+		count := min(w.smallNeeded-w.smallLength, len(p)-consumed)
+		copy(w.small[w.smallLength:], p[consumed:consumed+count])
+		w.smallLength += count
+		consumed += count
+		if w.smallLength == w.smallNeeded {
+			if err := w.processSmallInput(); err != nil {
+				w.err = err
+				return consumed, err
+			}
+		}
+	}
+	return consumed, nil
+}
+
+func (w *zstdCompressedBlockWriter) finish() error {
+	if w.err != nil {
+		return w.err
+	}
+	if w.state != zstdCompressedStateDone {
+		return errors.New("zstd payload is truncated before the end of its single data frame")
+	}
+	return nil
+}
+
+func (w *zstdCompressedBlockWriter) resetSmallInput(state zstdCompressedBlockState, needed int) {
+	w.state = state
+	w.smallLength = 0
+	w.smallNeeded = needed
+}
+
+func (w *zstdCompressedBlockWriter) processSmallInput() error {
+	switch w.state {
+	case zstdCompressedStateMagic:
+		if w.small[0] != 0x28 || w.small[1] != 0xb5 || w.small[2] != 0x2f || w.small[3] != 0xfd {
+			return errors.New("zstd payload does not start with the zstd data-frame magic number")
+		}
+		if err := w.writeAll(w.small[:w.smallLength]); err != nil {
+			return err
+		}
+		w.resetSmallInput(zstdCompressedStateDescriptor, 1)
+		return nil
+	case zstdCompressedStateDescriptor:
+		descriptor := w.small[0]
+		if descriptor&0x08 != 0 {
+			return errors.New("zstd frame header reserved bit is nonzero")
+		}
+		frameContentSizeFlag := descriptor >> 6
+		singleSegment := descriptor&0x20 != 0
+		w.contentChecksum = descriptor&0x04 != 0
+		dictionaryIDFlag := descriptor & 0x03
+		dictionaryIDLength := 0
+		switch dictionaryIDFlag {
+		case 1:
+			dictionaryIDLength = 1
+		case 2:
+			dictionaryIDLength = 2
+		case 3:
+			dictionaryIDLength = 4
+		}
+		frameContentSizeLength := 0
+		switch frameContentSizeFlag {
+		case 0:
+			if singleSegment {
+				frameContentSizeLength = 1
+			}
+		case 1:
+			frameContentSizeLength = 2
+		case 2:
+			frameContentSizeLength = 4
+		case 3:
+			frameContentSizeLength = 8
+		}
+		windowDescriptorLength := 1
+		if singleSegment {
+			windowDescriptorLength = 0
+		}
+		if err := w.writeAll(w.small[:w.smallLength]); err != nil {
+			return err
+		}
+		remainingHeaderLength := windowDescriptorLength + dictionaryIDLength + frameContentSizeLength
+		if remainingHeaderLength == 0 {
+			w.resetSmallInput(zstdCompressedStateBlockHeader, 3)
+		} else {
+			w.resetSmallInput(zstdCompressedStateFrameHeader, remainingHeaderLength)
+		}
+		return nil
+	case zstdCompressedStateFrameHeader:
+		if err := w.writeAll(w.small[:w.smallLength]); err != nil {
+			return err
+		}
+		w.resetSmallInput(zstdCompressedStateBlockHeader, 3)
+		return nil
+	case zstdCompressedStateBlockHeader:
+		return w.processBlockHeader()
+	case zstdCompressedStateChecksum:
+		if err := w.writeAll(w.small[:w.smallLength]); err != nil {
+			return err
+		}
+		w.state = zstdCompressedStateDone
+		return nil
+	default:
+		return errors.New("invalid strict zstd transformer state")
+	}
+}
+
+func (w *zstdCompressedBlockWriter) processBlockHeader() error {
+	blockHeader := uint32(w.small[0]) | uint32(w.small[1])<<8 | uint32(w.small[2])<<16
+	w.lastBlock = blockHeader&1 != 0
+	blockType := (blockHeader >> 1) & 0x03
+	blockSize := int(blockHeader >> 3)
+	if blockType == 3 {
+		return errors.New("zstd block type is reserved")
+	}
+	w.rleBlock = blockType == 1
+	if !w.rleBlock {
+		if err := w.writeAll(w.small[:w.smallLength]); err != nil {
+			return err
+		}
+		w.remainingBlockContent = blockSize
+	} else {
+		literalsHeader := rleZstdLiteralsHeader(blockSize)
+		contentLength := len(literalsHeader) + 2
+		last := uint32(0)
+		if w.lastBlock {
+			last = 1
+		}
+		transformedHeader := uint32(contentLength)<<3 | uint32(2)<<1 | last
+		out := []byte{byte(transformedHeader), byte(transformedHeader >> 8), byte(transformedHeader >> 16)}
+		out = append(out, literalsHeader...)
+		if err := w.writeAll(out); err != nil {
+			return err
+		}
+		w.remainingBlockContent = 1
+	}
+	w.smallLength = 0
+	w.smallNeeded = 3
+	if w.remainingBlockContent == 0 {
+		w.finishBlock()
+	} else {
+		w.state = zstdCompressedStateBlockContent
+	}
+	return nil
+}
+
+func (w *zstdCompressedBlockWriter) finishBlock() {
+	w.rleBlock = false
+	if !w.lastBlock {
+		w.resetSmallInput(zstdCompressedStateBlockHeader, 3)
+		return
+	}
+	if w.contentChecksum {
+		w.resetSmallInput(zstdCompressedStateChecksum, 4)
+	} else {
+		w.state = zstdCompressedStateDone
+	}
+}
+
+func (w *zstdCompressedBlockWriter) writeAll(p []byte) error {
+	for len(p) > 0 {
+		n, err := w.dst.Write(p)
+		if n > 0 {
+			p = p[n:]
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
+}
+
+func rleZstdLiteralsHeader(size int) []byte {
+	const literalsBlockRLE = 1
+	switch {
+	case size < 16:
+		return []byte{byte(literalsBlockRLE | size<<3)}
+	case size < 4096:
+		value := literalsBlockRLE | 1<<2 | size<<4
+		return []byte{byte(value), byte(value >> 8)}
+	default:
+		value := literalsBlockRLE | 3<<2 | size<<4
+		return []byte{byte(value), byte(value >> 8), byte(value >> 16)}
+	}
 }
 
 func (conformanceZstdCodec) NewReader(src io.Reader) (io.ReadCloser, error) {

@@ -167,8 +167,8 @@ func TestSharedCore0VectorsWhenMerged(t *testing.T) {
 			}
 		}
 	}
-	if report.VectorCount != 72 || report.Passed != 72 || report.Failed != 0 || report.Skipped != 0 {
-		t.Fatalf("shared core-0 vector counts mismatch: total=%d passed=%d failed=%d skipped=%d, want 72/72/0/0", report.VectorCount, report.Passed, report.Failed, report.Skipped)
+	if report.VectorCount != 82 || report.Passed != 82 || report.Failed != 0 || report.Skipped != 0 {
+		t.Fatalf("shared core-0 vector counts mismatch: total=%d passed=%d failed=%d skipped=%d, want 82/82/0/0", report.VectorCount, report.Passed, report.Failed, report.Skipped)
 	}
 }
 

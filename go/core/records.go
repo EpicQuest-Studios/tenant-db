@@ -98,8 +98,12 @@ func (r TenantRecord) Validate() error {
 	} else if r.DatabaseId != nil {
 		return fmt.Errorf("databaseId is forbidden unless isolation is sqlite-database")
 	}
-	if r.PhysicalShardIndex != nil && r.Isolation != IsolationSQLiteQuery {
-		return fmt.Errorf("physicalShardIndex is sqlite-query only")
+	if r.Isolation == IsolationSQLiteQuery {
+		if r.PhysicalShardIndex == nil {
+			return fmt.Errorf("physicalShardIndex is required for sqlite-query")
+		}
+	} else if r.PhysicalShardIndex != nil {
+		return fmt.Errorf("physicalShardIndex is forbidden unless isolation is sqlite-query")
 	}
 	if r.SchemaName != nil && r.Isolation != IsolationPostgresSchema {
 		return fmt.Errorf("schemaName is postgres-schema only")
@@ -186,15 +190,6 @@ type RetentionPolicy struct {
 func (r RetentionPolicy) Validate() error {
 	if r.RetentionClass == "" {
 		return fmt.Errorf("retentionClass must not be empty")
-	}
-	for name, d := range map[string]time.Duration{
-		"movementArtifactRetention": r.MovementArtifactRetention, "quarantineRetention": r.QuarantineRetention,
-		"backupRetention": r.BackupRetention, "archiveRetention": r.ArchiveRetention, "exportRetention": r.ExportRetention,
-		"downloadGrantTtl": r.DownloadGrantTtl, "privacyTombstoneRetention": r.PrivacyTombstoneRetention,
-	} {
-		if d < 0 {
-			return fmt.Errorf("%s must not be negative", name)
-		}
 	}
 	return nil
 }
