@@ -4,7 +4,7 @@ These are measured embedded-SQLite smoke benchmarks, not comparative performance
 claims. Run:
 
 ```sh
-go test ./benchmarks -run '^$' -bench . -benchtime=1x
+go test ./benchmarks -run '^$' -bench . -benchtime=20x
 ```
 
 Each measured benchmark emits a line prefixed by `TENANTDB_BENCH_JSON `. That

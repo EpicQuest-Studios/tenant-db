@@ -1,3 +1,5 @@
+github.com/EpicQuest-Studios/schema-reconciler/go v0.0.0-20261201183637-a04155fae900 h1:myKHK2sOdaKKTfkgBmGK/3rK3cmp6aiYsyvAxTXvRpI=
+github.com/EpicQuest-Studios/schema-reconciler/go v0.0.0-20261201183637-a04155fae900/go.mod h1:stKSiM91TQPFkAev2Xg5jEe6+F3zziIE4Z1SVbN5HGc=
 github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2xWg=
 github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=
 github.com/google/pprof v0.0.0-20261016150608-1facf8f91b50 h1:PlNWJRxu5APSV0pWqfIsZ0qt9OOGHSWfZQ4zvx+WgWs=

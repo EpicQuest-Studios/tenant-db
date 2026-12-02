@@ -186,7 +186,7 @@ export class SqliteTenantRuntime implements TenantDbRuntime {
       const createdAt = now();
       const tenant = tenantRecordCodec.deserialize(tenantRecordCodec.serialize({
         tenantId, tenantKey, isolation: "sqlite-database", state: "provisioning", namespaceId, databaseId: dbId, shardId,
-        lifecycleGeneration: 1n, createdAt, updatedAt: createdAt, recordVersion: 1n,
+        schemaUnitId: `sqlite-db/${dbId}`, lifecycleGeneration: 1n, createdAt, updatedAt: createdAt, recordVersion: 1n,
       } as TenantRecord));
       const operation: LifecycleOperationRecord = {
         operationId, idempotencyKey, tenantKey, kind: "provision", state: "running", priorTenantState: undefined,
@@ -202,6 +202,7 @@ export class SqliteTenantRuntime implements TenantDbRuntime {
         recordVersion: 1n, updatedAt: createdAt,
       } as PlacementRecord, `${idempotencyKey}:placement`, callOptions);
     }
+    const schemaUnitId = `sqlite-db/${dbId}`;
     try {
       const paths = canonicalDatabaseFileSet(this.options.storageRoot, dbId, shardId);
       const stagingPaths = stagingDatabaseFileSet(this.options.storageRoot, "provision", operationCurrent.operationId, dbId);
@@ -215,7 +216,6 @@ export class SqliteTenantRuntime implements TenantDbRuntime {
       const minimumVersion = request.minimumToleratedSchemaVersion ?? 0n;
       if (!alreadyPublished) {
         prepareCanonicalFileSet(stagingPaths, this.options.storageRoot);
-        const schemaUnitId = `sqlite-db/${dbId}`;
         await this.openHandle(dbId, stagingPaths, shardId, {
           ownerEpoch: 1n,
           initializeMetadata: {

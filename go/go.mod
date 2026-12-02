@@ -8,7 +8,7 @@ require (
 )
 
 require (
-	github.com/EpicQuest-Studios/schema-reconciler/go v0.11.0
+	github.com/EpicQuest-Studios/schema-reconciler/go v0.0.0-20261201183637-a04155fae900
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
@@ -19,8 +19,3 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
-
-// schema-reconciler v0.11.0 is present as a release artifact but is not fetchable
-// through the Go module proxy/VCS revision protocol (unknown revision go/v0.11.0),
-// so this workspace pins the sibling source checkout until the module index is fixed.
-replace github.com/EpicQuest-Studios/schema-reconciler/go => ../../schema-reconciler/go

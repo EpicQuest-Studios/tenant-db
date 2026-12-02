@@ -56,6 +56,7 @@ test("sqlite provisioning initializes canonical metadata v1 and converges schema
     assert.equal(state.appliedSchemaVersion, 1n);
     assert.match(state.schemaFingerprint ?? "", /^[0-9a-f]{64}$/);
     assert.equal(result.tenant.databaseId, result.databaseId);
+    assert.equal(result.tenant.schemaUnitId, `sqlite-db/${result.databaseId}`);
     assert.equal(result.placement.ownerEpoch, 1n);
     assert.equal(result.placement.state, "active");
     const report = f.standalone.runtime.poolReport();

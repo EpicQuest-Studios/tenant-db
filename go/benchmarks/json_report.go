@@ -38,6 +38,9 @@ func (s latencySamples) percentile(p float64) time.Duration {
 // selects lines beginning TENANTDB_BENCH_JSON.
 func emitBenchmarkJSON(b *testing.B, metrics map[string]float64, units map[string]string) {
 	b.Helper()
+	if b.N < 20 {
+		return
+	}
 	report := benchmarkJSONReport{
 		SchemaVersion: 1, Benchmark: b.Name(), Iterations: b.N,
 		GoVersion: runtime.Version(), GOOS: runtime.GOOS, GOARCH: runtime.GOARCH, CPUs: runtime.NumCPU(),

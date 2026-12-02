@@ -36,6 +36,9 @@ jobs:
       - name: Test
         working-directory: typescript
         run: npm test
+      - name: Benchmarks
+        working-directory: typescript
+        run: npm run bench
       - name: TypeScript module boundaries
         working-directory: typescript
         run: npm run check:boundaries
@@ -64,9 +67,9 @@ jobs:
       - name: Race-enabled tests
         working-directory: go
         run: go test -race -count=1 ./...
-      - name: Benchmark scaffolding gate
+      - name: Benchmarks (20 samples per measurement)
         working-directory: go
-        run: go test ./benchmarks -run '^$' -bench . -benchtime=1x
+        run: go test ./benchmarks -run '^$' -bench . -benchtime=20x
 
   core0-cross-language-tck:
     name: Cross-language core-0 TCK report diff
@@ -95,6 +98,28 @@ jobs:
         run: go run ./tck/cmd/core0report -out /tmp/go-core0-report.json ../spec/conformance/vectors/core
       - name: Diff normalized reports
         run: node .github/scripts/compare-core0-reports.mjs /tmp/ts-core0-report.json /tmp/go-core0-report.json /tmp/ts-core0-normalized.json /tmp/go-core0-normalized.json
+
+  sqlite-cross-open-artifact-exchange:
+    name: Cross-language SQLite artifact exchange
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.15.0'
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache-dependency-path: go/go.sum
+      - name: Install and build TypeScript
+        working-directory: typescript
+        run: |
+          npm ci
+          npm run build
+      - name: Verify bidirectional SQLite artifacts
+        run: node .github/scripts/verify-sqlite-cross-open.mjs --out /tmp/sqlite-cross-open-report.json
 
   sqlite1-cross-language-tck:
     name: Cross-language sqlite-1 TCK report diff

@@ -205,7 +205,7 @@ No phase may advertise conformance for a feature whose specification/TCK row is 
 
 ### Entry
 
-Phase 0 gates pass. The verified `schema-reconciler` `v0.11.0` baseline (`@epicquest-studios/schema-reconciler-{core,sqlite,postgresql}` in TypeScript and `github.com/EpicQuest-Studios/schema-reconciler/go` in Go, providing `ObjectFilter`, PG `relrowsecurity` + `relforcerowsecurity`, and engine-evaluated `desiredFingerprint`) is wired, and the common-denominator SQLite version feature set supported by both selected drivers (`node:sqlite` and `modernc.org/sqlite`) is confirmed.
+Phase 0 gates pass. The verified `schema-reconciler` baseline (`@epicquest-studios/schema-reconciler-{core,sqlite,postgresql}` in TypeScript and `github.com/EpicQuest-Studios/schema-reconciler/go` in Go, providing `ObjectFilter`, PG `relrowsecurity` + `relforcerowsecurity`, engine-evaluated `desiredFingerprint`, and the SQLite dialect) is wired, and the common-denominator SQLite version feature set supported by both selected drivers (`node:sqlite` and `modernc.org/sqlite`) is confirmed. TypeScript consumes the versioned local release tarballs under `typescript/vendor/`. Go must build without a sibling checkout: because upstream has the repository-root tag `v0.11.0` rather than a nested-module `go/v...` tag, Go pins the reviewed upstream SQLite-capable commit as immutable pseudo-version `v0.0.0-20261201183637-a04155fae900` in `go.mod`/`go.sum` until upstream publishes a proper nested-module semver tag. No external `replace`, `go.work`, or sibling source tree is part of the Go build contract.
 
 ### TypeScript deliverables
 
