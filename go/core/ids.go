@@ -398,12 +398,9 @@ func ValidateSchemaUnitId(value string) error {
 	default:
 		return fmt.Errorf("schema unit id has unknown stable prefix %q", prefix)
 	}
-	if strings.TrimSpace(suffix) != suffix {
-		return fmt.Errorf("schema unit id suffix must not have leading or trailing whitespace")
-	}
 	for _, r := range suffix {
-		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
-			return fmt.Errorf("schema unit id suffix must not contain whitespace or control characters")
+		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return fmt.Errorf("schema unit id suffix must not contain whitespace, control, or format characters")
 		}
 	}
 	return nil

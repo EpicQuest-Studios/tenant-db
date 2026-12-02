@@ -4,6 +4,7 @@ import {
   RecordValidationError,
   placementNamespaceCodec,
   retentionPolicyCodec,
+  tenantDataInventoryCodec,
   tenantRecordCodec,
 } from "../../src/core/index.js";
 
@@ -81,6 +82,45 @@ test("PlacementNamespace post-validation rejects non-power-of-two dimensions ind
       (error: unknown) => validationReason(error) === "invalid-field-value",
     );
   }
+});
+
+test("TenantDataInventory codec enforces nested table member shape and types", () => {
+  const validWire = {
+    inventoryVersion: "inventory/v1",
+    tables: [
+      {
+        table: "documents",
+        tenantKeyColumn: "tenant_key",
+        ownership: "tenant",
+        includeInTenantExport: true,
+        exportOrder: 0,
+        eraseOrder: 1,
+        foreignKeys: [],
+        piiColumns: ["email_hash"],
+      },
+    ],
+  };
+  assert.deepEqual(tenantDataInventoryCodec.serialize(tenantDataInventoryCodec.deserialize(validWire)), validWire);
+  const table = validWire.tables[0] as Record<string, unknown>;
+  for (const [mutation, reason] of [
+    ["missing", "missing-field"],
+    ["empty", "invalid-field-value"],
+    ["wrong-type", "invalid-field-type"],
+  ] as const) {
+    const mutatedTable = { ...table };
+    if (mutation === "missing") delete mutatedTable.tenantKeyColumn;
+    else if (mutation === "empty") mutatedTable.tenantKeyColumn = "";
+    else mutatedTable.tenantKeyColumn = 0;
+    assert.throws(
+      () => tenantDataInventoryCodec.deserialize({ ...validWire, tables: [mutatedTable] }),
+      (error: unknown) => validationReason(error) === reason,
+      mutation,
+    );
+  }
+  assert.throws(
+    () => tenantDataInventoryCodec.deserialize({ ...validWire, tables: [{ ...table, ownership: "owner" }] }),
+    (error: unknown) => validationReason(error) === "invalid-field-value",
+  );
 });
 
 test("RetentionPolicy durations are typed and serialized as signed int64 nanosecond decimal strings", () => {

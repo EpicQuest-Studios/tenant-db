@@ -1752,5 +1752,1059 @@
         }
       ]
     }
+  },
+  {
+    "id": "TDB-CORE0-SER-020",
+    "specRef": "SPEC.md §§2.1,2.2,5.11",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "schema-unit-unicode-character-validation",
+    "operations": [
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "postgres-query",
+          "state": "active",
+          "namespaceId": "default",
+          "schemaUnitId": "postgres-schema/tenant_schema_1",
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "postgres-query",
+          "state": "active",
+          "namespaceId": "default",
+          "schemaUnitId": "postgres-schema/a  b",
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "postgres-query",
+          "state": "active",
+          "namespaceId": "default",
+          "schemaUnitId": "postgres-schema/a﻿b",
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "postgres-query",
+          "state": "active",
+          "namespaceId": "default",
+          "schemaUnitId": "postgres-schema/a​b",
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "postgres-query",
+          "state": "active",
+          "namespaceId": "default",
+          "schemaUnitId": "postgres-schema/a   b",
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "postgres-query",
+          "state": "active",
+          "namespaceId": "default",
+          "schemaUnitId": "postgres-schema/a­b",
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "postgres-query",
+          "state": "active",
+          "namespaceId": "default",
+          "schemaUnitId": "postgres-schema/a\u0000b",
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "tenantId": "tenant-alpha",
+              "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+              "isolation": "postgres-query",
+              "state": "active",
+              "namespaceId": "default",
+              "schemaUnitId": "postgres-schema/tenant_schema_1",
+              "lifecycleGeneration": "1",
+              "createdAt": "2026-01-02T03:04:05.006Z",
+              "updatedAt": "2026-01-02T03:04:05.006Z",
+              "recordVersion": "1"
+            },
+            "canonical": "{\"createdAt\":\"2026-01-02T03:04:05.006Z\",\"isolation\":\"postgres-query\",\"lifecycleGeneration\":\"1\",\"namespaceId\":\"default\",\"recordVersion\":\"1\",\"schemaUnitId\":\"postgres-schema/tenant_schema_1\",\"state\":\"active\",\"tenantId\":\"tenant-alpha\",\"tenantKey\":\"019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b\",\"updatedAt\":\"2026-01-02T03:04:05.006Z\"}"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-SER-021",
+    "specRef": "SPEC.md §§2.2,5.7",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "tenant-data-inventory-nested-validation",
+    "operations": [
+      {
+        "op": "validate-record",
+        "recordType": "TenantDataInventory",
+        "document": {
+          "inventoryVersion": "inventory/v1",
+          "tables": [
+            {
+              "table": "documents",
+              "tenantKeyColumn": "tenant_key",
+              "ownership": "tenant",
+              "includeInTenantExport": true,
+              "exportOrder": 0,
+              "eraseOrder": 1,
+              "foreignKeys": [
+                {
+                  "table": "parent_documents"
+                }
+              ],
+              "piiColumns": [
+                "email_hash"
+              ]
+            }
+          ],
+          "externalObjectRefs": [
+            {
+              "uri": "object/1"
+            }
+          ]
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantDataInventory",
+        "document": {
+          "inventoryVersion": "inventory/v1",
+          "tables": [
+            {
+              "table": "documents",
+              "ownership": "tenant",
+              "includeInTenantExport": true,
+              "exportOrder": 0,
+              "eraseOrder": 1,
+              "foreignKeys": [
+                {
+                  "table": "parent_documents"
+                }
+              ],
+              "piiColumns": [
+                "email_hash"
+              ]
+            }
+          ],
+          "externalObjectRefs": [
+            {
+              "uri": "object/1"
+            }
+          ]
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantDataInventory",
+        "document": {
+          "inventoryVersion": "inventory/v1",
+          "tables": [
+            {
+              "table": "documents",
+              "tenantKeyColumn": "tenant_key",
+              "ownership": "owner",
+              "includeInTenantExport": true,
+              "exportOrder": 0,
+              "eraseOrder": 1,
+              "foreignKeys": [
+                {
+                  "table": "parent_documents"
+                }
+              ],
+              "piiColumns": [
+                "email_hash"
+              ]
+            }
+          ],
+          "externalObjectRefs": [
+            {
+              "uri": "object/1"
+            }
+          ]
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantDataInventory",
+        "document": {
+          "inventoryVersion": "inventory/v1",
+          "tables": [
+            {
+              "table": "documents",
+              "tenantKeyColumn": "tenant_key",
+              "ownership": "tenant",
+              "includeInTenantExport": 0,
+              "exportOrder": 0,
+              "eraseOrder": 1,
+              "foreignKeys": [
+                {
+                  "table": "parent_documents"
+                }
+              ],
+              "piiColumns": [
+                "email_hash"
+              ]
+            }
+          ],
+          "externalObjectRefs": [
+            {
+              "uri": "object/1"
+            }
+          ]
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantDataInventory",
+        "document": {
+          "inventoryVersion": "inventory/v1",
+          "tables": [
+            {
+              "table": "documents",
+              "tenantKeyColumn": "tenant_key",
+              "ownership": "tenant",
+              "includeInTenantExport": true,
+              "exportOrder": 0,
+              "eraseOrder": 1,
+              "foreignKeys": [
+                null
+              ],
+              "piiColumns": [
+                "email_hash"
+              ]
+            }
+          ],
+          "externalObjectRefs": [
+            {
+              "uri": "object/1"
+            }
+          ]
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantDataInventory",
+        "document": {
+          "inventoryVersion": "inventory/v1",
+          "tables": [
+            {
+              "table": "documents",
+              "tenantKeyColumn": "tenant_key",
+              "ownership": "tenant",
+              "includeInTenantExport": true,
+              "exportOrder": 0,
+              "eraseOrder": 1,
+              "foreignKeys": [
+                {
+                  "table": "parent_documents"
+                }
+              ],
+              "piiColumns": [
+                ""
+              ]
+            }
+          ],
+          "externalObjectRefs": [
+            {
+              "uri": "object/1"
+            }
+          ]
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantDataInventory",
+        "document": {
+          "inventoryVersion": "inventory/v1",
+          "tables": [
+            {
+              "table": "documents",
+              "tenantKeyColumn": "tenant_key",
+              "ownership": "tenant",
+              "includeInTenantExport": true,
+              "exportOrder": 0,
+              "eraseOrder": 1,
+              "foreignKeys": [
+                {
+                  "table": "parent_documents"
+                }
+              ],
+              "piiColumns": [
+                "email_hash"
+              ],
+              "unknown": "x"
+            }
+          ],
+          "externalObjectRefs": [
+            {
+              "uri": "object/1"
+            }
+          ]
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "inventoryVersion": "inventory/v1",
+              "tables": [
+                {
+                  "table": "documents",
+                  "tenantKeyColumn": "tenant_key",
+                  "ownership": "tenant",
+                  "includeInTenantExport": true,
+                  "exportOrder": 0,
+                  "eraseOrder": 1,
+                  "foreignKeys": [
+                    {
+                      "table": "parent_documents"
+                    }
+                  ],
+                  "piiColumns": [
+                    "email_hash"
+                  ]
+                }
+              ],
+              "externalObjectRefs": [
+                {
+                  "uri": "object/1"
+                }
+              ]
+            },
+            "canonical": "{\"externalObjectRefs\":[{\"uri\":\"object/1\"}],\"inventoryVersion\":\"inventory/v1\",\"tables\":[{\"eraseOrder\":1,\"exportOrder\":0,\"foreignKeys\":[{\"table\":\"parent_documents\"}],\"includeInTenantExport\":true,\"ownership\":\"tenant\",\"piiColumns\":[\"email_hash\"],\"table\":\"documents\",\"tenantKeyColumn\":\"tenant_key\"}]}"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "missing-field"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-type"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-type"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "unknown-field"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-SER-022",
+    "specRef": "SPEC.md §§2.2,5.7",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "erasure-copy-propagation-validation",
+    "operations": [
+      {
+        "op": "validate-record",
+        "recordType": "ErasureRecord",
+        "document": {
+          "erasureId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "dataSubjectRef": "subject/pseudonym",
+          "scope": "tenant",
+          "state": "completed",
+          "legalException": {
+            "type": "legal-hold",
+            "authorityRef": "authority/1",
+            "expiresAt": "2026-01-02T03:04:05.006Z"
+          },
+          "requestedAt": "2026-01-02T03:04:05.006Z",
+          "dueAt": "2026-01-02T03:04:05.006Z",
+          "copyPropagation": {
+            "primary": {
+              "state": "completed",
+              "updatedAt": "2026-01-02T03:04:05.006Z"
+            },
+            "backup-artifact": {
+              "state": "retention-exception",
+              "evidenceRef": "retention/legal-hold-1",
+              "retentionExceptionExpiresAt": "2026-01-02T03:04:05.006Z"
+            }
+          },
+          "suppressionRequiredUntil": "2026-01-02T03:04:05.006Z",
+          "evidenceHash": "evidence",
+          "completedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "ErasureRecord",
+        "document": {
+          "erasureId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "dataSubjectRef": "subject/pseudonym",
+          "scope": "tenant",
+          "state": "completed",
+          "legalException": {
+            "type": "legal-hold",
+            "authorityRef": "authority/1",
+            "expiresAt": "2026-01-02T03:04:05.006Z"
+          },
+          "requestedAt": "2026-01-02T03:04:05.006Z",
+          "dueAt": "2026-01-02T03:04:05.006Z",
+          "copyPropagation": {
+            "unknown": {
+              "state": "completed"
+            }
+          },
+          "suppressionRequiredUntil": "2026-01-02T03:04:05.006Z",
+          "evidenceHash": "evidence",
+          "completedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "ErasureRecord",
+        "document": {
+          "erasureId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "dataSubjectRef": "subject/pseudonym",
+          "scope": "tenant",
+          "state": "completed",
+          "legalException": {
+            "type": "legal-hold",
+            "authorityRef": "authority/1",
+            "expiresAt": "2026-01-02T03:04:05.006Z"
+          },
+          "requestedAt": "2026-01-02T03:04:05.006Z",
+          "dueAt": "2026-01-02T03:04:05.006Z",
+          "copyPropagation": {
+            "primary": null,
+            "backup-artifact": {
+              "state": "retention-exception",
+              "evidenceRef": "retention/legal-hold-1",
+              "retentionExceptionExpiresAt": "2026-01-02T03:04:05.006Z"
+            }
+          },
+          "suppressionRequiredUntil": "2026-01-02T03:04:05.006Z",
+          "evidenceHash": "evidence",
+          "completedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "ErasureRecord",
+        "document": {
+          "erasureId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "dataSubjectRef": "subject/pseudonym",
+          "scope": "tenant",
+          "state": "completed",
+          "legalException": {
+            "type": "legal-hold",
+            "authorityRef": "authority/1",
+            "expiresAt": "2026-01-02T03:04:05.006Z"
+          },
+          "requestedAt": "2026-01-02T03:04:05.006Z",
+          "dueAt": "2026-01-02T03:04:05.006Z",
+          "copyPropagation": {
+            "primary": {},
+            "backup-artifact": {
+              "state": "retention-exception",
+              "evidenceRef": "retention/legal-hold-1",
+              "retentionExceptionExpiresAt": "2026-01-02T03:04:05.006Z"
+            }
+          },
+          "suppressionRequiredUntil": "2026-01-02T03:04:05.006Z",
+          "evidenceHash": "evidence",
+          "completedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "ErasureRecord",
+        "document": {
+          "erasureId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "dataSubjectRef": "subject/pseudonym",
+          "scope": "tenant",
+          "state": "completed",
+          "legalException": {
+            "type": "legal-hold",
+            "authorityRef": "authority/1",
+            "expiresAt": "2026-01-02T03:04:05.006Z"
+          },
+          "requestedAt": "2026-01-02T03:04:05.006Z",
+          "dueAt": "2026-01-02T03:04:05.006Z",
+          "copyPropagation": {
+            "primary": {
+              "state": "done",
+              "updatedAt": "2026-01-02T03:04:05.006Z"
+            },
+            "backup-artifact": {
+              "state": "retention-exception",
+              "evidenceRef": "retention/legal-hold-1",
+              "retentionExceptionExpiresAt": "2026-01-02T03:04:05.006Z"
+            }
+          },
+          "suppressionRequiredUntil": "2026-01-02T03:04:05.006Z",
+          "evidenceHash": "evidence",
+          "completedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "ErasureRecord",
+        "document": {
+          "erasureId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "dataSubjectRef": "subject/pseudonym",
+          "scope": "tenant",
+          "state": "completed",
+          "legalException": {
+            "type": "legal-hold",
+            "authorityRef": "authority/1",
+            "expiresAt": "2026-01-02T03:04:05.006Z"
+          },
+          "requestedAt": "2026-01-02T03:04:05.006Z",
+          "dueAt": "2026-01-02T03:04:05.006Z",
+          "copyPropagation": {
+            "primary": {
+              "state": "completed",
+              "updatedAt": "2026-01-02T03:04:05.006Z"
+            },
+            "backup-artifact": {
+              "state": "retention-exception",
+              "retentionExceptionExpiresAt": "2026-01-02T03:04:05.006Z"
+            }
+          },
+          "suppressionRequiredUntil": "2026-01-02T03:04:05.006Z",
+          "evidenceHash": "evidence",
+          "completedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "ErasureRecord",
+        "document": {
+          "erasureId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "dataSubjectRef": "subject/pseudonym",
+          "scope": "tenant",
+          "state": "completed",
+          "legalException": {
+            "type": "legal-hold",
+            "authorityRef": "authority/1",
+            "expiresAt": "2026-01-02T03:04:05.006Z"
+          },
+          "requestedAt": "2026-01-02T03:04:05.006Z",
+          "dueAt": "2026-01-02T03:04:05.006Z",
+          "copyPropagation": {
+            "primary": {
+              "state": "completed",
+              "updatedAt": "2026-01-02T03:04:05.006Z"
+            },
+            "backup-artifact": {
+              "state": "retention-exception",
+              "evidenceRef": "retention/legal-hold-1"
+            }
+          },
+          "suppressionRequiredUntil": "2026-01-02T03:04:05.006Z",
+          "evidenceHash": "evidence",
+          "completedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "ErasureRecord",
+        "document": {
+          "erasureId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "dataSubjectRef": "subject/pseudonym",
+          "scope": "tenant",
+          "state": "completed",
+          "legalException": {
+            "type": "legal-hold",
+            "authorityRef": "authority/1",
+            "expiresAt": "2026-01-02T03:04:05.006Z"
+          },
+          "requestedAt": "2026-01-02T03:04:05.006Z",
+          "dueAt": "2026-01-02T03:04:05.006Z",
+          "copyPropagation": {
+            "primary": {
+              "state": "completed",
+              "updatedAt": "2026-01-02T03:04:05.006Z",
+              "unknown": "x"
+            },
+            "backup-artifact": {
+              "state": "retention-exception",
+              "evidenceRef": "retention/legal-hold-1",
+              "retentionExceptionExpiresAt": "2026-01-02T03:04:05.006Z"
+            }
+          },
+          "suppressionRequiredUntil": "2026-01-02T03:04:05.006Z",
+          "evidenceHash": "evidence",
+          "completedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "erasureId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+              "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+              "dataSubjectRef": "subject/pseudonym",
+              "scope": "tenant",
+              "state": "completed",
+              "legalException": {
+                "type": "legal-hold",
+                "authorityRef": "authority/1",
+                "expiresAt": "2026-01-02T03:04:05.006Z"
+              },
+              "requestedAt": "2026-01-02T03:04:05.006Z",
+              "dueAt": "2026-01-02T03:04:05.006Z",
+              "copyPropagation": {
+                "primary": {
+                  "state": "completed",
+                  "updatedAt": "2026-01-02T03:04:05.006Z"
+                },
+                "backup-artifact": {
+                  "state": "retention-exception",
+                  "evidenceRef": "retention/legal-hold-1",
+                  "retentionExceptionExpiresAt": "2026-01-02T03:04:05.006Z"
+                }
+              },
+              "suppressionRequiredUntil": "2026-01-02T03:04:05.006Z",
+              "evidenceHash": "evidence",
+              "completedAt": "2026-01-02T03:04:05.006Z",
+              "recordVersion": "1"
+            },
+            "canonical": "{\"completedAt\":\"2026-01-02T03:04:05.006Z\",\"copyPropagation\":{\"backup-artifact\":{\"evidenceRef\":\"retention/legal-hold-1\",\"retentionExceptionExpiresAt\":\"2026-01-02T03:04:05.006Z\",\"state\":\"retention-exception\"},\"primary\":{\"state\":\"completed\",\"updatedAt\":\"2026-01-02T03:04:05.006Z\"}},\"dataSubjectRef\":\"subject/pseudonym\",\"dueAt\":\"2026-01-02T03:04:05.006Z\",\"erasureId\":\"019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b\",\"evidenceHash\":\"evidence\",\"legalException\":{\"authorityRef\":\"authority/1\",\"expiresAt\":\"2026-01-02T03:04:05.006Z\",\"type\":\"legal-hold\"},\"recordVersion\":\"1\",\"requestedAt\":\"2026-01-02T03:04:05.006Z\",\"scope\":\"tenant\",\"state\":\"completed\",\"suppressionRequiredUntil\":\"2026-01-02T03:04:05.006Z\",\"tenantKey\":\"019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b\"}"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-type"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "missing-field"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "missing-field"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "missing-field"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "unknown-field"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-SER-023",
+    "specRef": "SPEC.md §§2.2,5.2,5.4,5.7,5.9",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "optional-empty-array-object-round-trip",
+    "operations": [
+      {
+        "op": "validate-record",
+        "recordType": "LifecycleOperationRecord",
+        "document": {
+          "operationId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "idempotencyKey": "provision-1",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "kind": "provision",
+          "state": "completed",
+          "artifactIds": [],
+          "checkpoint": {},
+          "actorRef": "actor/1",
+          "reason": "initial provisioning",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "3"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantArtifactManifest",
+        "document": {
+          "formatVersion": 1,
+          "envelope": "tdba1",
+          "artifactId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "purpose": "export",
+          "artifactKind": "sqlite-logical-export",
+          "engine": "sqlite",
+          "isolation": "sqlite-database",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "coverage": "export-snapshot",
+          "schemaUnitId": "sqlite-db/dbt-0123456789abcdef0123456789abcdef",
+          "tableManifest": [],
+          "sharedDependencyManifest": [],
+          "payloadMediaType": "application/vnd.tenant-db.tdbtar1",
+          "compression": "none",
+          "payloadByteLength": "5",
+          "payloadSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "storedByteLength": "100",
+          "storedSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "createdAt": "2026-01-02T03:04:05.006Z"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantDataInventory",
+        "document": {
+          "inventoryVersion": "inventory/v1",
+          "tables": [
+            {
+              "table": "documents",
+              "tenantKeyColumn": "tenant_key",
+              "ownership": "tenant",
+              "includeInTenantExport": true,
+              "exportOrder": 0,
+              "eraseOrder": 1,
+              "foreignKeys": [],
+              "piiColumns": []
+            }
+          ],
+          "externalObjectRefs": []
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "InstanceRecord",
+        "document": {
+          "instanceId": "instance-a",
+          "incarnationId": "incarnation-1",
+          "state": "active",
+          "storageAffinity": "local-a",
+          "startedAt": "2026-01-02T03:04:05.006Z",
+          "metadata": {},
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "MovementRecord",
+        "document": {
+          "movementId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "idempotencyKey": "move-1",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "shardId": 713,
+          "kind": "rebalance",
+          "sourceInstanceId": "instance-a",
+          "targetInstanceId": "instance-b",
+          "sourceOwnerEpoch": "1",
+          "sourceParticipation": "participating-source",
+          "state": "completed",
+          "evidence": {},
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "operationId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+              "idempotencyKey": "provision-1",
+              "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+              "kind": "provision",
+              "state": "completed",
+              "artifactIds": [],
+              "checkpoint": {},
+              "actorRef": "actor/1",
+              "reason": "initial provisioning",
+              "createdAt": "2026-01-02T03:04:05.006Z",
+              "updatedAt": "2026-01-02T03:04:05.006Z",
+              "recordVersion": "3"
+            },
+            "canonical": "{\"actorRef\":\"actor/1\",\"artifactIds\":[],\"checkpoint\":{},\"createdAt\":\"2026-01-02T03:04:05.006Z\",\"idempotencyKey\":\"provision-1\",\"kind\":\"provision\",\"operationId\":\"019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b\",\"reason\":\"initial provisioning\",\"recordVersion\":\"3\",\"state\":\"completed\",\"tenantKey\":\"019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b\",\"updatedAt\":\"2026-01-02T03:04:05.006Z\"}"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "formatVersion": 1,
+              "envelope": "tdba1",
+              "artifactId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+              "purpose": "export",
+              "artifactKind": "sqlite-logical-export",
+              "engine": "sqlite",
+              "isolation": "sqlite-database",
+              "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+              "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+              "coverage": "export-snapshot",
+              "schemaUnitId": "sqlite-db/dbt-0123456789abcdef0123456789abcdef",
+              "tableManifest": [],
+              "sharedDependencyManifest": [],
+              "payloadMediaType": "application/vnd.tenant-db.tdbtar1",
+              "compression": "none",
+              "payloadByteLength": "5",
+              "payloadSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              "storedByteLength": "100",
+              "storedSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              "createdAt": "2026-01-02T03:04:05.006Z"
+            },
+            "canonical": "{\"artifactId\":\"019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b\",\"artifactKind\":\"sqlite-logical-export\",\"compression\":\"none\",\"coverage\":\"export-snapshot\",\"createdAt\":\"2026-01-02T03:04:05.006Z\",\"databaseId\":\"dbt-0123456789abcdef0123456789abcdef\",\"engine\":\"sqlite\",\"envelope\":\"tdba1\",\"formatVersion\":1,\"isolation\":\"sqlite-database\",\"payloadByteLength\":\"5\",\"payloadMediaType\":\"application/vnd.tenant-db.tdbtar1\",\"payloadSha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"purpose\":\"export\",\"schemaUnitId\":\"sqlite-db/dbt-0123456789abcdef0123456789abcdef\",\"sharedDependencyManifest\":[],\"storedByteLength\":\"100\",\"storedSha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"tableManifest\":[],\"tenantKey\":\"019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b\"}"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "inventoryVersion": "inventory/v1",
+              "tables": [
+                {
+                  "table": "documents",
+                  "tenantKeyColumn": "tenant_key",
+                  "ownership": "tenant",
+                  "includeInTenantExport": true,
+                  "exportOrder": 0,
+                  "eraseOrder": 1,
+                  "foreignKeys": [],
+                  "piiColumns": []
+                }
+              ],
+              "externalObjectRefs": []
+            },
+            "canonical": "{\"externalObjectRefs\":[],\"inventoryVersion\":\"inventory/v1\",\"tables\":[{\"eraseOrder\":1,\"exportOrder\":0,\"foreignKeys\":[],\"includeInTenantExport\":true,\"ownership\":\"tenant\",\"piiColumns\":[],\"table\":\"documents\",\"tenantKeyColumn\":\"tenant_key\"}]}"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "instanceId": "instance-a",
+              "incarnationId": "incarnation-1",
+              "state": "active",
+              "storageAffinity": "local-a",
+              "startedAt": "2026-01-02T03:04:05.006Z",
+              "metadata": {},
+              "recordVersion": "1"
+            },
+            "canonical": "{\"incarnationId\":\"incarnation-1\",\"instanceId\":\"instance-a\",\"metadata\":{},\"recordVersion\":\"1\",\"startedAt\":\"2026-01-02T03:04:05.006Z\",\"state\":\"active\",\"storageAffinity\":\"local-a\"}"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "movementId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+              "idempotencyKey": "move-1",
+              "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+              "shardId": 713,
+              "kind": "rebalance",
+              "sourceInstanceId": "instance-a",
+              "targetInstanceId": "instance-b",
+              "sourceOwnerEpoch": "1",
+              "sourceParticipation": "participating-source",
+              "state": "completed",
+              "evidence": {},
+              "createdAt": "2026-01-02T03:04:05.006Z",
+              "updatedAt": "2026-01-02T03:04:05.006Z",
+              "recordVersion": "1"
+            },
+            "canonical": "{\"createdAt\":\"2026-01-02T03:04:05.006Z\",\"databaseId\":\"dbt-0123456789abcdef0123456789abcdef\",\"evidence\":{},\"idempotencyKey\":\"move-1\",\"kind\":\"rebalance\",\"movementId\":\"019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b\",\"recordVersion\":\"1\",\"shardId\":713,\"sourceInstanceId\":\"instance-a\",\"sourceOwnerEpoch\":\"1\",\"sourceParticipation\":\"participating-source\",\"state\":\"completed\",\"targetInstanceId\":\"instance-b\",\"updatedAt\":\"2026-01-02T03:04:05.006Z\"}"
+          }
+        }
+      ]
+    }
   }
 ]

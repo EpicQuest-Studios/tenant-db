@@ -17,7 +17,7 @@ test("TDB-CORE0-TCK-001 all shared core-0 vectors produce identical machine-read
   assert.equal(report.status, "pass");
   assert.equal(report.failed, 0);
   assert.equal(report.passed, report.vectorCount);
-  assert.equal(report.vectorCount, 87);
+  assert.equal(report.vectorCount, 91);
   assert.equal(report.reportVersion, 1);
   assert.equal(report.phase, "core-0");
   assert.deepEqual(

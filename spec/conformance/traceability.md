@@ -17,6 +17,10 @@ This matrix maps normative specification sections to stable test IDs. IDs are ne
 | SPEC.md §§2.2,5.1 | `TenantRecord` mode-specific cross-field required/forbidden validation | `TDB-CORE0-SER-014` | `vectors/core/core-0-serialization.json` |
 | SPEC.md §§2.1,5.1 | `TenantRecord` required-`tenantId`, maximum virtual-shard wire bound, and SQLite DATABASE `dbt-` lexical parity | `TDB-CORE0-SER-016` | `vectors/core/core-0-serialization.json` |
 | SPEC.md §§2.2,5.8 | `PlacementNamespace` power-of-two dimension validation | `TDB-CORE0-SER-015` | `vectors/core/core-0-serialization.json` |
+| SPEC.md §§2.1,2.2,5.11 | `schemaUnitId` rejects Unicode whitespace, control, and format characters identically in both bindings | `TDB-CORE0-SER-020` | `vectors/core/core-0-serialization.json` |
+| SPEC.md §§2.2,5.7 | `TenantDataInventory` nested table shape, required members, enum values, and scalar types | `TDB-CORE0-SER-021` | `vectors/core/core-0-serialization.json` |
+| SPEC.md §§2.2,5.7 | Erasure `copyPropagation` stable copy classes, entry object shape/types, and retention-exception evidence/expiry requirements | `TDB-CORE0-SER-022` | `vectors/core/core-0-serialization.json` |
+| SPEC.md §§2.2,5.2,5.4,5.7,5.9 | Explicitly present empty optional arrays/objects round-trip as present rather than being omitted | `TDB-CORE0-SER-023` | `vectors/core/core-0-serialization.json` |
 | SPEC.md §§2.2,5.1 | `TenantRecord` canonical round-trip and exact field names | `TDB-CORE0-SER-010` | `vectors/core/core-0-serialization.json` |
 | SPEC.md §§2.1,5.8 | `sha256-first8be-mod-v` tenant placement hash goldens | `TDB-CORE0-SER-005` | `vectors/core/core-0-serialization.json` |
 | SPEC.md §§2.1,5.8 | Canonical UTF-8 hash input/digest arithmetic for identifier representations | `TDB-CORE0-SER-006` | `vectors/core/core-0-serialization.json` |

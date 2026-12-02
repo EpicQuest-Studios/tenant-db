@@ -122,7 +122,10 @@ func TestValidateSchemaUnitIdStableForms(t *testing.T) {
 			t.Errorf("valid schema unit id %q rejected: %v", value, err)
 		}
 	}
-	invalid := []string{"", "random", "unknown/x", "sqlite-db/not-database-id", "sqlite-shard/sq-", "postgres-schema/", "postgres-query/has space"}
+	invalid := []string{
+		"", "random", "unknown/x", "sqlite-db/not-database-id", "sqlite-shard/sq-", "postgres-schema/", "postgres-query/has space",
+		"postgres-schema/a\u0085b", "postgres-schema/a\ufeffb", "postgres-schema/a\u200bb", "postgres-schema/a\u2028b", "postgres-schema/a\u00adb", "postgres-schema/a\x00b",
+	}
 	for _, value := range invalid {
 		if err := ValidateSchemaUnitId(value); err == nil {
 			t.Errorf("invalid schema unit id %q accepted", value)

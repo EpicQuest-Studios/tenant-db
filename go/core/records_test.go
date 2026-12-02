@@ -197,6 +197,99 @@ func TestDownloadGrantAndPrivacyRecordsRoundTrip(t *testing.T) {
 	canonicalRoundTrip(t, erasure)
 }
 
+func TestOptionalEmptyArraysAndObjectsRoundTrip(t *testing.T) {
+	op := LifecycleOperationRecord{
+		OperationId: testOperation, IdempotencyKey: "provision-1", TenantKey: testTenantKey,
+		Kind: LifecycleOperationProvision, State: LifecycleOperationCompleted, ActorRef: "actor/1", Reason: "initial provisioning",
+		CreatedAt: testTime, UpdatedAt: testTime, RecordVersion: 3,
+		ArtifactIds: []ArtifactId{}, Checkpoint: JSONObject{},
+	}
+	data, err := json.Marshal(op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fragment := range []string{`"artifactIds":[]`, `"checkpoint":{}`} {
+		if !strings.Contains(string(data), fragment) {
+			t.Fatalf("explicit empty optional value missing %s: %s", fragment, data)
+		}
+	}
+	var decoded LifecycleOperationRecord
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	roundTrip, err := json.Marshal(decoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(roundTrip) != string(data) {
+		t.Fatalf("empty optional values did not round-trip\nfirst:  %s\nsecond: %s", data, roundTrip)
+	}
+
+	inventory := TenantDataInventory{
+		InventoryVersion: "inventory/v1",
+		Tables: []TenantDataInventoryTable{{
+			Table: "documents", TenantKeyColumn: "tenant_id", Ownership: InventoryOwnershipTenant,
+			IncludeInTenantExport: true, ForeignKeys: []JSONObject{}, PIIColumns: []string{},
+		}},
+		ExternalObjectRefs: []JSONObject{},
+	}
+	data, err = json.Marshal(inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fragment := range []string{`"piiColumns":[]`, `"externalObjectRefs":[]`} {
+		if !strings.Contains(string(data), fragment) {
+			t.Fatalf("explicit empty inventory value missing %s: %s", fragment, data)
+		}
+	}
+}
+
+func TestErasureCopyPropagationValidation(t *testing.T) {
+	valid := ErasureRecord{
+		ErasureId: testErasure, TenantKey: &testTenantKey, Scope: ErasureScopeTenant, State: ErasurePropagating,
+		RequestedAt: testTime, DueAt: testTime.Add(72 * time.Hour),
+		CopyPropagation: JSONObject{
+			string(CopyClassPrimary): map[string]any{"state": string(CopyPropagationCompleted), "updatedAt": mustCanonicalTimestamp(testTime)},
+			string(CopyClassBackupArtifact): map[string]any{
+				"state": string(CopyPropagationRetentionException), "evidenceRef": "retention/legal-hold-1", "retentionExceptionExpiresAt": mustCanonicalTimestamp(testTime.Add(time.Hour)),
+			},
+		},
+		SuppressionRequiredUntil: testTime.Add(365 * 24 * time.Hour), RecordVersion: 1,
+	}
+	canonicalRoundTrip(t, valid)
+
+	for name, mutate := range map[string]func(*ErasureRecord){
+		"unknown copy class": func(r *ErasureRecord) {
+			r.CopyPropagation = JSONObject{"unknown": map[string]any{"state": "completed"}}
+		},
+		"non-object entry": func(r *ErasureRecord) { r.CopyPropagation = JSONObject{string(CopyClassPrimary): nil} },
+		"missing state":    func(r *ErasureRecord) { r.CopyPropagation = JSONObject{string(CopyClassPrimary): map[string]any{}} },
+		"invalid state": func(r *ErasureRecord) {
+			r.CopyPropagation = JSONObject{string(CopyClassPrimary): map[string]any{"state": "done"}}
+		},
+		"retention without evidence": func(r *ErasureRecord) {
+			r.CopyPropagation = JSONObject{string(CopyClassPrimary): map[string]any{"state": "retention-exception", "retentionExceptionExpiresAt": mustCanonicalTimestamp(testTime)}}
+		},
+		"retention without expiry": func(r *ErasureRecord) {
+			r.CopyPropagation = JSONObject{string(CopyClassPrimary): map[string]any{"state": "retention-exception", "evidenceRef": "evidence/1"}}
+		},
+	} {
+		record := valid
+		mutate(&record)
+		if _, err := json.Marshal(record); err == nil {
+			t.Fatalf("%s: invalid copyPropagation accepted", name)
+		}
+	}
+}
+
+func mustCanonicalTimestamp(value time.Time) string {
+	formatted, err := FormatCanonicalTimestamp(value)
+	if err != nil {
+		panic(err)
+	}
+	return formatted
+}
+
 func TestPlacementInstanceAndMovementRecordsRoundTrip(t *testing.T) {
 	namespace := PlacementNamespace{
 		NamespaceId: "default", VirtualShardCount: 1024, QueryPhysicalShardGroupSize: 16,

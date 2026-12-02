@@ -1139,6 +1139,46 @@ function validateNestedNonEmptyString(recordType: string, object: JsonObject, ke
   }
 }
 
+function validateCopyPropagationEntry(copyClass: CopyClass, entry: unknown): void {
+  const field = `copyPropagation.${copyClass}`;
+  const propagation = validateNestedObjectShape(
+    "ErasureRecord",
+    entry,
+    field,
+    ["state", "evidenceRef", "retentionExceptionExpiresAt", "updatedAt"],
+    ["state"],
+  );
+  if (typeof propagation.state !== "string") {
+    throw new RecordValidationError("ErasureRecord", "invalid-field-type", "expected string", `${field}.state`);
+  }
+  if (!COPY_PROPAGATION_STATES.includes(propagation.state as CopyPropagationState)) {
+    throw new RecordValidationError("ErasureRecord", "invalid-field-value", "invalid copy propagation state", `${field}.state`);
+  }
+  if (propagation.evidenceRef !== undefined) {
+    validateNestedNonEmptyString("ErasureRecord", propagation, "evidenceRef", field);
+  }
+  for (const key of ["retentionExceptionExpiresAt", "updatedAt"] as const) {
+    if (propagation[key] !== undefined) {
+      if (typeof propagation[key] !== "string") {
+        throw new RecordValidationError("ErasureRecord", "invalid-field-type", "expected timestamp string", `${field}.${key}`);
+      }
+      try {
+        parseUtcTimestamp(propagation[key]);
+      } catch (error) {
+        throw new RecordValidationError("ErasureRecord", "invalid-field-value", error instanceof Error ? error.message : "invalid timestamp", `${field}.${key}`);
+      }
+    }
+  }
+  if (propagation.state === "retention-exception") {
+    if (propagation.evidenceRef === undefined) {
+      throw new RecordValidationError("ErasureRecord", "missing-field", "retention-exception requires explicit legal/retention evidence", `${field}.evidenceRef`);
+    }
+    if (propagation.retentionExceptionExpiresAt === undefined) {
+      throw new RecordValidationError("ErasureRecord", "missing-field", "retention-exception requires an absolute expiry", `${field}.retentionExceptionExpiresAt`);
+    }
+  }
+}
+
 function validateErasureRecordCrossFields(record: ErasureRecord): void {
   validateLegalExceptionCrossFields(record.legalException);
   if (!isObjectDocument(record.copyPropagation)) {
@@ -1148,9 +1188,7 @@ function validateErasureRecordCrossFields(record: ErasureRecord): void {
     if (!COPY_CLASSES.includes(copyClass as CopyClass)) {
       throw new RecordValidationError("ErasureRecord", "invalid-field-value", "copyPropagation key must be a stable copy class", "copyPropagation");
     }
-    if (!isObjectDocument(entry)) {
-      throw new RecordValidationError("ErasureRecord", "invalid-field-type", "copy propagation entry must be an object", `copyPropagation.${copyClass}`);
-    }
+    validateCopyPropagationEntry(copyClass as CopyClass, entry);
   }
 }
 
@@ -1500,6 +1538,7 @@ export const tenantDataInventoryCodec = createRecordCodec<TenantDataInventory>(
     externalObjectRefs: objectArrayField,
   },
   ["inventoryVersion", "tables"],
+  validateTenantDataInventoryCrossFields,
 );
 
 export const erasureRecordCodec = createRecordCodec<ErasureRecord>(

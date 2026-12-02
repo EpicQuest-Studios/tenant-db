@@ -1181,25 +1181,82 @@ func evaluateSharedValidateRecord(operation map[string]any) (any, error) {
 	switch recordType {
 	case "TenantRecord":
 		return validateSharedRecord[core.TenantRecord](document)
-	case "RetentionPolicy":
-		return validateSharedRecord[core.RetentionPolicy](document)
-	case "PlacementNamespace":
-		return validateSharedRecord[core.PlacementNamespace](document)
 	case "LifecycleOperationRecord":
 		return validateSharedRecord[core.LifecycleOperationRecord](document)
+	case "RetentionPolicy":
+		return validateSharedRecord[core.RetentionPolicy](document)
+	case "LegalHold":
+		return validateSharedRecord[core.LegalHold](document)
+	case "ArtifactRecord":
+		return validateSharedRecord[core.ArtifactRecord](document)
+	case "TenantArtifactManifestHeader":
+		return validateSharedTenantArtifactManifestHeader(document)
+	case "TenantArtifactManifest":
+		return validateSharedRecord[core.TenantArtifactManifest](document)
 	case "DownloadGrant":
 		return validateSharedRecord[core.DownloadGrant](document)
+	case "TenantDataInventory":
+		return validateSharedRecord[core.TenantDataInventory](document)
+	case "ErasureRecord":
+		return validateSharedRecord[core.ErasureRecord](document)
+	case "PlacementNamespace":
+		return validateSharedRecord[core.PlacementNamespace](document)
 	case "PhysicalShardRecord":
 		return validateSharedRecord[core.PhysicalShardRecord](document)
+	case "InstanceRecord":
+		return validateSharedRecord[core.InstanceRecord](document)
+	case "ShardAssignment":
+		return validateSharedRecord[core.ShardAssignment](document)
+	case "PlacementRecord":
+		return validateSharedRecord[core.PlacementRecord](document)
+	case "MovementRecord":
+		return validateSharedRecord[core.MovementRecord](document)
+	case "RedistributionPlan":
+		return validateSharedRecord[core.RedistributionPlan](document)
 	case "ShardMovementBatch":
 		return validateSharedRecord[core.ShardMovementBatch](document)
 	case "SchemaUnitRecord":
 		return validateSharedRecord[core.SchemaUnitRecord](document)
-	case "TenantArtifactManifest":
-		return validateSharedRecord[core.TenantArtifactManifest](document)
+	case "AttestationEvidence":
+		return validateSharedRecord[core.AttestationEvidence](document)
+	case "AuditEvent":
+		return validateSharedRecord[core.AuditEvent](document)
 	default:
 		return nil, fmt.Errorf("unknown recordType %q", recordType)
 	}
+}
+
+func validateSharedTenantArtifactManifestHeader(document any) (any, error) {
+	obj, ok := document.(map[string]any)
+	if !ok {
+		return nil, newKindError("invalid-document", "wire document must be an object")
+	}
+	if _, exists := obj["storedByteLength"]; exists {
+		return nil, newKindError("unknown-field", "unknown field storedByteLength")
+	}
+	if _, exists := obj["storedSha256"]; exists {
+		return nil, newKindError("unknown-field", "unknown field storedSha256")
+	}
+	withCatalogFields := make(map[string]any, len(obj)+2)
+	for key, value := range obj {
+		withCatalogFields[key] = value
+	}
+	withCatalogFields["storedByteLength"] = "0"
+	withCatalogFields["storedSha256"] = "0000000000000000000000000000000000000000000000000000000000000000"
+	result, err := validateSharedRecord[core.TenantArtifactManifest](withCatalogFields)
+	if err != nil {
+		return nil, err
+	}
+	resultObject := result.(map[string]any)
+	wire := resultObject["wire"].(map[string]any)
+	delete(wire, "storedByteLength")
+	delete(wire, "storedSha256")
+	canonical, err := core.MarshalCanonical(wire)
+	if err != nil {
+		return nil, err
+	}
+	resultObject["canonical"] = string(canonical)
+	return resultObject, nil
 }
 
 func validateSharedRecord[T any](document any) (any, error) {

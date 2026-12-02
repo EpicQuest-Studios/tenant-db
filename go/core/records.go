@@ -1208,11 +1208,96 @@ func (r LegalException) Validate() error {
 	return validateNonEmptyString("authorityRef", r.AuthorityRef)
 }
 
+func copyPropagationEntryObject(value any) (map[string]any, bool) {
+	switch entry := value.(type) {
+	case map[string]any:
+		return entry, true
+	case JSONObject:
+		return map[string]any(entry), true
+	default:
+		return nil, false
+	}
+}
+
+func validateCopyPropagationTimestamp(path string, value any) error {
+	text, ok := value.(string)
+	if !ok {
+		return fmt.Errorf("%s: expected string", path)
+	}
+	if _, err := ParseCanonicalTimestamp(text); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return nil
+}
+
+func validateCopyPropagation(copyPropagation JSONObject) error {
+	if copyPropagation == nil {
+		return fmt.Errorf("copyPropagation must not be nil")
+	}
+	for key, value := range copyPropagation {
+		if err := CopyClass(key).Validate(); err != nil {
+			return fmt.Errorf("copyPropagation key must be a stable copy class: %w", err)
+		}
+		path := "copyPropagation." + key
+		entry, ok := copyPropagationEntryObject(value)
+		if !ok {
+			return fmt.Errorf("%s: expected object for propagation entry", path)
+		}
+		for field := range entry {
+			switch field {
+			case "state", "evidenceRef", "retentionExceptionExpiresAt", "updatedAt":
+			default:
+				return fmt.Errorf("%s: unknown field %q", path, field)
+			}
+		}
+		stateValue, exists := entry["state"]
+		if !exists {
+			return fmt.Errorf("%s: missing required field %q", path, "state")
+		}
+		stateText, ok := stateValue.(string)
+		if !ok {
+			return fmt.Errorf("%s.state: expected string", path)
+		}
+		state := CopyPropagationState(stateText)
+		if err := state.Validate(); err != nil {
+			return fmt.Errorf("%s.state: %w", path, err)
+		}
+		if evidenceValue, exists := entry["evidenceRef"]; exists {
+			evidence, ok := evidenceValue.(string)
+			if !ok {
+				return fmt.Errorf("%s.evidenceRef: expected string", path)
+			}
+			if evidence == "" {
+				return fmt.Errorf("%s.evidenceRef must not be empty", path)
+			}
+		}
+		for _, field := range []string{"retentionExceptionExpiresAt", "updatedAt"} {
+			if timestampValue, exists := entry[field]; exists {
+				if err := validateCopyPropagationTimestamp(path+"."+field, timestampValue); err != nil {
+					return err
+				}
+			}
+		}
+		if state == CopyPropagationRetentionException {
+			if _, exists := entry["evidenceRef"]; !exists {
+				return fmt.Errorf("%s: missing required field %q", path, "evidenceRef")
+			}
+			if _, exists := entry["retentionExceptionExpiresAt"]; !exists {
+				return fmt.Errorf("%s: missing required field %q", path, "retentionExceptionExpiresAt")
+			}
+		}
+	}
+	return nil
+}
+
 func (r ErasureRecord) Validate() error {
 	if err := validateOptionalNonEmptyString("dataSubjectRef", r.DataSubjectRef); err != nil {
 		return err
 	}
-	return validateOptionalNonEmptyString("evidenceHash", r.EvidenceHash)
+	if err := validateOptionalNonEmptyString("evidenceHash", r.EvidenceHash); err != nil {
+		return err
+	}
+	return validateCopyPropagation(r.CopyPropagation)
 }
 
 func (r InstanceRecord) Validate() error {

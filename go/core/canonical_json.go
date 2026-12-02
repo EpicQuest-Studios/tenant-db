@@ -554,7 +554,12 @@ func isNilLike(v reflect.Value) bool {
 
 func isEmptyCanonicalValue(v reflect.Value) bool {
 	switch v.Kind() {
-	case reflect.Array, reflect.Map, reflect.Slice, reflect.String:
+	case reflect.Map, reflect.Slice:
+		// Presence is significant in canonical control-plane documents. A nil
+		// map/slice means the optional member is absent, while a non-nil empty
+		// map/slice is explicit empty data and must round-trip as {} or [].
+		return v.IsNil()
+	case reflect.Array, reflect.String:
 		return v.Len() == 0
 	case reflect.Bool:
 		return !v.Bool()

@@ -7,6 +7,7 @@ import {
   deriveSqliteQueryPhysicalShard,
   isDatabaseId,
   isSchemaFingerprint,
+  isSchemaUnitId,
   isTenantId,
   isTenantKey,
   parseDatabaseId,
@@ -46,6 +47,21 @@ test("DatabaseId and SchemaFingerprint validation is lexical", () => {
   assert.throws(() => parseDatabaseId("0bad"), /DatabaseId/);
   assert.equal(isSchemaFingerprint("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true);
   assert.equal(isSchemaFingerprint("0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"), false);
+});
+
+test("SchemaUnitId rejects Unicode whitespace, control, and format characters exactly", () => {
+  assert.equal(isSchemaUnitId("postgres-schema/tenant_schema_1"), true);
+  for (const invalid of [
+    "postgres-schema/a b",
+    "postgres-schema/a\u0085b",
+    "postgres-schema/a\ufeffb",
+    "postgres-schema/a\u200bb",
+    "postgres-schema/a\u2028b",
+    "postgres-schema/a\u00adb",
+    "postgres-schema/a\u0000b",
+  ]) {
+    assert.equal(isSchemaUnitId(invalid), false, JSON.stringify(invalid));
+  }
 });
 
 test("sha256-first8be-mod-v tenant hash matches independently known goldens", () => {

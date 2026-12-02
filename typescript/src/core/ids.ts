@@ -23,6 +23,7 @@ export const DATABASE_ID_PATTERN = /^[a-z][a-z0-9-]{2,63}$/;
 export const SQLITE_DATABASE_ID_PATTERN = /^dbt-[0-9a-f]{32}$/;
 export const SQLITE_QUERY_DATABASE_ID_PATTERN = /^sq-(0|[1-9]\d*)$/;
 export const SCHEMA_FINGERPRINT_PATTERN = /^[0-9a-f]{64}$/;
+export const IDENTIFIER_FORBIDDEN_CHARACTER_PATTERN = /[\p{White_Space}\p{Cc}\p{Cf}]/u;
 
 export class IdentifierValidationError extends Error {
   readonly kind = "invalid-identifier";
@@ -108,16 +109,7 @@ export function isSchemaUnitId(value: unknown): value is SchemaUnitId {
     default:
       return false;
   }
-  if (suffix.trim() !== suffix) {
-    return false;
-  }
-  for (const char of suffix) {
-    const codePoint = char.codePointAt(0) ?? 0;
-    if (codePoint < 0x20 || codePoint === 0x7f || /\s/u.test(char)) {
-      return false;
-    }
-  }
-  return true;
+  return !IDENTIFIER_FORBIDDEN_CHARACTER_PATTERN.test(suffix);
 }
 
 export function parseSchemaUnitId(value: unknown): SchemaUnitId {
