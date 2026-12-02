@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/EpicQuest-Studios/tenant-db/go/controlplane"
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
@@ -32,19 +33,25 @@ func openBenchmarkStandalone(b *testing.B) (*controlplane.Standalone, core.Tenan
 
 func BenchmarkSQLiteProvisionAndOpen(b *testing.B) {
 	ctx := context.Background()
+	provisionSamples := latencySamples{}
+	openSamples := latencySamples{}
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		standalone, err := controlplane.OpenStandalone(ctx, controlplane.StandaloneConfig{StorageRoot: b.TempDir()})
 		if err != nil {
 			b.Fatal(err)
 		}
+		provisionStart := time.Now()
 		provisioned, err := standalone.ProvisionTenant(ctx, controlplane.ProvisionRequest{
 			TenantID: core.TenantId(fmt.Sprintf("bench-provision-%d", i)), TargetSchemaVersion: 1, IdempotencyKey: fmt.Sprintf("bench-provision-%d", i),
 		})
+		provisionSamples = append(provisionSamples, time.Since(provisionStart))
 		if err != nil {
 			b.Fatal(err)
 		}
+		openStart := time.Now()
 		db, err := standalone.OpenTenantDatabase(ctx, provisioned.Tenant.TenantKey)
+		openSamples = append(openSamples, time.Since(openStart))
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -55,6 +62,12 @@ func BenchmarkSQLiteProvisionAndOpen(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+	metrics := map[string]float64{
+		"provision-p95-ns": float64(provisionSamples.percentile(0.95)),
+		"open-p95-ns":      float64(openSamples.percentile(0.95)),
+	}
+	units := map[string]string{"provision-p95-ns": "provision-p95-ns", "open-p95-ns": "open-p95-ns"}
+	emitBenchmarkJSON(b, metrics, units)
 }
 
 func BenchmarkSQLiteHandleAcquireRelease(b *testing.B) {
@@ -146,4 +159,38 @@ func BenchmarkSQLiteSchemaReconcileNoop(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+// BenchmarkSQLiteReopenAfterEviction measures validated cold reopen/recovery of
+// the same canonical incarnation after a verified close and pool eviction.
+func BenchmarkSQLiteReopenAfterEviction(b *testing.B) {
+	standalone, tenantKey := openBenchmarkStandalone(b)
+	ctx := context.Background()
+	tenant, err := standalone.Store.GetTenantByKey(ctx, tenantKey)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if tenant.DatabaseId == nil {
+		b.Fatal("tenant database id missing")
+	}
+	reopenSamples := latencySamples{}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		start := time.Now()
+		db, err := standalone.OpenTenantDatabase(ctx, tenant.TenantKey)
+		if err != nil {
+			b.Fatal(err)
+		}
+		reopenSamples = append(reopenSamples, time.Since(start))
+		if err := db.Close(); err != nil {
+			b.Fatal(err)
+		}
+		if _, _, err := standalone.Manager.Evict(ctx, *tenant.DatabaseId, "benchmark cold reopen", time.Now().Add(2*time.Second)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	metrics := map[string]float64{"reopen-recovery-p95-ns": float64(reopenSamples.percentile(0.95))}
+	units := map[string]string{"reopen-recovery-p95-ns": "reopen-recovery-p95-ns"}
+	emitBenchmarkJSON(b, metrics, units)
 }

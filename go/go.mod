@@ -20,4 +20,7 @@ require (
 	modernc.org/memory v1.12.1 // indirect
 )
 
+// schema-reconciler v0.11.0 is present as a release artifact but is not fetchable
+// through the Go module proxy/VCS revision protocol (unknown revision go/v0.11.0),
+// so this workspace pins the sibling source checkout until the module index is fixed.
 replace github.com/EpicQuest-Studios/schema-reconciler/go => ../../schema-reconciler/go

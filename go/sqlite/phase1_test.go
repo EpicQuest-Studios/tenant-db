@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +15,15 @@ import (
 	srsqlite "github.com/EpicQuest-Studios/schema-reconciler/go/sqlite"
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
 )
+
+func testOperationID(t *testing.T) core.OperationId {
+	t.Helper()
+	id, err := core.NewOperationId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
 
 func testConfig(t *testing.T) Config {
 	t.Helper()
@@ -48,7 +58,7 @@ func testIdentity(t *testing.T) (core.DatabaseId, core.TenantKey, uint32, Identi
 func provisionTestDatabase(t *testing.T, cfg Config) (core.DatabaseId, uint32, string) {
 	t.Helper()
 	databaseID, _, shardID, identity, state := testIdentity(t)
-	path, err := StageInitializePublishDatabase(context.Background(), cfg, shardID, identity, state)
+	path, err := StageInitializePublishDatabase(context.Background(), cfg, shardID, identity, state, StagingPurposeProvision, testOperationID(t))
 	if err != nil {
 		t.Fatalf("provision database: %v", err)
 	}
@@ -337,15 +347,15 @@ func TestRegistryRejectsForeignMetadataAndUnsafePaths(t *testing.T) {
 		t.Fatal("foreign sqlite file passed validation")
 	}
 	_ = os.Remove(path)
-	if _, err := StageInitializePublishDatabase(context.Background(), cfg, shardID, identity, state); err != nil {
+	if _, err := StageInitializePublishDatabase(context.Background(), cfg, shardID, identity, state, StagingPurposeProvision, testOperationID(t)); err != nil {
 		t.Fatalf("stage publish: %v", err)
 	}
 	before, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := StageInitializePublishDatabase(context.Background(), cfg, shardID, identity, state); !core.IsCode(err, core.ErrorCodeTenantStateConflict) {
-		t.Fatalf("duplicate publish error=%v", err)
+	if _, err := StageInitializePublishDatabase(context.Background(), cfg, shardID, identity, state, StagingPurposeProvision, testOperationID(t)); err != nil {
+		t.Fatalf("exact duplicate publish error=%v", err)
 	}
 	after, err := os.ReadFile(path)
 	if err != nil {
@@ -396,5 +406,120 @@ func TestSQLiteReconcilerConnRollbackOnClose(t *testing.T) {
 	}
 	if count != 0 {
 		t.Fatal("uncommitted reconciler transaction survived connection close")
+	}
+}
+
+type testReplicationAdapter struct{ inventory *core.OwnedObjectInventory }
+
+func (a testReplicationAdapter) EnrollReplica(context.Context, core.DatabaseId, core.SafePath, core.ReplicaConfig) (*core.ReplicaEnrollment, error) {
+	return nil, nil
+}
+func (a testReplicationAdapter) GetReplicaPosition(context.Context, core.DatabaseId) (*core.ReplicaPosition, error) {
+	return nil, nil
+}
+func (a testReplicationAdapter) WaitForReplicaBarrier(context.Context, core.DatabaseId, core.WriteFence) (*core.ReplicaBarrierReport, error) {
+	return nil, nil
+}
+func (a testReplicationAdapter) PauseReplica(context.Context, core.DatabaseId, string) (*core.ReplicaPauseReport, error) {
+	return nil, nil
+}
+func (a testReplicationAdapter) ResumeReplica(context.Context, core.DatabaseId) error { return nil }
+func (a testReplicationAdapter) DetachReplica(context.Context, core.DatabaseId, *core.WriteFence) (*core.ReplicaDetachReport, error) {
+	return nil, nil
+}
+func (a testReplicationAdapter) PurgeReplica(context.Context, string, core.PurgeScope) (*core.ReplicaPurgeReceipt, error) {
+	return nil, nil
+}
+func (a testReplicationAdapter) OwnedObjects(context.Context, string) (*core.OwnedObjectInventory, error) {
+	return a.inventory, nil
+}
+func (a testReplicationAdapter) CheckpointReplicaAware(context.Context, core.DatabaseId, core.CheckpointMode) (*core.CheckpointReport, error) {
+	return nil, nil
+}
+
+func TestSchemaReconcilerUsesReplicationOwnedObjectInventory(t *testing.T) {
+	cfg := testConfig(t)
+	databaseID, shardID, _ := provisionTestDatabase(t, cfg)
+	manager := NewManager(cfg)
+	if err := manager.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close(context.Background())
+	db := openTestDatabase(t, manager, databaseID, shardID)
+	defer db.Close()
+	ctx := context.Background()
+	if _, err := db.Exec(ctx, `CREATE TABLE _repl_owned_state(id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	_, err := db.ReconcileSchema(ctx, SchemaReconcileRequest{
+		SchemaUnitID: "unit-test", TargetSchemaVersion: 1, MinimumToleratedSchemaVersion: 0,
+		DesiredSQL:         `CREATE TABLE app_visible(id INTEGER PRIMARY KEY);`,
+		ReplicationAdapter: testReplicationAdapter{inventory: &core.OwnedObjectInventory{Objects: []string{"_repl_owned_state"}, Version: "test"}},
+	})
+	if err != nil {
+		t.Fatalf("reconcile with replication-owned object: %v", err)
+	}
+	var count int
+	if err := db.Query(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE name='_repl_owned_state'`, nil, func(rows *Rows) error {
+		if rows.Next() {
+			return rows.Scan(&count)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("replication-owned object was not preserved/filtered: %d", count)
+	}
+}
+
+func TestNestedSavepointFacadeCannotEscapeLexicalScope(t *testing.T) {
+	cfg := testConfig(t)
+	databaseID, shardID, _ := provisionTestDatabase(t, cfg)
+	manager := NewManager(cfg)
+	if err := manager.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close(context.Background())
+	db := openTestDatabase(t, manager, databaseID, shardID)
+	defer db.Close()
+	ctx := context.Background()
+	var nested *Tx
+	var outer *Tx
+	err := db.Transaction(ctx, TxOptions{}, func(tx *Tx) error {
+		outer = tx
+		if err := tx.Transaction(ctx, func(inner *Tx) error {
+			nested = inner
+			_, err := inner.Exec(ctx, `SELECT 1`)
+			return err
+		}); err != nil {
+			return err
+		}
+		if _, err := nested.Exec(ctx, `SELECT 1`); !core.IsCode(err, core.ErrorCodeDatabaseClosed) {
+			t.Fatalf("nested facade after callback error=%v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nested.Exec(ctx, `SELECT 1`); !core.IsCode(err, core.ErrorCodeDatabaseClosed) {
+		t.Fatalf("nested facade after outer scope error=%v", err)
+	}
+	if _, err := outer.Exec(ctx, `SELECT 1`); !core.IsCode(err, core.ErrorCodeDatabaseClosed) {
+		t.Fatalf("outer facade after scope error=%v", err)
+	}
+}
+
+func TestCanonicalProvisioningStagingPathShape(t *testing.T) {
+	operationID := testOperationID(t)
+	databaseID, _, _, _, _ := testIdentity(t)
+	path, err := CanonicalStagingDatabasePath(t.TempDir(), StagingPurposeProvision, operationID, databaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	suffix := filepath.Join("sqlite", "staging", StagingPurposeProvision, string(operationID), string(databaseID)+".db")
+	if !strings.HasSuffix(path, suffix) {
+		t.Fatalf("staging path %q does not end with canonical suffix %q", path, suffix)
 	}
 }

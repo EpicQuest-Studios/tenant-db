@@ -133,7 +133,7 @@ func InitializeOrValidateMetadata(ctx context.Context, conn *sql.Conn, identity 
 	existing, existingErr := ReadIdentityMetadata(ctx, conn)
 	if existingErr == nil {
 		if !identityMetadataEqual(existing, identity) {
-			return fmt.Errorf("tenant-db metadata identity mismatch")
+			return metadataIdentityMismatchError("sqlite.metadata.initialize")
 		}
 		state, err := ReadSchemaStateMetadata(ctx, conn)
 		if err != nil {
@@ -206,6 +206,10 @@ func InitializeOrValidateMetadata(ctx context.Context, conn *sql.Conn, identity 
 	return ValidateMetadata(ctx, conn, &identity)
 }
 
+func metadataIdentityMismatchError(op string) *core.Error {
+	return core.NewError(core.ErrorCodeOwnerMoved, op, "tenant-db metadata identity mismatch", false)
+}
+
 func isMissingMetadataTable(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "no such table")
 }
@@ -242,7 +246,7 @@ func ValidateMetadata(ctx context.Context, conn *sql.Conn, expected *IdentityMet
 		return err
 	}
 	if expected != nil && !identityMetadataEqual(identity, *expected) {
-		return fmt.Errorf("tenant-db metadata identity mismatch")
+		return metadataIdentityMismatchError("sqlite.metadata.validate")
 	}
 	return nil
 }
