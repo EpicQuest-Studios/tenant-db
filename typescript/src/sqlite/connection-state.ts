@@ -18,6 +18,37 @@ import {
   type TenantDbSchemaStateRow,
 } from "./types.js";
 
+export const MetadataSchemaSQL = `CREATE TABLE IF NOT EXISTS _tenant_db_identity (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  namespace_id TEXT NOT NULL DEFAULT 'default',
+  shard_id INTEGER NOT NULL,
+  database_id TEXT NOT NULL,
+  tenant_key TEXT,
+  isolation TEXT NOT NULL CHECK (isolation IN ('sqlite-query','sqlite-database')),
+  physical_shard_index INTEGER,
+  lifecycle_generation INTEGER NOT NULL,
+  metadata_version INTEGER NOT NULL CHECK (metadata_version = 1),
+  created_at_unix_ms INTEGER NOT NULL,
+  CHECK (
+    (isolation = 'sqlite-database' AND tenant_key IS NOT NULL AND physical_shard_index IS NULL) OR
+    (isolation = 'sqlite-query' AND tenant_key IS NULL AND physical_shard_index IS NOT NULL)
+  )
+);
+
+CREATE TABLE IF NOT EXISTS _tenant_db_schema_state (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  schema_unit_id TEXT NOT NULL,
+  target_schema_version INTEGER NOT NULL,
+  applied_schema_version INTEGER,
+  minimum_tolerated_schema_version INTEGER NOT NULL,
+  schema_fingerprint TEXT,
+  state TEXT NOT NULL CHECK (state IN (
+    'pending','claimed','reconciling','verifying','current',
+    'failed-retryable','failed-final','blocked'
+  )),
+  updated_at_unix_ms INTEGER NOT NULL
+);`;
+
 export class StatementCacheBudget {
   private used = 0;
   constructor(readonly capacity: number) {}
@@ -554,35 +585,7 @@ export class SqliteConnectionState {
   }
 
   private initializeMetadata(init: NonNullable<SqliteOpenDatabaseRequest["initializeMetadata"]>): void {
-    this.execScript(`CREATE TABLE IF NOT EXISTS _tenant_db_identity (
-  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-  namespace_id TEXT NOT NULL DEFAULT 'default',
-  shard_id INTEGER NOT NULL,
-  database_id TEXT NOT NULL,
-  tenant_key TEXT,
-  isolation TEXT NOT NULL CHECK (isolation IN ('sqlite-query','sqlite-database')),
-  physical_shard_index INTEGER,
-  lifecycle_generation INTEGER NOT NULL,
-  metadata_version INTEGER NOT NULL CHECK (metadata_version = 1),
-  created_at_unix_ms INTEGER NOT NULL,
-  CHECK (
-    (isolation = 'sqlite-database' AND tenant_key IS NOT NULL AND physical_shard_index IS NULL) OR
-    (isolation = 'sqlite-query' AND tenant_key IS NULL AND physical_shard_index IS NOT NULL)
-  )
-);
-CREATE TABLE IF NOT EXISTS _tenant_db_schema_state (
-  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-  schema_unit_id TEXT NOT NULL,
-  target_schema_version INTEGER NOT NULL,
-  applied_schema_version INTEGER,
-  minimum_tolerated_schema_version INTEGER NOT NULL,
-  schema_fingerprint TEXT,
-  state TEXT NOT NULL CHECK (state IN (
-    'pending','claimed','reconciling','verifying','current',
-    'failed-retryable','failed-final','blocked'
-  )),
-  updated_at_unix_ms INTEGER NOT NULL
-);`);
+    this.execScript(MetadataSchemaSQL);
     const existing = this.query("SELECT * FROM _tenant_db_identity WHERE singleton = 1")[0];
     if (existing === undefined) {
       this.execute(

@@ -526,8 +526,7 @@ type ReplicaPurgeReceipt struct {
 }
 
 type OwnedObjectInventory struct {
-	Objects []string `json:"objects"`
-	Version string   `json:"version"`
+	Objects []JSONObject `json:"objects"`
 }
 
 type CheckpointMode string

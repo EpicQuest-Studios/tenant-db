@@ -74,6 +74,7 @@ type ProvisionRequest struct {
 	SchemaUnitID            core.SchemaUnitId
 	TargetSchemaVersion     int64
 	MinimumToleratedVersion int64
+	DesiredSchemaSQL        string
 	IdempotencyKey          string
 	ActorRef                string
 	Reason                  string
@@ -271,6 +272,11 @@ func (s *Standalone) ProvisionTenant(ctx context.Context, req ProvisionRequest) 
 	if err := sqlite.ValidateDatabaseFile(ctx, publishedPath, s.Manager.Config(), &identity); err != nil {
 		return nil, fail(err)
 	}
+	if req.DesiredSchemaSQL != "" {
+		if err := s.reconcileProvisionedSchema(ctx, shardID, placement.OwnerEpoch, identity, req); err != nil {
+			return nil, fail(err)
+		}
+	}
 
 	if placement.State == core.PlacementFailed {
 		placement, err = s.casPlacementState(ctx, databaseID, core.PlacementProvisioning, core.PlacementFailed, nil, validatePlacement)
@@ -330,6 +336,63 @@ func validateProvisionPlacement(p *core.PlacementRecord, identity sqlite.Identit
 		return core.NewError(core.ErrorCodeLifecycleOperationConflict, "controlplane.provision.placement", "placement evidence does not match the expected tenant database incarnation", false)
 	}
 	return nil
+}
+
+// reconcileProvisionedSchema converges optional application schema before
+// activation. The placement is still non-active, so this intentionally uses the
+// provisioning lease lane rather than the serving admission path. Retrying the
+// same provisioning operation reruns the idempotent reconciler until both the
+// database metadata row and durable schema-unit evidence reach the target.
+func (s *Standalone) reconcileProvisionedSchema(ctx context.Context, shardID uint32, ownerEpoch int64, identity sqlite.IdentityMetadata, req ProvisionRequest) error {
+	db, err := sqlite.OpenDatabase(ctx, s.Manager, sqlite.AcquireRequest{
+		DatabaseID: identity.DatabaseID, ShardID: shardID, Type: sqlite.LeaseProvisioning,
+		ExpectedIdentity: &identity, OwnerEpoch: ownerEpoch,
+	})
+	if err != nil {
+		return err
+	}
+	result, reconcileErr := db.ReconcileSchema(ctx, sqlite.SchemaReconcileRequest{
+		SchemaUnitID: req.SchemaUnitID, DesiredSQL: req.DesiredSchemaSQL,
+		TargetSchemaVersion: req.TargetSchemaVersion, MinimumToleratedSchemaVersion: req.MinimumToleratedVersion,
+		ReplicationAdapter: s.cfg.ReplicationAdapter, ReplicaTechnologyVersion: s.cfg.ReplicaTechnologyVersion,
+	})
+	closeErr := db.Close()
+	if reconcileErr != nil {
+		return errors.Join(reconcileErr, closeErr)
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if result == nil {
+		return core.NewError(core.ErrorCodeMigrationFailed, "controlplane.provision.schema", "schema reconciliation returned no result", false)
+	}
+
+	unit, err := s.Store.GetSchemaUnit(ctx, req.SchemaUnitID)
+	if err != nil {
+		return err
+	}
+	fingerprintMatches := (unit.SchemaFingerprint == nil && result.SchemaFingerprint == "") ||
+		(unit.SchemaFingerprint != nil && result.SchemaFingerprint != "" && *unit.SchemaFingerprint == result.SchemaFingerprint)
+	if unit.State == core.SchemaUnitCurrent && unit.AppliedSchemaVersion != nil &&
+		*unit.AppliedSchemaVersion == req.TargetSchemaVersion && fingerprintMatches {
+		return nil
+	}
+	evidence := map[string]any{"appliedSchemaVersion": req.TargetSchemaVersion}
+	if result.SchemaFingerprint != "" {
+		evidence["schemaFingerprint"] = string(result.SchemaFingerprint)
+	}
+	_, err = s.Store.CompareAndSwapSchemaUnit(ctx, req.SchemaUnitID, unit.RecordVersion, core.Transition{
+		TargetState: string(core.SchemaUnitCurrent), Evidence: evidence,
+	})
+	if err == nil {
+		return nil
+	}
+	reloaded, loadErr := s.Store.GetSchemaUnit(ctx, req.SchemaUnitID)
+	if loadErr == nil && reloaded.State == core.SchemaUnitCurrent && reloaded.AppliedSchemaVersion != nil &&
+		*reloaded.AppliedSchemaVersion == req.TargetSchemaVersion {
+		return nil
+	}
+	return err
 }
 
 func (s *Standalone) ensureProvisionSchemaUnit(ctx context.Context, req ProvisionRequest, tenant *core.TenantRecord, databaseID core.DatabaseId, now time.Time) error {
@@ -620,11 +683,21 @@ func (s *Standalone) DeleteTenant(ctx context.Context, tenantKey core.TenantKey,
 	return tenant, nil
 }
 
+// ReconcileTenantSchemaOptions controls one tenant schema reconciliation run.
+type ReconcileTenantSchemaOptions struct {
+	VerifyOnly bool
+}
+
 // ReconcileTenantSchema serializes one schema-reconciler run for one SQLite
 // tenant database. Durable schema freezes are validated before the attempt and
-// SchemaUnitRecord evidence is advanced only through the portable registry.
-func (s *Standalone) ReconcileTenantSchema(ctx context.Context, tenantKey core.TenantKey, desiredSQL string) (*sqlite.SchemaReconcileResult, error) {
+// SchemaUnitRecord evidence is advanced only through the portable registry for
+// mutating runs; verify-only runs report drift without advancing version state.
+func (s *Standalone) ReconcileTenantSchema(ctx context.Context, tenantKey core.TenantKey, desiredSQL string, options ...ReconcileTenantSchemaOptions) (*sqlite.SchemaReconcileResult, error) {
 	op := "controlplane.schema.reconcile"
+	verifyOnly := false
+	if len(options) != 0 {
+		verifyOnly = options[0].VerifyOnly
+	}
 	tenant, err := s.Store.GetTenantByKey(ctx, tenantKey)
 	if err != nil {
 		return nil, err
@@ -650,10 +723,16 @@ func (s *Standalone) ReconcileTenantSchema(ctx context.Context, tenantKey core.T
 	result, runErr := db.ReconcileSchema(ctx, sqlite.SchemaReconcileRequest{
 		SchemaUnitID: *tenant.SchemaUnitId, DesiredSQL: desiredSQL,
 		TargetSchemaVersion: unit.TargetSchemaVersion, MinimumToleratedSchemaVersion: unit.MinimumToleratedSchemaVersion,
-		ReplicationAdapter: s.cfg.ReplicationAdapter, ReplicaTechnologyVersion: s.cfg.ReplicaTechnologyVersion,
+		VerifyOnly: verifyOnly, ReplicationAdapter: s.cfg.ReplicationAdapter, ReplicaTechnologyVersion: s.cfg.ReplicaTechnologyVersion,
 	})
 	if validationErr := s.accessValidator().ValidateSchemaMutation(ctx, *tenant.DatabaseId); validationErr != nil {
 		runErr = errors.Join(runErr, validationErr)
+	}
+	if verifyOnly {
+		if runErr != nil {
+			return nil, runErr
+		}
+		return result, nil
 	}
 	current, loadErr := s.Store.GetSchemaUnit(ctx, *tenant.SchemaUnitId)
 	if loadErr != nil {

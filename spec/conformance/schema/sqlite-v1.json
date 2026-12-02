@@ -1,0 +1,66 @@
+{
+  "applicationId": "1414415426",
+  "metadataSchemaSqlSha256": "758db5fe6a287536949ef6864b8539f454dd3f86b3928fd7e21e251cef7bebd7",
+  "metadataUserVersion": "1",
+  "registrySchemaSqlSha256": "574aa3a5dbb9cd61486af32dee5f665e88515050f109855b2fcc2015a3b77ab2",
+  "registrySchemaVersion": "1",
+  "registryUserVersion": "1",
+  "metadataIdentityColumns": [
+    "singleton",
+    "namespace_id",
+    "shard_id",
+    "database_id",
+    "tenant_key",
+    "isolation",
+    "physical_shard_index",
+    "lifecycle_generation",
+    "metadata_version",
+    "created_at_unix_ms"
+  ],
+  "metadataSchemaStateColumns": [
+    "singleton",
+    "schema_unit_id",
+    "target_schema_version",
+    "applied_schema_version",
+    "minimum_tolerated_schema_version",
+    "schema_fingerprint",
+    "state",
+    "updated_at_unix_ms"
+  ],
+  "registryMetadataColumns": [
+    "singleton",
+    "registry_schema_version",
+    "created_at_unix_ms"
+  ],
+  "registryIdempotencyColumns": [
+    "scope",
+    "idempotency_key",
+    "record_table",
+    "record_key",
+    "created_at_unix_ms"
+  ],
+  "registryRecordTables": [
+    "tenant_records",
+    "lifecycle_operations",
+    "artifact_records",
+    "download_grants",
+    "erasure_records",
+    "retention_policies",
+    "legal_holds",
+    "schema_units",
+    "placement_namespaces",
+    "shard_assignments",
+    "physical_shards",
+    "placements",
+    "movements",
+    "redistribution_plans",
+    "shard_movement_batches"
+  ],
+  "registryRecordColumns": [
+    "record_key",
+    "record_json",
+    "record_version",
+    "state",
+    "updated_at_unix_ms"
+  ]
+}

@@ -312,8 +312,18 @@ func TestSchemaReconcilerConvergesAndIgnoresInternalObjects(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second reconcile: %v", err)
 	}
-	if !second.Skipped {
-		t.Fatalf("current version was not skipped: %+v", second)
+	if second.Skipped || second.Outcome != "up-to-date" {
+		t.Fatalf("current version without a fingerprint expectation did not verify drift: %+v", second)
+	}
+	third, err := db.ReconcileSchema(context.Background(), SchemaReconcileRequest{
+		SchemaUnitID: "unit-test", TargetSchemaVersion: 1, MinimumToleratedSchemaVersion: 0,
+		DesiredSQL: `CREATE TABLE app_items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);`, ExpectedSchemaFingerprint: &result.SchemaFingerprint,
+	})
+	if err != nil {
+		t.Fatalf("fingerprint-matched reconcile: %v", err)
+	}
+	if !third.Skipped || third.Outcome != "skipped" {
+		t.Fatalf("matching current version/fingerprint was not skipped: %+v", third)
 	}
 	if _, err := db.ReconcileSchema(context.Background(), SchemaReconcileRequest{
 		SchemaUnitID: "unit-test", TargetSchemaVersion: 2, MinimumToleratedSchemaVersion: 0,
@@ -454,7 +464,7 @@ func TestSchemaReconcilerUsesReplicationOwnedObjectInventory(t *testing.T) {
 	_, err := db.ReconcileSchema(ctx, SchemaReconcileRequest{
 		SchemaUnitID: "unit-test", TargetSchemaVersion: 1, MinimumToleratedSchemaVersion: 0,
 		DesiredSQL:         `CREATE TABLE app_visible(id INTEGER PRIMARY KEY);`,
-		ReplicationAdapter: testReplicationAdapter{inventory: &core.OwnedObjectInventory{Objects: []string{"_repl_owned_state"}, Version: "test"}},
+		ReplicationAdapter: testReplicationAdapter{inventory: &core.OwnedObjectInventory{Objects: []core.JSONObject{{"name": "_repl_owned_state"}}}},
 	})
 	if err != nil {
 		t.Fatalf("reconcile with replication-owned object: %v", err)

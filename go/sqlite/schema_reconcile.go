@@ -22,6 +22,8 @@ type SchemaReconcileRequest struct {
 	DesiredSQL                    string
 	TargetSchemaVersion           int64
 	MinimumToleratedSchemaVersion int64
+	ExpectedSchemaFingerprint     *core.SchemaFingerprint
+	VerifyOnly                    bool
 	SchemaFrozen                  bool
 	ReplicationAdapter            core.ReplicationAdapter
 	ReplicaTechnologyVersion      string
@@ -31,6 +33,7 @@ type SchemaReconcileResult struct {
 	Outcome           string
 	AppliedChanges    int
 	ReportedChanges   int
+	DifferenceCount   int
 	Skipped           bool
 	SchemaFingerprint core.SchemaFingerprint
 }
@@ -42,23 +45,42 @@ func tenantInternalObject(id model.ObjectId) bool {
 }
 
 func objectVisible(inventory *core.OwnedObjectInventory) sr.ObjectFilter {
-	owned := map[string]struct{}{}
+	ownedNames := map[string]struct{}{}
+	ownedPrefixes := make([]string, 0)
 	if inventory != nil {
-		for _, name := range inventory.Objects {
-			owned[strings.ToLower(name)] = struct{}{}
+		for _, object := range inventory.Objects {
+			for _, key := range []string{"name", "objectName"} {
+				if name, ok := object[key].(string); ok && name != "" {
+					ownedNames[name] = struct{}{}
+				}
+			}
+			for _, key := range []string{"prefix", "namePrefix"} {
+				if prefix, ok := object[key].(string); ok && prefix != "" {
+					ownedPrefixes = append(ownedPrefixes, prefix)
+				}
+			}
 		}
+	}
+	ignored := func(name string) bool {
+		if name == "" {
+			return false
+		}
+		if _, ok := ownedNames[name]; ok {
+			return true
+		}
+		for _, prefix := range ownedPrefixes {
+			if strings.HasPrefix(name, prefix) {
+				return true
+			}
+		}
+		return false
 	}
 	return func(id model.ObjectId) bool {
 		if tenantInternalObject(id) {
 			return false
 		}
-		if inventory != nil {
-			if _, ok := owned[strings.ToLower(id.Name)]; ok {
-				return false
-			}
-			if _, ok := owned[strings.ToLower(id.Parent)]; ok {
-				return false
-			}
+		if inventory != nil && (ignored(id.Name) || ignored(id.Parent)) {
+			return false
 		}
 		return true
 	}
@@ -93,8 +115,10 @@ func (d *pinnedReconcileDB) Close() error { return nil }
 
 // ReconcileSchema executes schema-reconciler on the database's pinned writer
 // connection. The handle lease serializes the run with ordinary leases; SQLite
-// itself supplies writer serialization. Version state is updated only after a
-// successful verified run, so an applied-but-unrecorded crash safely reruns.
+// itself supplies writer serialization. Verify-only runs plan and inspect drift
+// without mutating application schema or successful version state. Mutating
+// runs update version state only after a successful verified run, so an
+// applied-but-unrecorded crash safely reruns reconciliation.
 func (d *Database) ReconcileSchema(ctx context.Context, req SchemaReconcileRequest) (*SchemaReconcileResult, error) {
 	op := "sqlite.schema.reconcile"
 	ctx = contextOrBackground(ctx)
@@ -106,6 +130,11 @@ func (d *Database) ReconcileSchema(ctx context.Context, req SchemaReconcileReque
 	}
 	if req.SchemaUnitID == "" || strings.TrimSpace(req.DesiredSQL) == "" || req.TargetSchemaVersion < 1 || req.MinimumToleratedSchemaVersion < 0 || req.MinimumToleratedSchemaVersion > req.TargetSchemaVersion {
 		return nil, fmt.Errorf("invalid schema reconciliation request")
+	}
+	if req.ExpectedSchemaFingerprint != nil {
+		if err := req.ExpectedSchemaFingerprint.Validate(); err != nil {
+			return nil, err
+		}
 	}
 	entry := d.lease.entry
 	reconLease, err := entry.manager.acquireNested(d.lease, LeaseReconciliation)
@@ -125,26 +154,20 @@ func (d *Database) ReconcileSchema(ctx context.Context, req SchemaReconcileReque
 	if prior.SchemaUnitID != req.SchemaUnitID {
 		return nil, core.NewError(core.ErrorCodeMigrationFailed, op, "schema unit does not match tenant database metadata", false)
 	}
-	if prior.State == "current" && prior.AppliedSchemaVersion != nil && *prior.AppliedSchemaVersion == req.TargetSchemaVersion && prior.TargetSchemaVersion == req.TargetSchemaVersion {
-		result := &SchemaReconcileResult{Outcome: "up-to-date", Skipped: true}
-		if prior.SchemaFingerprint != nil {
-			result.SchemaFingerprint = *prior.SchemaFingerprint
-		}
-		return result, nil
-	}
-	starting := prior
-	starting.TargetSchemaVersion = req.TargetSchemaVersion
-	starting.MinimumToleratedSchemaVersion = req.MinimumToleratedSchemaVersion
-	starting.State = "reconciling"
-	if err := WriteSchemaStateMetadata(ctx, conn, starting); err != nil {
-		return nil, err
+	if req.ExpectedSchemaFingerprint != nil && prior.State == "current" && prior.AppliedSchemaVersion != nil &&
+		*prior.AppliedSchemaVersion == req.TargetSchemaVersion && prior.SchemaFingerprint != nil &&
+		*prior.SchemaFingerprint == *req.ExpectedSchemaFingerprint {
+		return &SchemaReconcileResult{
+			Outcome: "skipped", Skipped: true, DifferenceCount: 0,
+			SchemaFingerprint: *req.ExpectedSchemaFingerprint,
+		}, nil
 	}
 
 	var inventory *core.OwnedObjectInventory
 	if req.ReplicationAdapter != nil {
 		version := req.ReplicaTechnologyVersion
 		if version == "" {
-			version = "default"
+			version = "unknown"
 		}
 		inventory, err = req.ReplicationAdapter.OwnedObjects(ctx, version)
 		if err != nil {
@@ -169,6 +192,36 @@ func (d *Database) ReconcileSchema(ctx context.Context, req SchemaReconcileReque
 	if err != nil {
 		return nil, core.WrapError(core.ErrorCodeMigrationFailed, op, "schema reconciler configuration failed", false, err)
 	}
+
+	if req.VerifyOnly {
+		plan, planErr := reconciler.Plan(ctx)
+		if err := d.lease.validateUse(ctx, op); err != nil {
+			return nil, err
+		}
+		if planErr != nil {
+			return nil, core.WrapError(core.ErrorCodeMigrationFailed, op, "schema verification planning failed", true, planErr)
+		}
+		outcome := "up-to-date"
+		if len(plan.Changes) == 0 {
+			outcome = "verified"
+		}
+		fingerprint := core.SchemaFingerprint("")
+		if plan.DesiredFingerprint != "" {
+			fingerprint = core.SchemaFingerprint(plan.DesiredFingerprint)
+		}
+		return &SchemaReconcileResult{
+			Outcome: outcome, DifferenceCount: len(plan.Differences), SchemaFingerprint: fingerprint,
+		}, nil
+	}
+
+	starting := prior
+	starting.TargetSchemaVersion = req.TargetSchemaVersion
+	starting.MinimumToleratedSchemaVersion = req.MinimumToleratedSchemaVersion
+	starting.State = "reconciling"
+	if err := WriteSchemaStateMetadata(ctx, conn, starting); err != nil {
+		return nil, err
+	}
+
 	report, reconcileErr := reconciler.Reconcile(ctx)
 	if err := d.lease.validateUse(ctx, op); err != nil {
 		return nil, err
@@ -189,15 +242,32 @@ func (d *Database) ReconcileSchema(ctx context.Context, req SchemaReconcileReque
 	applied := req.TargetSchemaVersion
 	finalState.AppliedSchemaVersion = &applied
 	fingerprint := core.SchemaFingerprint("")
-	if report.Plan != nil && report.Plan.DesiredFingerprint != "" {
-		fingerprint = core.SchemaFingerprint(report.Plan.DesiredFingerprint)
-		finalState.SchemaFingerprint = &fingerprint
+	differenceCount := 0
+	if report.Plan != nil {
+		differenceCount = len(report.Plan.Differences)
+		if report.Plan.DesiredFingerprint != "" {
+			fingerprint = core.SchemaFingerprint(report.Plan.DesiredFingerprint)
+			finalState.SchemaFingerprint = &fingerprint
+		}
 	}
 	if err := WriteSchemaStateMetadata(ctx, conn, finalState); err != nil {
 		return nil, err
 	}
 	return &SchemaReconcileResult{
-		Outcome: report.Outcome.String(), AppliedChanges: len(report.Applied), ReportedChanges: len(report.Reported),
-		SchemaFingerprint: fingerprint,
+		Outcome: reconcileOutcomeWire(report.Outcome), AppliedChanges: len(report.Applied), ReportedChanges: len(report.Reported),
+		DifferenceCount: differenceCount, SchemaFingerprint: fingerprint,
 	}, nil
+}
+
+func reconcileOutcomeWire(outcome sr.ReconcileOutcome) string {
+	switch outcome {
+	case sr.OutcomeReconciled:
+		return "reconciled"
+	case sr.OutcomeReportedOnly:
+		return "reported-only"
+	case sr.OutcomeUpToDate:
+		return "up-to-date"
+	default:
+		return strings.ToLower(outcome.String())
+	}
 }

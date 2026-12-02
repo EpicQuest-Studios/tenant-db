@@ -95,3 +95,31 @@ jobs:
         run: go run ./tck/cmd/core0report -out /tmp/go-core0-report.json ../spec/conformance/vectors/core
       - name: Diff normalized reports
         run: node .github/scripts/compare-core0-reports.mjs /tmp/ts-core0-report.json /tmp/go-core0-report.json /tmp/ts-core0-normalized.json /tmp/go-core0-normalized.json
+
+  sqlite1-cross-language-tck:
+    name: Cross-language sqlite-1 TCK report diff
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.15.0'
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache-dependency-path: go/go.sum
+      - name: Install and build TypeScript
+        working-directory: typescript
+        run: |
+          npm ci
+          npm run build
+      - name: Emit TypeScript sqlite-1 report
+        run: |
+          node --input-type=module -e "import { writeFile } from 'node:fs/promises'; import { runSqliteVectorDirectory, sqlite1MachineReadableReportJson } from './typescript/dist/testing/index.js'; const report = await runSqliteVectorDirectory('spec/conformance/vectors/sqlite'); await writeFile('/tmp/ts-sqlite1-report.json', sqlite1MachineReadableReportJson(report)); if (report.failed !== 0) process.exit(1);"
+      - name: Emit Go sqlite-1 report
+        working-directory: go
+        run: go run ./tck/cmd/sqlite1report -out /tmp/go-sqlite1-report.json ../spec/conformance/vectors/sqlite
+      - name: Diff normalized reports
+        run: node .github/scripts/compare-sqlite1-reports.mjs /tmp/ts-sqlite1-report.json /tmp/go-sqlite1-report.json /tmp/ts-sqlite1-normalized.json /tmp/go-sqlite1-normalized.json

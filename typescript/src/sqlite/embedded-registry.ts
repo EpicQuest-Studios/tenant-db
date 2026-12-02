@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS movements (record_key TEXT PRIMARY KEY, record_json T
 CREATE INDEX IF NOT EXISTS idx_movements_state ON movements(state, record_key);
 CREATE TABLE IF NOT EXISTS redistribution_plans (record_key TEXT PRIMARY KEY, record_json TEXT NOT NULL, record_version INTEGER NOT NULL, state TEXT NOT NULL, updated_at_unix_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS shard_movement_batches (record_key TEXT PRIMARY KEY, record_json TEXT NOT NULL, record_version INTEGER NOT NULL, state TEXT NOT NULL, updated_at_unix_ms INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS idx_shard_movement_batches_state ON shard_movement_batches(state, record_key)`;
+CREATE INDEX IF NOT EXISTS idx_shard_movement_batches_state ON shard_movement_batches(state, record_key);`;
 
 function jsonable(value: unknown): unknown {
   if (typeof value === "bigint") return value.toString(10);
