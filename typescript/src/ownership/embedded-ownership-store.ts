@@ -1,0 +1,588 @@
+import {
+  assertOperationCanStart,
+  normalizePageRequest,
+  type CallOptions,
+  type Page,
+  type PageRequest,
+} from "../core/call-options.js";
+import { TenantDbError } from "../core/errors.js";
+import type {
+  DatabaseId,
+  VirtualShardId,
+} from "../core/ids.js";
+import {
+  movementRecordCodec,
+  placementNamespaceCodec,
+  placementRecordCodec,
+  physicalShardRecordCodec,
+  redistributionPlanCodec,
+  shardAssignmentCodec,
+  shardMovementBatchCodec,
+  type MovementRecord,
+  type PhysicalShardRecord,
+  type PlacementNamespace,
+  type PlacementRecord,
+  type RedistributionPlan,
+  type ShardAssignment,
+  type ShardMovementBatch,
+} from "../core/records.js";
+import type {
+  MovementCommitRequest,
+  MovementCommitResult,
+  OwnershipStore,
+  SerializableFilter,
+  ShardBatchCommitRequest,
+  ShardBatchCommitResult,
+  StoreTransition,
+} from "../core/ports.js";
+import { epochMillisecondsToTimestamp, type UtcTimestamp } from "../core/timestamps.js";
+
+type VersionedRecord = { readonly recordVersion: bigint; readonly updatedAt?: UtcTimestamp; readonly state?: string };
+
+type CodecLike<T> = {
+  serialize(record: T): unknown;
+  deserialize(document: unknown): T;
+};
+
+function nowTimestamp(): UtcTimestamp {
+  return epochMillisecondsToTimestamp(Date.now());
+}
+
+function registryConflict(op: string, message: string, recordVersion?: bigint): TenantDbError {
+  return new TenantDbError("REGISTRY_CONFLICT", {
+    op,
+    backend: "registry",
+    retryable: false,
+    message,
+    ...(recordVersion === undefined ? {} : { recordVersion }),
+  });
+}
+
+function registryNotFound(op: string): TenantDbError {
+  return new TenantDbError("OWNER_NOT_FOUND", {
+    op,
+    backend: "registry",
+    retryable: false,
+    message: "ownership record was not found",
+  });
+}
+
+function cloneWithCodec<T>(codec: CodecLike<T>, record: T): T {
+  return codec.deserialize(codec.serialize(record));
+}
+
+function materializePatchValue(current: unknown, value: unknown): unknown {
+  if (typeof current === "bigint") {
+    if (typeof value !== "string" || !/^(?:0|-?[1-9]\d*)$/.test(value)) {
+      throw new TypeError("bigint transition patch values must use canonical decimal strings");
+    }
+    return BigInt(value);
+  }
+  if (typeof current === "number") {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+      throw new TypeError("number transition patch values must be finite numbers");
+    }
+    return value;
+  }
+  return value;
+}
+
+function applyStoreTransition<T extends VersionedRecord>(
+  codec: CodecLike<T>,
+  record: T,
+  transition: StoreTransition,
+  op: string,
+): T {
+  if (transition.expectedState !== undefined && record.state !== transition.expectedState) {
+    throw registryConflict(op, "ownership record state did not match the conditional transition", record.recordVersion);
+  }
+  const mutable: Record<string, unknown> = { ...(record as Record<string, unknown>) };
+  if (transition.targetState !== undefined) {
+    if (!("state" in mutable)) {
+      throw registryConflict(op, "ownership record does not have a state field", record.recordVersion);
+    }
+    mutable.state = transition.targetState;
+  }
+  if (transition.patch !== undefined) {
+    for (const [key, value] of Object.entries(transition.patch)) {
+      if (key === "recordVersion" || key === "updatedAt") {
+        throw registryConflict(op, "transition patch cannot write store-controlled fields", record.recordVersion);
+      }
+      if (value === null && key in mutable) {
+        delete mutable[key];
+      } else {
+        mutable[key] = materializePatchValue(mutable[key], value);
+      }
+    }
+  }
+  if (transition.evidence !== undefined && "evidence" in mutable) {
+    mutable.evidence = transition.evidence;
+  }
+  mutable.recordVersion = record.recordVersion + 1n;
+  if ("updatedAt" in mutable) {
+    mutable.updatedAt = nowTimestamp();
+  }
+  return cloneWithCodec(codec, mutable as T);
+}
+
+function cursorForOffset(offset: number): string {
+  return Buffer.from(JSON.stringify({ v: 1, offset }), "utf8").toString("base64url");
+}
+
+function offsetForCursor(cursor: string | undefined): number {
+  if (cursor === undefined) {
+    return 0;
+  }
+  try {
+    const decoded = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as { v?: unknown; offset?: unknown };
+    if (decoded.v === 1 && Number.isSafeInteger(decoded.offset) && (decoded.offset as number) >= 0) {
+      return decoded.offset as number;
+    }
+  } catch {
+    // handled below
+  }
+  throw new TenantDbError("REGISTRY_CONFLICT", {
+    op: "EmbeddedOwnershipStore.list",
+    backend: "registry",
+    retryable: false,
+    message: "ownership list cursor is invalid",
+  });
+}
+
+function stableString(value: unknown): string {
+  if (typeof value === "bigint") {
+    return value.toString(10).padStart(24, "0");
+  }
+  if (typeof value === "number") {
+    return String(value).padStart(12, "0");
+  }
+  return String(value ?? "");
+}
+
+function filterAndPage<T extends Record<string, unknown>>(
+  rows: readonly T[],
+  filter: SerializableFilter,
+  pageRequest: PageRequest,
+  sortKeys: readonly string[],
+): Page<T> {
+  const normalized = normalizePageRequest(pageRequest);
+  const filtered = rows.filter((row) => Object.entries(filter).every(([key, expected]) => {
+    const actual = row[key];
+    if (typeof actual === "bigint" && typeof expected === "string") {
+      return actual.toString() === expected;
+    }
+    return actual === expected;
+  }));
+  filtered.sort((left, right) => {
+    for (const key of sortKeys) {
+      const cmp = stableString(left[key]).localeCompare(stableString(right[key]));
+      if (cmp !== 0) {
+        return cmp;
+      }
+    }
+    return 0;
+  });
+  const start = offsetForCursor(normalized.cursor);
+  const items = filtered.slice(start, start + normalized.limit);
+  const nextOffset = start + items.length;
+  return {
+    items,
+    ...(nextOffset < filtered.length ? { nextCursor: cursorForOffset(nextOffset) } : {}),
+  };
+}
+
+export interface EmbeddedOwnershipStoreSeed {
+  readonly namespaces?: readonly PlacementNamespace[];
+  readonly shardAssignments?: readonly ShardAssignment[];
+  readonly physicalShards?: readonly PhysicalShardRecord[];
+  readonly placements?: readonly PlacementRecord[];
+  readonly movements?: readonly MovementRecord[];
+  readonly redistributionPlans?: readonly RedistributionPlan[];
+  readonly shardMovementBatches?: readonly ShardMovementBatch[];
+}
+
+/**
+ * Embedded/static OwnershipStore reference implementation for
+ * standalone-single-process deployments. It is deliberately in-process: callers
+ * that need crash persistence compose a durable registry adapter instead. All
+ * conditional writes are synchronous after invocation validation, so a CAS is
+ * not interleaved with another mutation in this process.
+ */
+export class EmbeddedOwnershipStore implements OwnershipStore {
+  private readonly namespaces = new Map<string, PlacementNamespace>();
+  private readonly shardAssignments = new Map<string, ShardAssignment>();
+  private readonly physicalShards = new Map<string, PhysicalShardRecord>();
+  private readonly placements = new Map<string, PlacementRecord>();
+  private readonly movements = new Map<string, MovementRecord>();
+  private readonly redistributionPlans = new Map<string, RedistributionPlan>();
+  private readonly shardMovementBatches = new Map<string, ShardMovementBatch>();
+  private readonly idempotency = new Map<string, string>();
+
+  constructor(seed: EmbeddedOwnershipStoreSeed = {}) {
+    for (const record of seed.namespaces ?? []) {
+      this.namespaces.set(record.namespaceId, cloneWithCodec(placementNamespaceCodec, record));
+    }
+    for (const record of seed.shardAssignments ?? []) {
+      this.shardAssignments.set(assignmentKey(record.namespaceId, record.shardId), cloneWithCodec(shardAssignmentCodec, record));
+    }
+    for (const record of seed.physicalShards ?? []) {
+      this.physicalShards.set(physicalKey(record.namespaceId, record.physicalShardIndex), cloneWithCodec(physicalShardRecordCodec, record));
+    }
+    for (const record of seed.placements ?? []) {
+      this.placements.set(record.databaseId, cloneWithCodec(placementRecordCodec, record));
+    }
+    for (const record of seed.movements ?? []) {
+      this.movements.set(record.movementId, cloneWithCodec(movementRecordCodec, record));
+    }
+    for (const record of seed.redistributionPlans ?? []) {
+      this.redistributionPlans.set(record.planId, cloneWithCodec(redistributionPlanCodec, record));
+    }
+    for (const record of seed.shardMovementBatches ?? []) {
+      this.shardMovementBatches.set(record.batchId, cloneWithCodec(shardMovementBatchCodec, record));
+    }
+  }
+
+  snapshot(): EmbeddedOwnershipStoreSeed {
+    return {
+      namespaces: [...this.namespaces.values()].map((record) => cloneWithCodec(placementNamespaceCodec, record)),
+      shardAssignments: [...this.shardAssignments.values()].map((record) => cloneWithCodec(shardAssignmentCodec, record)),
+      physicalShards: [...this.physicalShards.values()].map((record) => cloneWithCodec(physicalShardRecordCodec, record)),
+      placements: [...this.placements.values()].map((record) => cloneWithCodec(placementRecordCodec, record)),
+      movements: [...this.movements.values()].map((record) => cloneWithCodec(movementRecordCodec, record)),
+      redistributionPlans: [...this.redistributionPlans.values()].map((record) => cloneWithCodec(redistributionPlanCodec, record)),
+      shardMovementBatches: [...this.shardMovementBatches.values()].map((record) => cloneWithCodec(shardMovementBatchCodec, record)),
+    };
+  }
+
+  async getPlacementNamespace(namespaceId: string, options?: CallOptions): Promise<PlacementNamespace> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.getPlacementNamespace");
+    const record = this.namespaces.get(namespaceId);
+    if (record === undefined) throw registryNotFound("EmbeddedOwnershipStore.getPlacementNamespace");
+    return cloneWithCodec(placementNamespaceCodec, record);
+  }
+
+  async createPlacementNamespace(record: PlacementNamespace, idempotencyKey: string, options?: CallOptions): Promise<PlacementNamespace> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.createPlacementNamespace");
+    const validated = cloneWithCodec(placementNamespaceCodec, record);
+    return this.createIdempotent("namespace", idempotencyKey, validated.namespaceId, () => {
+      if (this.namespaces.has(validated.namespaceId)) {
+        throw registryConflict("EmbeddedOwnershipStore.createPlacementNamespace", "placement namespace already exists", validated.recordVersion);
+      }
+      this.namespaces.set(validated.namespaceId, validated);
+      return validated;
+    }, () => this.namespaces.get(validated.namespaceId));
+  }
+
+  async getShardAssignment(namespaceId: string, shardId: VirtualShardId, options?: CallOptions): Promise<ShardAssignment> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.getShardAssignment");
+    const record = this.shardAssignments.get(assignmentKey(namespaceId, shardId));
+    if (record === undefined) throw registryNotFound("EmbeddedOwnershipStore.getShardAssignment");
+    return cloneWithCodec(shardAssignmentCodec, record);
+  }
+
+  async initializeShardAssignment(record: ShardAssignment, idempotencyKey: string, options?: CallOptions): Promise<ShardAssignment> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.initializeShardAssignment");
+    const validated = cloneWithCodec(shardAssignmentCodec, record);
+    const key = assignmentKey(validated.namespaceId, validated.shardId);
+    return this.createIdempotent("shard-assignment", idempotencyKey, key, () => {
+      if (this.shardAssignments.has(key)) {
+        throw registryConflict("EmbeddedOwnershipStore.initializeShardAssignment", "shard assignment already exists", validated.recordVersion);
+      }
+      this.shardAssignments.set(key, validated);
+      return validated;
+    }, () => this.shardAssignments.get(key));
+  }
+
+  async compareAndSwapShardAssignment(namespaceId: string, shardId: VirtualShardId, expectedRecordVersion: bigint, transition: StoreTransition, options?: CallOptions): Promise<ShardAssignment> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.compareAndSwapShardAssignment");
+    const key = assignmentKey(namespaceId, shardId);
+    return this.casMap(this.shardAssignments, key, expectedRecordVersion, transition, shardAssignmentCodec, "EmbeddedOwnershipStore.compareAndSwapShardAssignment");
+  }
+
+  async listShardAssignments(filter: SerializableFilter, pageRequest: PageRequest, options?: CallOptions): Promise<Page<ShardAssignment>> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.listShardAssignments");
+    return filterAndPage([...this.shardAssignments.values()].map((r) => cloneWithCodec(shardAssignmentCodec, r) as unknown as Record<string, unknown>), filter, pageRequest, ["namespaceId", "shardId"]) as unknown as Page<ShardAssignment>;
+  }
+
+  async getPhysicalShard(namespaceId: string, physicalShardIndex: number, options?: CallOptions): Promise<PhysicalShardRecord> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.getPhysicalShard");
+    const record = this.physicalShards.get(physicalKey(namespaceId, physicalShardIndex));
+    if (record === undefined) throw registryNotFound("EmbeddedOwnershipStore.getPhysicalShard");
+    return cloneWithCodec(physicalShardRecordCodec, record);
+  }
+
+  async createPhysicalShard(record: PhysicalShardRecord, idempotencyKey: string, options?: CallOptions): Promise<PhysicalShardRecord> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.createPhysicalShard");
+    const validated = cloneWithCodec(physicalShardRecordCodec, record);
+    const key = physicalKey(validated.namespaceId, validated.physicalShardIndex);
+    return this.createIdempotent("physical-shard", idempotencyKey, key, () => {
+      if (this.physicalShards.has(key)) {
+        throw registryConflict("EmbeddedOwnershipStore.createPhysicalShard", "physical shard already exists", validated.recordVersion);
+      }
+      this.physicalShards.set(key, validated);
+      return validated;
+    }, () => this.physicalShards.get(key));
+  }
+
+  async compareAndSwapPhysicalShard(namespaceId: string, physicalShardIndex: number, expectedRecordVersion: bigint, transition: StoreTransition, options?: CallOptions): Promise<PhysicalShardRecord> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.compareAndSwapPhysicalShard");
+    const key = physicalKey(namespaceId, physicalShardIndex);
+    return this.casMap(this.physicalShards, key, expectedRecordVersion, transition, physicalShardRecordCodec, "EmbeddedOwnershipStore.compareAndSwapPhysicalShard");
+  }
+
+  async listPhysicalShards(filter: SerializableFilter, pageRequest: PageRequest, options?: CallOptions): Promise<Page<PhysicalShardRecord>> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.listPhysicalShards");
+    return filterAndPage([...this.physicalShards.values()].map((r) => cloneWithCodec(physicalShardRecordCodec, r) as unknown as Record<string, unknown>), filter, pageRequest, ["namespaceId", "physicalShardIndex"]) as unknown as Page<PhysicalShardRecord>;
+  }
+
+  async getPlacement(databaseId: DatabaseId, options?: CallOptions): Promise<PlacementRecord> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.getPlacement");
+    const record = this.placements.get(databaseId);
+    if (record === undefined) throw registryNotFound("EmbeddedOwnershipStore.getPlacement");
+    return cloneWithCodec(placementRecordCodec, record);
+  }
+
+  async createPlacement(record: PlacementRecord, idempotencyKey: string, options?: CallOptions): Promise<PlacementRecord> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.createPlacement");
+    const validated = cloneWithCodec(placementRecordCodec, record);
+    return this.createIdempotent("placement", idempotencyKey, validated.databaseId, () => {
+      if (this.placements.has(validated.databaseId)) {
+        throw registryConflict("EmbeddedOwnershipStore.createPlacement", "placement already exists", validated.recordVersion);
+      }
+      this.placements.set(validated.databaseId, validated);
+      return validated;
+    }, () => this.placements.get(validated.databaseId));
+  }
+
+  async compareAndSwapPlacement(databaseId: DatabaseId, expectedRecordVersion: bigint, transition: StoreTransition, options?: CallOptions): Promise<PlacementRecord> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.compareAndSwapPlacement");
+    return this.casMap(this.placements, databaseId, expectedRecordVersion, transition, placementRecordCodec, "EmbeddedOwnershipStore.compareAndSwapPlacement");
+  }
+
+  async resolvePlacement(databaseId: DatabaseId, options?: CallOptions): Promise<PlacementRecord> {
+    return this.getPlacement(databaseId, options);
+  }
+
+  async listPlacements(filter: SerializableFilter, pageRequest: PageRequest, options?: CallOptions): Promise<Page<PlacementRecord>> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.listPlacements");
+    return filterAndPage([...this.placements.values()].map((r) => cloneWithCodec(placementRecordCodec, r) as unknown as Record<string, unknown>), filter, pageRequest, ["databaseId"]) as unknown as Page<PlacementRecord>;
+  }
+
+  async createMovement(record: MovementRecord, idempotencyKey: string, options?: CallOptions): Promise<MovementRecord> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.createMovement");
+    const validated = cloneWithCodec(movementRecordCodec, record);
+    return this.createIdempotent("movement", idempotencyKey, validated.movementId, () => {
+      if (this.movements.has(validated.movementId)) {
+        throw registryConflict("EmbeddedOwnershipStore.createMovement", "movement already exists", validated.recordVersion);
+      }
+      this.movements.set(validated.movementId, validated);
+      return validated;
+    }, () => this.movements.get(validated.movementId));
+  }
+
+  async getMovement(movementId: string, options?: CallOptions): Promise<MovementRecord> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.getMovement");
+    const record = this.movements.get(movementId);
+    if (record === undefined) throw registryNotFound("EmbeddedOwnershipStore.getMovement");
+    return cloneWithCodec(movementRecordCodec, record);
+  }
+
+  async compareAndSwapMovement(movementId: string, expectedRecordVersion: bigint, transition: StoreTransition, options?: CallOptions): Promise<MovementRecord> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.compareAndSwapMovement");
+    return this.casMap(this.movements, movementId, expectedRecordVersion, transition, movementRecordCodec, "EmbeddedOwnershipStore.compareAndSwapMovement");
+  }
+
+  async listMovements(filter: SerializableFilter, pageRequest: PageRequest, options?: CallOptions): Promise<Page<MovementRecord>> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.listMovements");
+    return filterAndPage([...this.movements.values()].map((r) => cloneWithCodec(movementRecordCodec, r) as unknown as Record<string, unknown>), filter, pageRequest, ["movementId"]) as unknown as Page<MovementRecord>;
+  }
+
+  async createRedistributionPlan(record: RedistributionPlan, idempotencyKey: string, options?: CallOptions): Promise<RedistributionPlan> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.createRedistributionPlan");
+    const validated = cloneWithCodec(redistributionPlanCodec, record);
+    return this.createIdempotent("redistribution-plan", idempotencyKey, validated.planId, () => {
+      if (this.redistributionPlans.has(validated.planId)) {
+        throw registryConflict("EmbeddedOwnershipStore.createRedistributionPlan", "redistribution plan already exists", validated.recordVersion);
+      }
+      this.redistributionPlans.set(validated.planId, validated);
+      return validated;
+    }, () => this.redistributionPlans.get(validated.planId));
+  }
+
+  async getRedistributionPlan(planId: string, options?: CallOptions): Promise<RedistributionPlan> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.getRedistributionPlan");
+    const record = this.redistributionPlans.get(planId);
+    if (record === undefined) throw registryNotFound("EmbeddedOwnershipStore.getRedistributionPlan");
+    return cloneWithCodec(redistributionPlanCodec, record);
+  }
+
+  async listRedistributionPlans(filter: SerializableFilter, pageRequest: PageRequest, options?: CallOptions): Promise<Page<RedistributionPlan>> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.listRedistributionPlans");
+    return filterAndPage([...this.redistributionPlans.values()].map((r) => cloneWithCodec(redistributionPlanCodec, r) as unknown as Record<string, unknown>), filter, pageRequest, ["planId"]) as unknown as Page<RedistributionPlan>;
+  }
+
+  async compareAndSwapRedistributionPlan(planId: string, expectedRecordVersion: bigint, transition: StoreTransition, options?: CallOptions): Promise<RedistributionPlan> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.compareAndSwapRedistributionPlan");
+    return this.casMap(this.redistributionPlans, planId, expectedRecordVersion, transition, redistributionPlanCodec, "EmbeddedOwnershipStore.compareAndSwapRedistributionPlan");
+  }
+
+  async createShardMovementBatch(record: ShardMovementBatch, idempotencyKey: string, options?: CallOptions): Promise<ShardMovementBatch> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.createShardMovementBatch");
+    const validated = cloneWithCodec(shardMovementBatchCodec, record);
+    return this.createIdempotent("shard-movement-batch", idempotencyKey, validated.batchId, () => {
+      if (this.shardMovementBatches.has(validated.batchId)) {
+        throw registryConflict("EmbeddedOwnershipStore.createShardMovementBatch", "shard movement batch already exists", validated.recordVersion);
+      }
+      this.shardMovementBatches.set(validated.batchId, validated);
+      return validated;
+    }, () => this.shardMovementBatches.get(validated.batchId));
+  }
+
+  async getShardMovementBatch(batchId: string, options?: CallOptions): Promise<ShardMovementBatch> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.getShardMovementBatch");
+    const record = this.shardMovementBatches.get(batchId);
+    if (record === undefined) throw registryNotFound("EmbeddedOwnershipStore.getShardMovementBatch");
+    return cloneWithCodec(shardMovementBatchCodec, record);
+  }
+
+  async listShardMovementBatches(filter: SerializableFilter, pageRequest: PageRequest, options?: CallOptions): Promise<Page<ShardMovementBatch>> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.listShardMovementBatches");
+    return filterAndPage([...this.shardMovementBatches.values()].map((r) => cloneWithCodec(shardMovementBatchCodec, r) as unknown as Record<string, unknown>), filter, pageRequest, ["batchId"]) as unknown as Page<ShardMovementBatch>;
+  }
+
+  async compareAndSwapShardMovementBatch(batchId: string, expectedRecordVersion: bigint, transition: StoreTransition, options?: CallOptions): Promise<ShardMovementBatch> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.compareAndSwapShardMovementBatch");
+    return this.casMap(this.shardMovementBatches, batchId, expectedRecordVersion, transition, shardMovementBatchCodec, "EmbeddedOwnershipStore.compareAndSwapShardMovementBatch");
+  }
+
+  async commitMovement(commitRequest: MovementCommitRequest, options?: CallOptions): Promise<MovementCommitResult> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.commitMovement");
+    const movement = this.movements.get(commitRequest.movementId);
+    if (movement === undefined) throw registryNotFound("EmbeddedOwnershipStore.commitMovement");
+    const placement = this.placements.get(movement.databaseId);
+    if (placement === undefined) throw registryNotFound("EmbeddedOwnershipStore.commitMovement");
+    if (movement.state === "completed") {
+      return {
+        movement: cloneWithCodec(movementRecordCodec, movement),
+        placement: cloneWithCodec(placementRecordCodec, placement),
+        terminal: true,
+        committedAt: movement.updatedAt,
+      };
+    }
+    if (movement.recordVersion !== commitRequest.expectedMovementRecordVersion
+        || placement.recordVersion !== commitRequest.expectedPlacementRecordVersion
+        || movement.state !== "switching") {
+      throw registryConflict("EmbeddedOwnershipStore.commitMovement", "movement commit preconditions were not met", movement.recordVersion);
+    }
+    const committedAt = nowTimestamp();
+    const nextMovement = cloneWithCodec(movementRecordCodec, {
+      ...movement,
+      state: "completed",
+      finalArtifactId: commitRequest.finalArtifactId ?? movement.finalArtifactId,
+      updatedAt: committedAt,
+      recordVersion: movement.recordVersion + 1n,
+    } as MovementRecord);
+    const patch: Record<string, unknown> = {
+      ...placement,
+      ownerInstanceId: movement.targetInstanceId,
+      ownerEpoch: placement.ownerEpoch + 1n,
+      state: commitRequest.targetState,
+      dataReadiness: commitRequest.targetDataReadiness,
+      updatedAt: committedAt,
+      recordVersion: placement.recordVersion + 1n,
+    };
+    delete patch.targetInstanceId;
+    delete patch.activeMovementId;
+    delete patch.writeFenceId;
+    delete patch.writeFenceSequence;
+    delete patch.schemaFreezeId;
+    const nextPlacement = cloneWithCodec(placementRecordCodec, patch as unknown as PlacementRecord);
+    this.movements.set(nextMovement.movementId, nextMovement);
+    this.placements.set(nextPlacement.databaseId, nextPlacement);
+    return { movement: nextMovement, placement: nextPlacement, terminal: true, committedAt };
+  }
+
+  async commitShardBatch(batchCommitRequest: ShardBatchCommitRequest, options?: CallOptions): Promise<ShardBatchCommitResult> {
+    assertOperationCanStart(options, "EmbeddedOwnershipStore.commitShardBatch");
+    const batch = this.shardMovementBatches.get(batchCommitRequest.batchId);
+    if (batch === undefined) throw registryNotFound("EmbeddedOwnershipStore.commitShardBatch");
+    const assignmentKeyValue = assignmentKey("", batch.firstShardId);
+    void assignmentKeyValue;
+    if (batch.recordVersion !== batchCommitRequest.expectedBatchRecordVersion) {
+      throw registryConflict("EmbeddedOwnershipStore.commitShardBatch", "shard batch version did not match", batch.recordVersion);
+    }
+    let assignment: ShardAssignment | undefined;
+    for (const candidate of this.shardAssignments.values()) {
+      if (candidate.shardId === batch.firstShardId && candidate.generation === batch.assignmentGeneration) {
+        assignment = candidate;
+        break;
+      }
+    }
+    if (assignment === undefined) throw registryNotFound("EmbeddedOwnershipStore.commitShardBatch");
+    if (assignment.recordVersion !== batchCommitRequest.expectedAssignmentRecordVersion) {
+      throw registryConflict("EmbeddedOwnershipStore.commitShardBatch", "shard assignment version did not match", assignment.recordVersion);
+    }
+    const committedAt = nowTimestamp();
+    const nextBatch = cloneWithCodec(shardMovementBatchCodec, {
+      ...batch,
+      state: "committed",
+      updatedAt: committedAt,
+      recordVersion: batch.recordVersion + 1n,
+    } as ShardMovementBatch);
+    const assignmentPatch: Record<string, unknown> = {
+      ...assignment,
+      ownerInstanceId: batch.targetInstanceId,
+      state: "active",
+      generation: assignment.generation + 1n,
+      updatedAt: committedAt,
+      recordVersion: assignment.recordVersion + 1n,
+    };
+    delete assignmentPatch.activeBatchId;
+    delete assignmentPatch.targetInstanceId;
+    const nextAssignment = cloneWithCodec(shardAssignmentCodec, assignmentPatch as unknown as ShardAssignment);
+    this.shardMovementBatches.set(nextBatch.batchId, nextBatch);
+    this.shardAssignments.set(assignmentKey(nextAssignment.namespaceId, nextAssignment.shardId), nextAssignment);
+    return { batch: nextBatch, assignment: nextAssignment, committedAt };
+  }
+
+  private createIdempotent<T>(kind: string, key: string, recordKey: string, create: () => T, lookup: () => T | undefined): T {
+    const idemKey = `${kind}:${key}`;
+    const existingKey = this.idempotency.get(idemKey);
+    if (existingKey !== undefined) {
+      const existing = lookup();
+      if (existing !== undefined && existingKey === recordKey) {
+        return existing;
+      }
+      throw registryConflict("EmbeddedOwnershipStore.createIdempotent", "idempotency key was reused for a different ownership record");
+    }
+    const created = create();
+    this.idempotency.set(idemKey, recordKey);
+    return created;
+  }
+
+  private casMap<T extends VersionedRecord>(
+    map: Map<string, T>,
+    key: string,
+    expectedRecordVersion: bigint,
+    transition: StoreTransition,
+    codec: CodecLike<T>,
+    op: string,
+  ): T {
+    const current = map.get(key);
+    if (current === undefined) throw registryNotFound(op);
+    if (current.recordVersion !== expectedRecordVersion) {
+      throw registryConflict(op, "ownership record version did not match the conditional transition", current.recordVersion);
+    }
+    const next = applyStoreTransition(codec, current, transition, op);
+    map.set(key, next);
+    return cloneWithCodec(codec, next);
+  }
+}
+
+function assignmentKey(namespaceId: string, shardId: number): string {
+  return `${namespaceId}/${shardId}`;
+}
+
+function physicalKey(namespaceId: string, physicalShardIndex: number): string {
+  return `${namespaceId}/${physicalShardIndex}`;
+}

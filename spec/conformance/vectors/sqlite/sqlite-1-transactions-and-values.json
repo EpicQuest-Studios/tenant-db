@@ -1,0 +1,112 @@
+{
+  "applicability": {
+    "backend": "sqlite",
+    "capability": "sqlite-database",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "mode": "both",
+    "phase": "phase-1"
+  },
+  "cases": [
+    {
+      "given": {
+        "table": "items"
+      },
+      "id": "TDB-SQL1-TX-001",
+      "name": "rollback-on-callback-error",
+      "then": {
+        "committed": false,
+        "errorPropagates": true,
+        "outcome": "pass",
+        "visibleRows": 0
+      },
+      "when": [
+        "insert inside transaction",
+        "throw from callback"
+      ]
+    },
+    {
+      "given": {
+        "nestedInsert": "inner",
+        "outerInsert": "outer"
+      },
+      "id": "TDB-SQL1-TX-002",
+      "name": "nested-savepoint-partial-rollback",
+      "then": {
+        "nestedVisible": false,
+        "outcome": "pass",
+        "outerVisible": true
+      },
+      "when": [
+        "throw in nested transaction"
+      ]
+    },
+    {
+      "given": {
+        "foreignKeys": true
+      },
+      "id": "TDB-SQL1-TX-003",
+      "name": "foreign-key-enforced",
+      "then": {
+        "outcome": "pass",
+        "rowCommitted": false,
+        "typedFailure": true
+      },
+      "when": [
+        "insert a dangling parent reference"
+      ]
+    },
+    {
+      "given": {
+        "integer": "9007199254740991"
+      },
+      "id": "TDB-SQL1-VAL-001",
+      "name": "int64-exact-roundtrip",
+      "then": {
+        "exact": true,
+        "outcome": "pass"
+      },
+      "when": [
+        "insert and read with bigint mode enabled before execution"
+      ]
+    },
+    {
+      "given": {
+        "bytes": "00 01 fe ff",
+        "text": "caf\u00e9 "
+      },
+      "id": "TDB-SQL1-VAL-002",
+      "name": "blob-and-unicode-roundtrip",
+      "then": {
+        "byteExact": true,
+        "outcome": "pass",
+        "textExact": true
+      },
+      "when": [
+        "bind and read values"
+      ]
+    },
+    {
+      "given": {
+        "transactionOptions": {
+          "mode": "deferred",
+          "readOnly": true
+        }
+      },
+      "id": "TDB-SQL1-TX-004",
+      "name": "explicit-readonly-enforced",
+      "then": {
+        "outcome": "pass",
+        "queryOnlyReset": true,
+        "typedFailure": true
+      },
+      "when": [
+        "attempt INSERT"
+      ]
+    }
+  ],
+  "schemaVersion": 1,
+  "vectorSet": "tenant-db-sqlite-phase1"
+}

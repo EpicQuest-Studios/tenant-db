@@ -529,22 +529,31 @@ export interface DrainToken {
 }
 
 export interface DrainReport {
-  readonly initialLeaseCounts: JsonObject;
-  readonly remainingLeaseCounts: JsonObject;
-  readonly cancelledLeaseCounts: JsonObject;
+  readonly databaseId: DatabaseId;
+  readonly generation: bigint;
+  readonly reason: string;
+  readonly deadline: UtcTimestamp;
+  readonly initialLeaseCount: number;
+  readonly remainingLeaseCount: number;
+  readonly cancelledLeaseCount: number;
+  readonly leasesByType: JsonObject;
+  readonly zeroLeasesReached: boolean;
   readonly leakedWorkRefs: readonly string[];
   readonly durationMs: bigint;
-  readonly cancellationOutcome: string;
-  readonly zeroLeasesReached: boolean;
+  readonly errorCode?: string;
 }
 
 export interface CloseReport {
-  readonly objectCounts: JsonObject;
-  readonly closeOutcome: string;
-  readonly driverErrorClassification?: string;
-  readonly sidecarState?: string;
-  readonly verificationStatus: string;
-  readonly resourceReleaseVerified: boolean;
+  readonly databaseId: DatabaseId;
+  readonly generation: bigint;
+  readonly statementsFinalized: number;
+  readonly connectionsClosed: number;
+  readonly objectsOutstanding: number;
+  readonly closeAttempted: boolean;
+  readonly closeVerified: boolean;
+  readonly sidecarState: "wal-present" | "wal-empty" | "wal-absent" | "unknown";
+  readonly outcome: "verified-closed" | "close-failed-quarantined" | "cancelled" | "failed";
+  readonly errorCode?: string;
 }
 
 export interface DatabaseLifecyclePort {

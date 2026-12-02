@@ -8,3 +8,5 @@ export * from "./bytes.js";
 export * from "./tdba1.js";
 export * from "./tdbtar1.js";
 export * from "./ports.js";
+export * from "./tenant-api.js";
+export * from "./lifecycle-validation.js";

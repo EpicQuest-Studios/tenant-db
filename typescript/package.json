@@ -68,10 +68,15 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && tsc -p tsconfig.test.json && node --test '.test-dist/test/**/*.test.js'",
     "check:boundaries": "node ../scripts/check-module-dag.mjs",
-    "bench": "npm run build && node benchmarks/core-bench.ts"
+    "bench": "npm run build && node benchmarks/core-bench.ts && node benchmarks/sqlite-phase1-bench.ts"
   },
   "devDependencies": {
     "@types/node": "26.6.6",
     "typescript": "7.0.2"
+  },
+  "dependencies": {
+    "@epicquest-studios/schema-reconciler-core": "file:../../schema-reconciler/typescript/packages/core",
+    "@epicquest-studios/schema-reconciler-sqlite": "file:../../schema-reconciler/typescript/packages/sqlite",
+    "@epicquest-studios/schema-reconciler-postgresql": "file:../../schema-reconciler/typescript/packages/postgresql"
   }
 }

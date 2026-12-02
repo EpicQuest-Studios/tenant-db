@@ -1,0 +1,95 @@
+{
+  "applicability": {
+    "backend": "sqlite",
+    "capability": "sqlite-database",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "mode": "both",
+    "phase": "phase-1"
+  },
+  "cases": [
+    {
+      "given": {
+        "desiredSql": "CREATE TABLE items(id INTEGER PRIMARY KEY);",
+        "targetSchemaVersion": "1"
+      },
+      "id": "TDB-SQL1-REC-001",
+      "name": "schema-converges",
+      "then": {
+        "fingerprintHexLength": 64,
+        "outcome": "pass",
+        "state": "current"
+      },
+      "when": [
+        "reconcile"
+      ]
+    },
+    {
+      "given": {
+        "expectedFingerprintMatches": true,
+        "state": "current"
+      },
+      "id": "TDB-SQL1-REC-002",
+      "name": "same-fingerprint-skips-work",
+      "then": {
+        "appliedChangeCount": 0,
+        "outcome": "skipped"
+      },
+      "when": [
+        "reconcile the same target"
+      ]
+    },
+    {
+      "given": {
+        "objects": [
+          "_tenant_db_identity",
+          "_tenant_db_schema_state",
+          "_litestream_seq"
+        ]
+      },
+      "id": "TDB-SQL1-REC-003",
+      "name": "internal-objects-ignored",
+      "then": {
+        "dropped": false,
+        "ignored": true,
+        "outcome": "pass"
+      },
+      "when": [
+        "diff desired schema"
+      ]
+    },
+    {
+      "given": {
+        "uncommittedTransaction": true
+      },
+      "id": "TDB-SQL1-REC-004",
+      "name": "close-rolls-back-uncommitted-reconciliation",
+      "then": {
+        "closeVerified": true,
+        "outcome": "pass",
+        "rollback": true
+      },
+      "when": [
+        "close the owning handle"
+      ]
+    },
+    {
+      "given": {
+        "schemaFreezeId": "present"
+      },
+      "id": "TDB-SQL1-REC-005",
+      "name": "schema-freeze-blocks-mutation",
+      "then": {
+        "errorCode": "SCHEMA_FROZEN",
+        "outcome": "pass"
+      },
+      "when": [
+        "attempt reconciliation"
+      ]
+    }
+  ],
+  "schemaVersion": 1,
+  "vectorSet": "tenant-db-sqlite-phase1"
+}

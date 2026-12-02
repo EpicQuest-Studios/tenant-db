@@ -1,0 +1,87 @@
+{
+  "applicability": {
+    "backend": "sqlite",
+    "capability": "sqlite-database",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "mode": "both",
+    "phase": "phase-1"
+  },
+  "cases": [
+    {
+      "given": {
+        "tenantState": "active"
+      },
+      "id": "TDB-SQL1-LIFE-001",
+      "name": "active-admits",
+      "then": {
+        "admitted": true,
+        "outcome": "pass"
+      },
+      "when": [
+        "withTenant"
+      ]
+    },
+    {
+      "given": {
+        "tenantState": "provisioning"
+      },
+      "id": "TDB-SQL1-LIFE-002",
+      "name": "provisioning-rejects-data-plane",
+      "then": {
+        "errorCode": "TENANT_PROVISIONING",
+        "outcome": "pass"
+      },
+      "when": [
+        "withTenant"
+      ]
+    },
+    {
+      "given": {
+        "tenantState": "deleting"
+      },
+      "id": "TDB-SQL1-LIFE-003",
+      "name": "deleting-rejects-data-plane",
+      "then": {
+        "errorCode": "TENANT_DELETING",
+        "outcome": "pass"
+      },
+      "when": [
+        "withTenant"
+      ]
+    },
+    {
+      "given": {
+        "tenantState": "deleted"
+      },
+      "id": "TDB-SQL1-LIFE-004",
+      "name": "deleted-rejects-data-plane",
+      "then": {
+        "errorCode": "TENANT_DELETED",
+        "outcome": "pass"
+      },
+      "when": [
+        "withTenant"
+      ]
+    },
+    {
+      "given": {
+        "handleEpoch": "1",
+        "placementEpoch": "2"
+      },
+      "id": "TDB-SQL1-LIFE-005",
+      "name": "stale-owner-epoch-rejected",
+      "then": {
+        "errorCode": "STALE_EPOCH",
+        "outcome": "pass"
+      },
+      "when": [
+        "activate database"
+      ]
+    }
+  ],
+  "schemaVersion": 1,
+  "vectorSet": "tenant-db-sqlite-phase1"
+}
