@@ -57,18 +57,18 @@ const (
 )
 
 // AccessValidator is the engine-injected lifecycle/ownership admission port.
-// Implementations live outside sqlite and must be side-effect-free. generation
-// identifies one exact handle incarnation and lets implementations detect stale
-// continuations when composing ownership evidence.
+// Implementations live outside sqlite and must be side-effect-free. The epoch
+// argument is the immutable owner epoch bound to this handle generation at
+// acquisition; it is never the manager generation.
 type AccessValidator interface {
-	ValidateDatabaseAccess(ctx context.Context, databaseID core.DatabaseId, generation int64) error
+	ValidateDatabaseAccess(ctx context.Context, databaseID core.DatabaseId, ownerEpoch int64) error
 }
 
 // AccessValidatorFunc adapts a function to AccessValidator.
-type AccessValidatorFunc func(ctx context.Context, databaseID core.DatabaseId, generation int64) error
+type AccessValidatorFunc func(ctx context.Context, databaseID core.DatabaseId, ownerEpoch int64) error
 
-func (f AccessValidatorFunc) ValidateDatabaseAccess(ctx context.Context, databaseID core.DatabaseId, generation int64) error {
-	return f(ctx, databaseID, generation)
+func (f AccessValidatorFunc) ValidateDatabaseAccess(ctx context.Context, databaseID core.DatabaseId, ownerEpoch int64) error {
+	return f(ctx, databaseID, ownerEpoch)
 }
 
 // AcquireRequest is one typed lease acquisition. Create and metadata fields are
@@ -80,7 +80,14 @@ type AcquireRequest struct {
 	Create                bool
 	InitializeIdentity    *IdentityMetadata
 	InitializeSchemaState *SchemaStateMetadata
-	Validator             AccessValidator
+	// ExpectedIdentity is the complete tenant-incarnation identity expected in
+	// embedded metadata on every non-create open. Create-only initialization uses
+	// InitializeIdentity instead.
+	ExpectedIdentity *IdentityMetadata
+	// OwnerEpoch is the placement fencing token under which the handle generation
+	// is admitted. It is immutable for the life of that handle generation.
+	OwnerEpoch int64
+	Validator  AccessValidator
 }
 
 // DrainReport is the SPEC-SQLITE drain evidence shape.
@@ -158,6 +165,7 @@ type handleEntry struct {
 	shardID    uint32
 	path       string
 	generation int64
+	ownerEpoch int64
 
 	state            HandleState
 	db               *sql.DB
@@ -329,7 +337,7 @@ func (m *Manager) Acquire(ctx context.Context, request AcquireRequest) (*Lease, 
 			m.nextGeneration++
 			entry = &handleEntry{
 				manager: m, databaseID: request.DatabaseID, shardID: request.ShardID,
-				generation: m.nextGeneration, state: HandleOpening, done: make(chan struct{}),
+				generation: m.nextGeneration, ownerEpoch: request.OwnerEpoch, state: HandleOpening, done: make(chan struct{}),
 				leases: make(map[int64]*Lease), leasesByType: make(map[LeaseType]int),
 				notify: make(chan struct{}), statements: make(map[string]*cachedStatement), statementLRU: list.New(),
 			}
@@ -358,7 +366,7 @@ func (m *Manager) Acquire(ctx context.Context, request AcquireRequest) (*Lease, 
 		case HandleActive:
 			if request.Validator != nil {
 				m.mu.Unlock()
-				if err := request.Validator.ValidateDatabaseAccess(ctx, request.DatabaseID, entry.generation); err != nil {
+				if err := request.Validator.ValidateDatabaseAccess(ctx, request.DatabaseID, entry.ownerEpoch); err != nil {
 					return nil, err
 				}
 				m.mu.Lock()
@@ -443,9 +451,12 @@ func (m *Manager) openEntry(ctx context.Context, entry *handleEntry, request Acq
 			return core.WrapError(core.ErrorCodeProvisioningFailed, "sqlite.handle.open.metadata", "tenant-db metadata initialization failed", false, err)
 		}
 	} else {
-		if err := ValidateMetadata(ctx, conn, nil); err != nil {
+		if err := ValidateMetadata(ctx, conn, request.ExpectedIdentity); err != nil {
 			_ = conn.Close()
 			_ = db.Close()
+			if core.IsCode(err, core.ErrorCodeOwnerMoved) {
+				return err
+			}
 			return core.WrapError(core.ErrorCodeDatabaseCorrupt, "sqlite.handle.open.metadata", "tenant-db metadata validation failed", false, err)
 		}
 	}
@@ -456,14 +467,37 @@ func (m *Manager) openEntry(ctx context.Context, entry *handleEntry, request Acq
 	entry.db = db
 	entry.openedAt = time.Now().UTC()
 	entry.lastUsedAt = entry.openedAt
+	if !request.Create {
+		// Driver open, pragma validation and the first metadata read all suspend.
+		// Re-read the bytes on the publishable handle immediately before ownership
+		// revalidation so a swapped/foreign file cannot be admitted on stale evidence.
+		if err := validateMetadataOnDB(ctx, db, request.ExpectedIdentity); err != nil {
+			_ = db.Close()
+			entry.db = nil
+			if core.IsCode(err, core.ErrorCodeOwnerMoved) {
+				return err
+			}
+			return core.WrapError(core.ErrorCodeDatabaseCorrupt, "sqlite.handle.open.revalidate-metadata", "tenant-db metadata revalidation failed", false, err)
+		}
+	}
 	if request.Validator != nil {
-		if err := request.Validator.ValidateDatabaseAccess(ctx, request.DatabaseID, entry.generation); err != nil {
+		if err := request.Validator.ValidateDatabaseAccess(ctx, request.DatabaseID, entry.ownerEpoch); err != nil {
 			_ = db.Close()
 			entry.db = nil
 			return err
 		}
 	}
 	return nil
+}
+
+func validateMetadataOnDB(ctx context.Context, db *sql.DB, expected *IdentityMetadata) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return classifyDriverError("sqlite.handle.open.validate.conn", err)
+	}
+	err = ValidateMetadata(ctx, conn, expected)
+	closeErr := conn.Close()
+	return errors.Join(err, closeErr)
 }
 
 func (m *Manager) finishOpen(entry *handleEntry, err error) {
@@ -550,7 +584,18 @@ func (l *Lease) validateUse(ctx context.Context, op string) error {
 		return core.NewError(core.ErrorCodeDatabaseClosed, op, "sqlite handle generation is no longer valid", false)
 	}
 	if l.validator != nil {
-		return l.validator.ValidateDatabaseAccess(ctx, entry.databaseID, entry.generation)
+		if err := l.validator.ValidateDatabaseAccess(ctx, entry.databaseID, entry.ownerEpoch); err != nil {
+			return err
+		}
+		// Ownership validation performs control-plane I/O and therefore suspends.
+		// The exact handle incarnation must still be active when the continuation resumes.
+		m.mu.Lock()
+		current = m.entries[entry.databaseID]
+		valid = current == entry && entry.db != nil && entry.state == HandleActive
+		m.mu.Unlock()
+		if !valid {
+			return core.NewError(core.ErrorCodeDatabaseClosed, op, "sqlite handle generation changed during ownership validation", false)
+		}
 	}
 	return nil
 }

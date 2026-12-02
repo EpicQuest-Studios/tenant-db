@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
@@ -18,18 +19,21 @@ import (
 // one process, one storage root, one embedded/static ownership registry, no
 // redistribution. InstanceID is stable local control-plane identity, not a raw tenant ID.
 type StandaloneConfig struct {
-	StorageRoot       string
-	InstanceID        core.InstanceId
-	NamespaceID       string
-	VirtualShardCount uint32
-	Manager           sqlite.Config
+	StorageRoot              string
+	InstanceID               core.InstanceId
+	NamespaceID              string
+	VirtualShardCount        uint32
+	Manager                  sqlite.Config
+	ReplicationAdapter       core.ReplicationAdapter
+	ReplicaTechnologyVersion string
 }
 
 // Standalone composes the Phase 1 embedded control plane and SQLite data plane.
 type Standalone struct {
-	cfg     StandaloneConfig
-	Store   *sqlite.EmbeddedStore
-	Manager *sqlite.Manager
+	cfg         StandaloneConfig
+	Store       *sqlite.EmbeddedStore
+	Manager     *sqlite.Manager
+	provisionMu sync.Mutex
 }
 
 func OpenStandalone(ctx context.Context, cfg StandaloneConfig) (*Standalone, error) {
@@ -79,6 +83,7 @@ type ProvisionResult struct {
 	Tenant    core.TenantRecord
 	Placement core.PlacementRecord
 	Path      string
+	Operation core.LifecycleOperationRecord
 }
 
 func hashTenantID(id core.TenantId) string {
@@ -91,13 +96,11 @@ func (s *Standalone) accessValidator() ownership.StaticAccessValidator {
 }
 
 func (s *Standalone) validator(tenantKey core.TenantKey, databaseID core.DatabaseId) sqlite.AccessValidator {
-	return sqlite.AccessValidatorFunc(func(ctx context.Context, id core.DatabaseId, generation int64) error {
+	return sqlite.AccessValidatorFunc(func(ctx context.Context, id core.DatabaseId, ownerEpoch int64) error {
 		if id != databaseID {
 			return core.NewError(core.ErrorCodeOwnerMoved, "controlplane.validate", "database identity changed underneath handle", false)
 		}
-		// Handle generations are not ownership epochs; current-authority epoch
-		// validation is performed by the portable ownership validator on every use.
-		return s.accessValidator().ValidateDatabaseAccess(ctx, tenantKey, databaseID, 0)
+		return s.accessValidator().ValidateDatabaseAccess(ctx, tenantKey, databaseID, ownerEpoch)
 	})
 }
 
@@ -129,18 +132,10 @@ func lifecycleError(op string, state core.TenantLifecycleState) error {
 }
 
 // ProvisionTenant performs Phase 1 sqlite-database provisioning in standalone
-// mode: durable lifecycle/ownership rows, staged metadata initialization,
-// validation, atomic publication, then activation.
+// mode as a durable, idempotent stage/validate/publish/activate operation.
 func (s *Standalone) ProvisionTenant(ctx context.Context, req ProvisionRequest) (*ProvisionResult, error) {
 	if err := req.TenantID.Validate(); err != nil {
 		return nil, err
-	}
-	databaseIDForUnit, err := core.NewSQLiteDatabaseId()
-	if err != nil {
-		return nil, err
-	}
-	if req.SchemaUnitID == "" {
-		req.SchemaUnitID = core.SchemaUnitId("sqlite-db/" + string(databaseIDForUnit))
 	}
 	if req.TargetSchemaVersion < 0 || req.MinimumToleratedVersion < 0 || req.MinimumToleratedVersion > req.TargetSchemaVersion {
 		return nil, fmt.Errorf("invalid schema version window")
@@ -151,12 +146,18 @@ func (s *Standalone) ProvisionTenant(ctx context.Context, req ProvisionRequest) 
 	if req.ActorRef == "" {
 		req.ActorRef = "standalone-control-plane"
 	}
-	tenantKey, err := core.NewTenantKey()
+	s.provisionMu.Lock()
+	defer s.provisionMu.Unlock()
+
+	newDatabaseID, err := core.NewSQLiteDatabaseId()
 	if err != nil {
 		return nil, err
 	}
-	databaseID := databaseIDForUnit
-	operationID, err := core.NewOperationId()
+	callerSuppliedSchemaUnit := req.SchemaUnitID != ""
+	if req.SchemaUnitID == "" {
+		req.SchemaUnitID = core.SchemaUnitId("sqlite-db/" + string(newDatabaseID))
+	}
+	tenantKey, err := core.NewTenantKey()
 	if err != nil {
 		return nil, err
 	}
@@ -165,18 +166,9 @@ func (s *Standalone) ProvisionTenant(ctx context.Context, req ProvisionRequest) 
 		return nil, err
 	}
 	now := time.Now().UTC().Truncate(time.Millisecond)
-	unit := core.SchemaUnitRecord{
-		SchemaUnitId: req.SchemaUnitID, Engine: core.EngineSQLite, Scope: core.SchemaUnitScopeSQLiteDatabase,
-		DatabaseId: &databaseID, TenantKey: &tenantKey, TargetSchemaVersion: req.TargetSchemaVersion,
-		MinimumToleratedSchemaVersion: req.MinimumToleratedVersion, State: core.SchemaUnitPending,
-		UpdatedAt: now, RecordVersion: 1,
-	}
-	if _, err := s.Store.PutSchemaUnit(ctx, unit); err != nil {
-		return nil, err
-	}
 	record := core.TenantRecord{
 		TenantId: &req.TenantID, TenantKey: tenantKey, Isolation: core.IsolationSQLiteDatabase,
-		State: core.TenantProvisioning, NamespaceId: &s.cfg.NamespaceID, DatabaseId: &databaseID,
+		State: core.TenantProvisioning, NamespaceId: &s.cfg.NamespaceID, DatabaseId: &newDatabaseID,
 		ShardId: &shardID, SchemaUnitId: &req.SchemaUnitID, LifecycleGeneration: 1,
 		CreatedAt: now, UpdatedAt: now, RecordVersion: 1,
 	}
@@ -185,78 +177,316 @@ func (s *Standalone) ProvisionTenant(ctx context.Context, req ProvisionRequest) 
 		return nil, err
 	}
 	tenantKey = tenant.TenantKey
+	databaseID := newDatabaseID
 	if tenant.DatabaseId != nil {
 		databaseID = *tenant.DatabaseId
 	}
 	if tenant.ShardId != nil {
 		shardID = *tenant.ShardId
 	}
+	if tenant.SchemaUnitId != nil {
+		if callerSuppliedSchemaUnit && req.SchemaUnitID != *tenant.SchemaUnitId {
+			return nil, core.NewError(core.ErrorCodeLifecycleOperationConflict, "controlplane.provision", "idempotent provision request uses a different schema unit", false)
+		}
+		req.SchemaUnitID = *tenant.SchemaUnitId
+	}
+	finalPath, err := sqlite.CanonicalDatabasePath(s.cfg.StorageRoot, shardID, databaseID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.ensureProvisionSchemaUnit(ctx, req, tenant, databaseID, now); err != nil {
+		return nil, err
+	}
+
+	operationID, err := core.NewOperationId()
+	if err != nil {
+		return nil, err
+	}
 	idemHash := hashTenantID(req.TenantID)
-	operation := core.LifecycleOperationRecord{
+	operationSeed := core.LifecycleOperationRecord{
 		OperationId: operationID, IdempotencyKey: req.IdempotencyKey, TenantKey: tenantKey,
 		TenantIdHash: &idemHash, Kind: core.LifecycleOperationProvision, State: core.LifecycleOperationRunning,
 		TargetTenantState: ptr(core.TenantActive), ActorRef: req.ActorRef, Reason: req.Reason,
 		CreatedAt: now, UpdatedAt: now, RecordVersion: 1,
 	}
-	_, _ = s.Store.CreateLifecycleOperation(ctx, operation, req.IdempotencyKey)
-	path, err := sqlite.CanonicalDatabasePath(s.cfg.StorageRoot, shardID, databaseID)
+	operation, err := s.Store.CreateLifecycleOperation(ctx, operationSeed, req.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
-	placement := core.PlacementRecord{
-		DatabaseId: databaseID, TenantKey: &tenantKey, ShardId: int(shardID), OwnerInstanceId: s.cfg.InstanceID,
-		OwnerEpoch: 1, State: core.PlacementProvisioning, DataReadiness: core.DataReadinessUnknown,
-		StorageUri: "file://" + path, RecordVersion: 1, UpdatedAt: now,
+	if operation.Kind != core.LifecycleOperationProvision || operation.TenantKey != tenantKey || operation.IdempotencyKey != req.IdempotencyKey {
+		return nil, core.NewError(core.ErrorCodeLifecycleOperationConflict, "controlplane.provision", "idempotency key resolved to a different provision operation", false)
 	}
-	if _, err := s.Store.CreatePlacement(ctx, placement, req.IdempotencyKey); err != nil {
-		if _, loadErr := s.Store.GetPlacement(ctx, databaseID); loadErr != nil {
-			return nil, err
-		}
-	}
+
 	identity := sqlite.IdentityMetadata{
 		NamespaceID: s.cfg.NamespaceID, ShardID: shardID, DatabaseID: databaseID, TenantKey: &tenantKey,
 		Isolation: core.IsolationSQLiteDatabase, LifecycleGeneration: tenant.LifecycleGeneration,
-		MetadataVersion: sqlite.TenantDBMetadataVersion, CreatedAtUnixMillis: now.UnixMilli(),
+		MetadataVersion: sqlite.TenantDBMetadataVersion, CreatedAtUnixMillis: tenant.CreatedAt.UnixMilli(),
 	}
 	schemaState := sqlite.SchemaStateMetadata{
 		SchemaUnitID: req.SchemaUnitID, TargetSchemaVersion: req.TargetSchemaVersion,
-		MinimumToleratedSchemaVersion: req.MinimumToleratedVersion, State: "pending", UpdatedAtUnixMillis: now.UnixMilli(),
+		MinimumToleratedSchemaVersion: req.MinimumToleratedVersion, State: "pending", UpdatedAtUnixMillis: tenant.CreatedAt.UnixMilli(),
 	}
-	if _, err := s.Store.CompareAndSwapPlacement(ctx, databaseID, 1, core.Transition{TargetState: string(core.PlacementActivating)}); err != nil {
-		// Idempotent retries may have already advanced the row; continue only if current evidence matches.
-		if _, loadErr := s.Store.GetPlacement(ctx, databaseID); loadErr != nil {
-			return nil, err
-		}
+	validatePlacement := func(p *core.PlacementRecord) error {
+		return validateProvisionPlacement(p, identity, finalPath, s.cfg.InstanceID)
 	}
-	publishedPath, err := sqlite.StageInitializePublishDatabase(ctx, s.Manager.Config(), shardID, identity, schemaState)
+	placement, err := s.ensureProvisionPlacement(ctx, databaseID, tenantKey, shardID, finalPath, req.IdempotencyKey, now, validatePlacement)
 	if err != nil {
-		if _, statErr := sqlite.CanonicalDatabasePath(s.cfg.StorageRoot, shardID, databaseID); statErr == nil {
-			if validateErr := sqlite.ValidateDatabaseFile(ctx, publishedPath, s.Manager.Config(), &identity); validateErr == nil {
-				// Publish completed before an ambiguous crash/error report.
-				goto activate
-			}
-		}
 		return nil, err
 	}
-activate:
-	if current, err := s.Store.ResolvePlacement(ctx, databaseID); err == nil {
-		_, _ = s.Store.CompareAndSwapPlacement(ctx, databaseID, current.RecordVersion, core.Transition{
-			TargetState: string(core.PlacementActive), Evidence: map[string]any{"dataReadiness": string(core.DataReadinessLocalReady)},
-		})
+	if operation.State == core.LifecycleOperationCompleted {
+		return s.validatedProvisionResult(ctx, tenant.TenantKey, operation.OperationId, finalPath, identity, validatePlacement)
 	}
-	if current, err := s.Store.GetTenantByKey(ctx, tenantKey); err == nil {
-		tenant, err = s.Store.CompareAndSwapTenant(ctx, tenantKey, current.RecordVersion, core.Transition{
-			ExpectedState: string(core.TenantProvisioning), TargetState: string(core.TenantActive),
-		})
+	if operation.State == core.LifecycleOperationFailed {
+		operation, err = s.casOperationState(ctx, operation.OperationId, core.LifecycleOperationRunning, core.LifecycleOperationFailed, map[string]any{"errorCode": nil})
 		if err != nil {
 			return nil, err
 		}
+	}
+	if operation.State != core.LifecycleOperationRunning {
+		return nil, core.NewError(core.ErrorCodeLifecycleOperationConflict, "controlplane.provision", "provision operation is not running or recoverable", false)
+	}
+
+	fail := func(cause error) error {
+		var out error = cause
+		if placement != nil {
+			if _, err := s.casPlacementState(ctx, databaseID, core.PlacementFailed, "", nil, validatePlacement); err != nil && !core.IsCode(err, core.ErrorCodeOwnerNotFound) {
+				out = errors.Join(out, err)
+			}
+		}
+		if err := s.failProvisionOperation(ctx, operation.OperationId, cause); err != nil {
+			out = errors.Join(out, err)
+		}
+		return out
+	}
+
+	publishedPath := finalPath
+	_, publishErr := sqlite.StageInitializePublishDatabase(ctx, s.Manager.Config(), shardID, identity, schemaState, sqlite.StagingPurposeProvision, operation.OperationId)
+	if publishErr != nil {
+		// Publication/fsync can be ambiguous. Validate the independently computed
+		// canonical path rather than trusting a zero result from the staging call.
+		if validateErr := sqlite.ValidateDatabaseFile(ctx, finalPath, s.Manager.Config(), &identity); validateErr != nil {
+			return nil, fail(publishErr)
+		}
+	}
+	if err := sqlite.ValidateDatabaseFile(ctx, publishedPath, s.Manager.Config(), &identity); err != nil {
+		return nil, fail(err)
+	}
+
+	if placement.State == core.PlacementFailed {
+		placement, err = s.casPlacementState(ctx, databaseID, core.PlacementProvisioning, core.PlacementFailed, nil, validatePlacement)
+		if err != nil {
+			return nil, fail(err)
+		}
+	}
+	if placement.State == core.PlacementProvisioning {
+		placement, err = s.casPlacementState(ctx, databaseID, core.PlacementActivating, core.PlacementProvisioning, nil, validatePlacement)
+		if err != nil {
+			return nil, fail(err)
+		}
+	}
+	if placement.State != core.PlacementActivating && placement.State != core.PlacementActive {
+		return nil, fail(core.NewError(core.ErrorCodeLifecycleOperationConflict, "controlplane.provision", "placement state is not recoverable for provisioning", false))
+	}
+	if err := sqlite.ValidateDatabaseFile(ctx, publishedPath, s.Manager.Config(), &identity); err != nil {
+		return nil, fail(err)
+	}
+	if placement.State == core.PlacementActivating {
+		placement, err = s.casPlacementState(ctx, databaseID, core.PlacementActive, core.PlacementActivating, map[string]any{"dataReadiness": string(core.DataReadinessLocalReady)}, validatePlacement)
+		if err != nil {
+			return nil, fail(err)
+		}
+	}
+	currentTenant, err := s.Store.GetTenantByKey(ctx, tenantKey)
+	if err != nil {
+		return nil, fail(err)
+	}
+	if currentTenant.State == core.TenantProvisioning {
+		tenant, err = s.casTenantActive(ctx, tenantKey, currentTenant)
+		if err != nil {
+			return nil, fail(err)
+		}
+	} else if currentTenant.State == core.TenantActive {
+		tenant = currentTenant
+	} else {
+		return nil, fail(core.NewError(core.ErrorCodeTenantStateConflict, "controlplane.provision", "tenant state is not recoverable for activation", false))
+	}
+	operation, err = s.casOperationState(ctx, operation.OperationId, core.LifecycleOperationCompleted, core.LifecycleOperationRunning, nil)
+	if err != nil {
+		return nil, err
 	}
 	finalPlacement, err := s.Store.ResolvePlacement(ctx, databaseID)
 	if err != nil {
 		return nil, err
 	}
-	return &ProvisionResult{Tenant: *tenant, Placement: *finalPlacement, Path: publishedPath}, nil
+	if err := validatePlacement(finalPlacement); err != nil {
+		return nil, err
+	}
+	return &ProvisionResult{Tenant: *tenant, Placement: *finalPlacement, Path: publishedPath, Operation: *operation}, nil
+}
+
+func validateProvisionPlacement(p *core.PlacementRecord, identity sqlite.IdentityMetadata, finalPath string, instanceID core.InstanceId) error {
+	if p == nil || p.DatabaseId != identity.DatabaseID || p.TenantKey == nil || identity.TenantKey == nil || *p.TenantKey != *identity.TenantKey ||
+		p.ShardId != int(identity.ShardID) || p.OwnerInstanceId != instanceID || p.OwnerEpoch < 1 || p.StorageUri != "file://"+finalPath {
+		return core.NewError(core.ErrorCodeLifecycleOperationConflict, "controlplane.provision.placement", "placement evidence does not match the expected tenant database incarnation", false)
+	}
+	return nil
+}
+
+func (s *Standalone) ensureProvisionSchemaUnit(ctx context.Context, req ProvisionRequest, tenant *core.TenantRecord, databaseID core.DatabaseId, now time.Time) error {
+	unit := core.SchemaUnitRecord{
+		SchemaUnitId: req.SchemaUnitID, Engine: core.EngineSQLite, Scope: core.SchemaUnitScopeSQLiteDatabase,
+		DatabaseId: &databaseID, TenantKey: &tenant.TenantKey, TargetSchemaVersion: req.TargetSchemaVersion,
+		MinimumToleratedSchemaVersion: req.MinimumToleratedVersion, State: core.SchemaUnitPending,
+		UpdatedAt: now, RecordVersion: 1,
+	}
+	existing, err := s.Store.GetSchemaUnit(ctx, req.SchemaUnitID)
+	if err != nil {
+		if !core.IsCode(err, core.ErrorCodeMigrationFailed) {
+			return err
+		}
+		_, err = s.Store.PutSchemaUnit(ctx, unit)
+		return err
+	}
+	if existing.Engine != unit.Engine || existing.Scope != unit.Scope || existing.DatabaseId == nil || *existing.DatabaseId != databaseID ||
+		existing.TenantKey == nil || *existing.TenantKey != tenant.TenantKey || existing.TargetSchemaVersion != req.TargetSchemaVersion ||
+		existing.MinimumToleratedSchemaVersion != req.MinimumToleratedVersion {
+		return core.NewError(core.ErrorCodeLifecycleOperationConflict, "controlplane.provision.schemaunit", "schema unit evidence does not match the provision request", false)
+	}
+	return nil
+}
+
+func (s *Standalone) ensureProvisionPlacement(ctx context.Context, databaseID core.DatabaseId, tenantKey core.TenantKey, shardID uint32, finalPath, idem string, now time.Time, validate func(*core.PlacementRecord) error) (*core.PlacementRecord, error) {
+	placement, err := s.Store.GetPlacement(ctx, databaseID)
+	if err == nil {
+		if err := validate(placement); err != nil {
+			return nil, err
+		}
+		switch placement.State {
+		case core.PlacementProvisioning, core.PlacementActivating, core.PlacementActive, core.PlacementFailed:
+			return placement, nil
+		default:
+			return nil, core.NewError(core.ErrorCodeLifecycleOperationConflict, "controlplane.provision.placement", "placement state conflicts with provisioning recovery", false)
+		}
+	}
+	if !core.IsCode(err, core.ErrorCodeOwnerNotFound) {
+		return nil, err
+	}
+	record := core.PlacementRecord{
+		DatabaseId: databaseID, TenantKey: &tenantKey, ShardId: int(shardID), OwnerInstanceId: s.cfg.InstanceID,
+		OwnerEpoch: 1, State: core.PlacementProvisioning, DataReadiness: core.DataReadinessUnknown,
+		StorageUri: "file://" + finalPath, RecordVersion: 1, UpdatedAt: now,
+	}
+	placement, err = s.Store.CreatePlacement(ctx, record, idem)
+	if err != nil {
+		return nil, err
+	}
+	if err := validate(placement); err != nil {
+		return nil, err
+	}
+	return placement, nil
+}
+
+func (s *Standalone) casPlacementState(ctx context.Context, id core.DatabaseId, target, expected core.PlacementState, evidence map[string]any, validate func(*core.PlacementRecord) error) (*core.PlacementRecord, error) {
+	current, err := s.Store.GetPlacement(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := validate(current); err != nil {
+		return nil, err
+	}
+	if current.State == target {
+		return current, nil
+	}
+	if expected != "" && current.State != expected {
+		return nil, core.NewError(core.ErrorCodeLifecycleOperationConflict, "controlplane.provision.placement-cas", "placement state does not match provisioning transition expectation", false)
+	}
+	tr := core.Transition{TargetState: string(target), Evidence: evidence}
+	if expected != "" {
+		tr.ExpectedState = string(expected)
+	}
+	updated, casErr := s.Store.CompareAndSwapPlacement(ctx, id, current.RecordVersion, tr)
+	if casErr == nil {
+		if err := validate(updated); err != nil {
+			return nil, err
+		}
+		return updated, nil
+	}
+	reloaded, loadErr := s.Store.GetPlacement(ctx, id)
+	if loadErr == nil && reloaded.State == target && validate(reloaded) == nil {
+		return reloaded, nil
+	}
+	return nil, casErr
+}
+
+func (s *Standalone) casTenantActive(ctx context.Context, tenantKey core.TenantKey, current *core.TenantRecord) (*core.TenantRecord, error) {
+	updated, err := s.Store.CompareAndSwapTenant(ctx, tenantKey, current.RecordVersion, core.Transition{
+		ExpectedState: string(core.TenantProvisioning), TargetState: string(core.TenantActive),
+	})
+	if err == nil {
+		return updated, nil
+	}
+	reloaded, loadErr := s.Store.GetTenantByKey(ctx, tenantKey)
+	if loadErr == nil && reloaded.State == core.TenantActive && reloaded.LifecycleGeneration == current.LifecycleGeneration && reloaded.DatabaseId != nil && current.DatabaseId != nil && *reloaded.DatabaseId == *current.DatabaseId {
+		return reloaded, nil
+	}
+	return nil, err
+}
+
+func (s *Standalone) casOperationState(ctx context.Context, id core.OperationId, target, expected core.LifecycleOperationState, evidence map[string]any) (*core.LifecycleOperationRecord, error) {
+	current, err := s.Store.GetLifecycleOperation(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if current.State == target {
+		return current, nil
+	}
+	if current.State != expected {
+		return nil, core.NewError(core.ErrorCodeLifecycleOperationConflict, "controlplane.provision.operation-cas", "lifecycle operation state does not match transition expectation", false)
+	}
+	tr := core.Transition{ExpectedState: string(expected), TargetState: string(target), Evidence: evidence}
+	updated, casErr := s.Store.CompareAndSwapLifecycleOperation(ctx, id, current.RecordVersion, tr)
+	if casErr == nil {
+		return updated, nil
+	}
+	reloaded, loadErr := s.Store.GetLifecycleOperation(ctx, id)
+	if loadErr == nil && reloaded.State == target && reloaded.Kind == current.Kind && reloaded.TenantKey == current.TenantKey && reloaded.IdempotencyKey == current.IdempotencyKey {
+		return reloaded, nil
+	}
+	return nil, casErr
+}
+
+func (s *Standalone) failProvisionOperation(ctx context.Context, id core.OperationId, cause error) error {
+	code, ok := core.CodeOf(cause)
+	if !ok {
+		code = core.ErrorCodeProvisioningFailed
+	}
+	_, err := s.casOperationState(ctx, id, core.LifecycleOperationFailed, core.LifecycleOperationRunning, map[string]any{"errorCode": string(code)})
+	return err
+}
+
+func (s *Standalone) validatedProvisionResult(ctx context.Context, tenantKey core.TenantKey, operationID core.OperationId, finalPath string, identity sqlite.IdentityMetadata, validatePlacement func(*core.PlacementRecord) error) (*ProvisionResult, error) {
+	tenant, err := s.Store.GetTenantByKey(ctx, tenantKey)
+	if err != nil {
+		return nil, err
+	}
+	placement, err := s.Store.ResolvePlacement(ctx, identity.DatabaseID)
+	if err != nil {
+		return nil, err
+	}
+	operation, err := s.Store.GetLifecycleOperation(ctx, operationID)
+	if err != nil {
+		return nil, err
+	}
+	if tenant.State != core.TenantActive || placement.State != core.PlacementActive || operation.State != core.LifecycleOperationCompleted {
+		return nil, core.NewError(core.ErrorCodeLifecycleOperationConflict, "controlplane.provision.recovery", "completed provision evidence is not in the expected terminal state", false)
+	}
+	if err := validatePlacement(placement); err != nil {
+		return nil, err
+	}
+	if err := sqlite.ValidateDatabaseFile(ctx, finalPath, s.Manager.Config(), &identity); err != nil {
+		return nil, err
+	}
+	return &ProvisionResult{Tenant: *tenant, Placement: *placement, Path: finalPath, Operation: *operation}, nil
 }
 
 func ptr[T any](v T) *T { return &v }
@@ -294,10 +524,29 @@ func (s *Standalone) OpenTenantDatabase(ctx context.Context, tenantKey core.Tena
 	if err := sqlite.ValidateReactivation(identity, tenant, placement); err != nil {
 		return nil, err
 	}
-	return sqlite.OpenDatabase(ctx, s.Manager, sqlite.AcquireRequest{
+	db, err := sqlite.OpenDatabase(ctx, s.Manager, sqlite.AcquireRequest{
 		DatabaseID: *tenant.DatabaseId, ShardID: *tenant.ShardId, Type: sqlite.LeaseOperation,
+		ExpectedIdentity: &identity, OwnerEpoch: placement.OwnerEpoch,
 		Validator: s.validator(tenantKey, *tenant.DatabaseId),
 	})
+	if err != nil {
+		return nil, err
+	}
+	revalidated, err := s.Store.ResolvePlacement(ctx, *tenant.DatabaseId)
+	if err == nil {
+		if revalidated.OwnerInstanceId != s.cfg.InstanceID {
+			err = core.NewError(core.ErrorCodeOwnerMoved, op, "sqlite database ownership moved during open", false).WithOwnerEpoch(revalidated.OwnerEpoch)
+		} else if revalidated.OwnerEpoch != placement.OwnerEpoch {
+			err = core.NewError(core.ErrorCodeStaleEpoch, op, "sqlite database owner epoch advanced during open", false).WithOwnerEpoch(revalidated.OwnerEpoch)
+		} else if revalidated.State != core.PlacementActive || revalidated.TargetInstanceId != nil {
+			err = core.NewError(core.ErrorCodeOwnerFenced, op, "sqlite database placement changed during open", false).WithOwnerEpoch(revalidated.OwnerEpoch)
+		}
+	}
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return db, nil
 }
 
 // DeleteTenant implements crash-recoverable operational deletion fencing for
@@ -322,8 +571,17 @@ func (s *Standalone) DeleteTenant(ctx context.Context, tenantKey core.TenantKey,
 		tenant = updated
 	}
 	s.Manager.MarkDeleting(*tenant.DatabaseId)
-	if placement, err := s.Store.ResolvePlacement(ctx, *tenant.DatabaseId); err == nil {
-		_, _ = s.Store.CompareAndSwapPlacement(ctx, *tenant.DatabaseId, placement.RecordVersion, core.Transition{TargetState: string(core.PlacementDeleting)})
+	placement, err := s.Store.ResolvePlacement(ctx, *tenant.DatabaseId)
+	if err != nil {
+		return nil, err
+	}
+	if placement.State != core.PlacementDeleting {
+		if _, err := s.Store.CompareAndSwapPlacement(ctx, *tenant.DatabaseId, placement.RecordVersion, core.Transition{TargetState: string(core.PlacementDeleting)}); err != nil {
+			reloaded, loadErr := s.Store.ResolvePlacement(ctx, *tenant.DatabaseId)
+			if loadErr != nil || reloaded.State != core.PlacementDeleting {
+				return nil, err
+			}
+		}
 	}
 	_, closeReport, err := s.Manager.Evict(ctx, *tenant.DatabaseId, "tenant-deletion", time.Now().Add(30*time.Second))
 	if err != nil && !core.IsCode(err, core.ErrorCodeOwnerNotFound) && !core.IsCode(err, core.ErrorCodeDatabaseClosed) {
@@ -336,8 +594,17 @@ func (s *Standalone) DeleteTenant(ctx context.Context, tenantKey core.TenantKey,
 		if _, err := sqlite.DeletePublishedFileSet(s.cfg.StorageRoot, *tenant.ShardId, *tenant.DatabaseId, nil); err != nil {
 			return nil, err
 		}
-		if placement, err := s.Store.ResolvePlacement(ctx, *tenant.DatabaseId); err == nil {
-			_, _ = s.Store.CompareAndSwapPlacement(ctx, *tenant.DatabaseId, placement.RecordVersion, core.Transition{TargetState: string(core.PlacementQuarantined)})
+		placement, err := s.Store.ResolvePlacement(ctx, *tenant.DatabaseId)
+		if err != nil {
+			return nil, err
+		}
+		if placement.State != core.PlacementQuarantined {
+			if _, err := s.Store.CompareAndSwapPlacement(ctx, *tenant.DatabaseId, placement.RecordVersion, core.Transition{TargetState: string(core.PlacementQuarantined)}); err != nil {
+				reloaded, loadErr := s.Store.ResolvePlacement(ctx, *tenant.DatabaseId)
+				if loadErr != nil || reloaded.State != core.PlacementQuarantined {
+					return nil, err
+				}
+			}
 		}
 		current, err := s.Store.GetTenantByKey(ctx, tenantKey)
 		if err != nil {
@@ -383,22 +650,33 @@ func (s *Standalone) ReconcileTenantSchema(ctx context.Context, tenantKey core.T
 	result, runErr := db.ReconcileSchema(ctx, sqlite.SchemaReconcileRequest{
 		SchemaUnitID: *tenant.SchemaUnitId, DesiredSQL: desiredSQL,
 		TargetSchemaVersion: unit.TargetSchemaVersion, MinimumToleratedSchemaVersion: unit.MinimumToleratedSchemaVersion,
+		ReplicationAdapter: s.cfg.ReplicationAdapter, ReplicaTechnologyVersion: s.cfg.ReplicaTechnologyVersion,
 	})
+	if validationErr := s.accessValidator().ValidateSchemaMutation(ctx, *tenant.DatabaseId); validationErr != nil {
+		runErr = errors.Join(runErr, validationErr)
+	}
 	current, loadErr := s.Store.GetSchemaUnit(ctx, *tenant.SchemaUnitId)
-	if loadErr == nil {
-		transition := core.Transition{Evidence: map[string]any{}}
-		if runErr == nil {
-			transition.TargetState = string(core.SchemaUnitCurrent)
-			transition.Evidence["appliedSchemaVersion"] = unit.TargetSchemaVersion
-			if result != nil && result.SchemaFingerprint != "" {
-				transition.Evidence["schemaFingerprint"] = string(result.SchemaFingerprint)
-			}
-		} else {
-			transition.TargetState = string(core.SchemaUnitFailedRetryable)
-			message := runErr.Error()
-			transition.Evidence["lastError"] = message
+	if loadErr != nil {
+		return nil, errors.Join(runErr, loadErr)
+	}
+	transition := core.Transition{Evidence: map[string]any{}}
+	if runErr == nil {
+		transition.TargetState = string(core.SchemaUnitCurrent)
+		transition.Evidence["appliedSchemaVersion"] = unit.TargetSchemaVersion
+		if result != nil && result.SchemaFingerprint != "" {
+			transition.Evidence["schemaFingerprint"] = string(result.SchemaFingerprint)
 		}
-		_, _ = s.Store.CompareAndSwapSchemaUnit(ctx, *tenant.SchemaUnitId, current.RecordVersion, transition)
+	} else {
+		transition.TargetState = string(core.SchemaUnitFailedRetryable)
+		message := runErr.Error()
+		transition.Evidence["lastError"] = message
+	}
+	if _, casErr := s.Store.CompareAndSwapSchemaUnit(ctx, *tenant.SchemaUnitId, current.RecordVersion, transition); casErr != nil {
+		reloaded, reloadErr := s.Store.GetSchemaUnit(ctx, *tenant.SchemaUnitId)
+		alreadyTerminal := reloadErr == nil && reloaded.State == core.SchemaUnitState(transition.TargetState) && reloaded.DatabaseId != nil && *reloaded.DatabaseId == *tenant.DatabaseId
+		if !alreadyTerminal {
+			return nil, errors.Join(runErr, casErr)
+		}
 	}
 	if runErr != nil {
 		return nil, runErr

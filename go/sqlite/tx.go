@@ -29,11 +29,11 @@ type Tx struct {
 	savepointID int
 }
 
-func (tx *Tx) validate(op string) error {
+func (tx *Tx) validate(ctx context.Context, op string) error {
 	if tx == nil || !tx.active {
 		return core.NewError(core.ErrorCodeDatabaseClosed, op, "sqlite transaction is no longer active", false)
 	}
-	return tx.lease.validateUse(context.Background(), op)
+	return tx.lease.validateUse(ctx, op)
 }
 
 // Exec executes SQL on the pinned transaction connection.
@@ -42,7 +42,7 @@ func (tx *Tx) Exec(ctx context.Context, query string, args ...any) (sql.Result, 
 	if strings.TrimSpace(query) == "" {
 		return nil, fmt.Errorf("SQL text must not be empty")
 	}
-	if err := tx.validate(op); err != nil {
+	if err := tx.validate(ctx, op); err != nil {
 		return nil, err
 	}
 	result, err := tx.conn.ExecContext(ctx, query, args...)
@@ -62,7 +62,7 @@ func (tx *Tx) Query(ctx context.Context, query string, args []any, fn func(*Rows
 	if fn == nil {
 		return fmt.Errorf("rows callback must not be nil")
 	}
-	if err := tx.validate(op); err != nil {
+	if err := tx.validate(ctx, op); err != nil {
 		return err
 	}
 	rowsLease, err := tx.lease.entry.manager.acquireNested(tx.lease, LeaseRows)
@@ -92,7 +92,7 @@ func (tx *Tx) Transaction(ctx context.Context, fn func(*Tx) error) error {
 	if fn == nil {
 		return fmt.Errorf("transaction callback must not be nil")
 	}
-	if err := tx.validate(op); err != nil {
+	if err := tx.validate(ctx, op); err != nil {
 		return err
 	}
 	tx.savepointID++

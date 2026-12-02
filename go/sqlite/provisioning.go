@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -10,85 +11,209 @@ import (
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
 )
 
-// StageInitializePublishDatabase creates a tenant SQLite image in staging,
-// validates metadata v1, closes it, then publishes the complete file set by
-// rename within the storage root. A crash before publish leaves only staging;
-// a crash after rename leaves the canonical file. Existing canonical files are
-// never overwritten.
-func StageInitializePublishDatabase(ctx context.Context, cfg Config, shardID uint32, identity IdentityMetadata, schemaState SchemaStateMetadata) (string, error) {
+// StagingPurposeProvision is the provisioning operation purpose used in the
+// canonical staging layout. The other lifecycle purposes share the same path
+// contract as they are implemented.
+const StagingPurposeProvision = "provision"
+
+func validStagingPurpose(purpose string) bool {
+	switch purpose {
+	case StagingPurposeProvision, "movement", "restore", "archive", "export", "erasure", "backup", "restore-test":
+		return true
+	default:
+		return false
+	}
+}
+
+// CanonicalStagingDatabasePath resolves the canonical operation-scoped staging
+// path {storageRoot}/sqlite/staging/{purpose}/{operationId}/{databaseId}.db.
+func CanonicalStagingDatabasePath(storageRoot, purpose string, operationID core.OperationId, databaseID core.DatabaseId) (string, error) {
+	if !validStagingPurpose(purpose) {
+		return "", fmt.Errorf("invalid sqlite staging purpose %q", purpose)
+	}
+	if err := operationID.Validate(); err != nil {
+		return "", err
+	}
+	if err := databaseID.Validate(); err != nil {
+		return "", err
+	}
+	root, err := canonicalStorageRoot(storageRoot)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(root, "sqlite", "staging", purpose, string(operationID), string(databaseID)+".db")
+	if !withinRoot(root, path) {
+		return "", fmt.Errorf("staging path escapes storage root")
+	}
+	if err := rejectSymlinkComponents(root, path); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func validationError(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if core.IsCode(err, core.ErrorCodeOwnerMoved) {
+		return err
+	}
+	return core.WrapError(core.ErrorCodeDatabaseCorrupt, op, "sqlite database validation failed", false, err)
+}
+
+func validateExistingPublished(ctx context.Context, finalPath string, cfg Config, identity *IdentityMetadata) error {
+	if _, err := os.Lstat(finalPath); err != nil {
+		return err
+	}
+	return validationError("sqlite.provision.validate-published", ValidateDatabaseFile(ctx, finalPath, cfg, identity))
+}
+
+func cleanupOperationStaging(stageDir string) error {
+	if err := os.RemoveAll(stageDir); err != nil {
+		return err
+	}
+	return fsyncDir(filepath.Dir(stageDir))
+}
+
+// StageInitializePublishDatabase creates a tenant SQLite image in canonical
+// operation-scoped staging, validates metadata v1, checkpoints/closes it, then
+// publishes the self-contained main database file without overwriting existing
+// canonical bytes. Retrying with the same operation id reuses valid staging or
+// recognizes an already-published exact incarnation; foreign or mismatched
+// canonical files fail closed and are never adopted or overwritten.
+func StageInitializePublishDatabase(ctx context.Context, cfg Config, shardID uint32, identity IdentityMetadata, schemaState SchemaStateMetadata, purpose string, operationID core.OperationId) (string, error) {
 	ctx = contextOrBackground(ctx)
 	cfg = cfg.withDefaults()
+	if err := validateIdentityMetadata(identity); err != nil {
+		return "", err
+	}
 	finalPath, err := CanonicalDatabasePath(cfg.StorageRoot, shardID, identity.DatabaseID)
 	if err != nil {
 		return "", err
 	}
 	if _, err := os.Lstat(finalPath); err == nil {
-		return "", core.NewError(core.ErrorCodeTenantStateConflict, "sqlite.provision.publish", "canonical sqlite database file already exists", false)
+		if err := validateExistingPublished(ctx, finalPath, cfg, &identity); err == nil {
+			return finalPath, nil
+		} else {
+			return "", err
+		}
 	} else if !os.IsNotExist(err) {
 		return "", err
 	}
-	root, err := canonicalStorageRoot(cfg.StorageRoot)
+	stagePath, err := CanonicalStagingDatabasePath(cfg.StorageRoot, purpose, operationID, identity.DatabaseID)
 	if err != nil {
 		return "", err
 	}
-	stageID, err := core.NewUUIDv7()
-	if err != nil {
-		return "", err
-	}
-	stageDir := filepath.Join(root, "sqlite", "staging", string(identity.DatabaseID), stageID)
-	if !withinRoot(root, stageDir) {
-		return "", fmt.Errorf("staging path escapes storage root")
-	}
-	if err := rejectSymlinkComponents(root, stageDir); err != nil {
+	stageDir := filepath.Dir(stagePath)
+	if st, err := os.Lstat(stagePath); err == nil {
+		if st.IsDir() {
+			return "", fmt.Errorf("staging database path is a directory")
+		}
+		// Operation staging is not authoritative. A valid image can be republished;
+		// partial/foreign staging is discarded because it can never contain serving
+		// tenant state that is not also represented by the canonical final file.
+		if err := ValidateDatabaseFile(ctx, stagePath, cfg, &identity); err != nil {
+			if err := cleanupOperationStaging(stageDir); err != nil {
+				return "", err
+			}
+		}
+	} else if !os.IsNotExist(err) {
 		return "", err
 	}
 	if err := os.MkdirAll(stageDir, 0o700); err != nil {
 		return "", err
 	}
-	stagePath := filepath.Join(stageDir, filepath.Base(finalPath))
-	db, err := OpenInitializedFile(ctx, stagePath, cfg, identity, schemaState)
-	if err != nil {
-		_ = os.RemoveAll(stageDir)
-		return "", core.WrapError(core.ErrorCodeProvisioningFailed, "sqlite.provision.initialize", "sqlite tenant initialization failed", true, err)
+	if err := os.Chmod(stageDir, 0o700); err != nil {
+		return "", err
 	}
-	if err := db.Close(); err != nil {
-		_ = os.RemoveAll(stageDir)
-		return "", classifyDriverError("sqlite.provision.close", err)
+	if _, err := os.Lstat(stagePath); os.IsNotExist(err) {
+		db, err := OpenInitializedFile(ctx, stagePath, cfg, identity, schemaState)
+		if err != nil {
+			_ = cleanupOperationStaging(stageDir)
+			return "", core.WrapError(core.ErrorCodeProvisioningFailed, "sqlite.provision.initialize", "sqlite tenant initialization failed", true, err)
+		}
+		if err := checkpointDatabaseForPublish(ctx, db); err != nil {
+			_ = db.Close()
+			_ = cleanupOperationStaging(stageDir)
+			return "", core.WrapError(core.ErrorCodeProvisioningFailed, "sqlite.provision.checkpoint", "sqlite tenant checkpoint before publication failed", true, err)
+		}
+		if err := db.Close(); err != nil {
+			_ = cleanupOperationStaging(stageDir)
+			return "", classifyDriverError("sqlite.provision.close", err)
+		}
 	}
 	if err := ValidateDatabaseFile(ctx, stagePath, cfg, &identity); err != nil {
-		_ = os.RemoveAll(stageDir)
-		return "", core.WrapError(core.ErrorCodeProvisioningFailed, "sqlite.provision.validate", "sqlite tenant validation failed", true, err)
+		_ = cleanupOperationStaging(stageDir)
+		return "", core.WrapError(core.ErrorCodeProvisioningFailed, "sqlite.provision.validate", "sqlite tenant validation failed", true, validationError("sqlite.provision.validate", err))
+	}
+	// The controlled TRUNCATE checkpoint above makes the main file self-contained.
+	// Operation-owned sidecars are therefore not part of the publication payload;
+	// removing them before linking makes publication of the durable content a
+	// single no-overwrite atomic filesystem operation.
+	for _, sidecar := range []string{stagePath + "-wal", stagePath + "-shm"} {
+		if err := os.Remove(sidecar); err != nil && !os.IsNotExist(err) {
+			return "", err
+		}
+	}
+	if err := fsyncFile(stagePath); err != nil {
+		return "", err
+	}
+	if err := fsyncDir(stageDir); err != nil {
+		return "", err
 	}
 	if err := prepareDatabaseDirectories(finalPath); err != nil {
 		return "", err
 	}
-	for _, src := range sidecarPaths(stagePath) {
-		if _, err := os.Lstat(src); err != nil {
-			if os.IsNotExist(err) {
-				continue
+	if err := os.Link(stagePath, finalPath); err != nil {
+		if os.IsExist(err) {
+			if validateErr := validateExistingPublished(ctx, finalPath, cfg, &identity); validateErr == nil {
+				_ = cleanupOperationStaging(stageDir)
+				return finalPath, nil
+			} else {
+				return "", validateErr
 			}
-			return "", err
 		}
-		dst := filepath.Join(filepath.Dir(finalPath), filepath.Base(src))
-		if filepath.Base(src) == filepath.Base(stagePath) {
-			dst = finalPath
-		}
-		if err := os.Rename(src, dst); err != nil {
-			return "", err
-		}
-		_ = chmodRestrictive(dst)
-	}
-	_ = os.RemoveAll(stageDir)
-	if err := fsyncDir(filepath.Dir(finalPath)); err != nil {
 		return "", err
 	}
-	if err := FsyncDatabaseAndDirectory(ctx, finalPath); err != nil {
-		return "", err
+	publishErr := error(nil)
+	if err := os.Remove(stagePath); err != nil && !os.IsNotExist(err) {
+		publishErr = err
 	}
-	if err := fsyncDir(stageDir); err != nil && !os.IsNotExist(err) {
-		return "", err
+	if err := os.Remove(stageDir); err != nil && !os.IsNotExist(err) && publishErr == nil {
+		publishErr = err
+	}
+	if err := fsyncDir(filepath.Dir(stageDir)); err != nil && publishErr == nil {
+		publishErr = err
+	}
+	if err := fsyncDir(filepath.Dir(finalPath)); err != nil && publishErr == nil {
+		publishErr = err
+	}
+	if err := FsyncDatabaseAndDirectory(ctx, finalPath); err != nil && publishErr == nil {
+		publishErr = err
+	}
+	if publishErr != nil {
+		return "", publishErr
 	}
 	return finalPath, nil
+}
+
+func checkpointDatabaseForPublish(ctx context.Context, db interface {
+	Conn(context.Context) (*sql.Conn, error)
+}) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return classifyDriverError("sqlite.provision.checkpoint.conn", err)
+	}
+	var busy, logFrames, checkpointed int64
+	err = conn.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed)
+	closeErr := conn.Close()
+	if err != nil {
+		return classifyDriverError("sqlite.provision.checkpoint", err)
+	}
+	if busy != 0 {
+		return core.NewError(core.ErrorCodeDatabaseBusy, "sqlite.provision.checkpoint", "sqlite database is busy during provisioning checkpoint", true)
+	}
+	return closeErr
 }
 
 // ValidateDatabaseFile performs the mandatory `open` integrity level: open
