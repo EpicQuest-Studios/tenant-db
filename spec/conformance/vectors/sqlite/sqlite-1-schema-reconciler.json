@@ -1,57 +1,173 @@
-{
-  "id": "TDB-SQL1-SCHEMA-001",
-  "specRef": "SPEC.md §12.3; SPEC-SQLITE.md §8",
-  "phase": "sqlite-1",
-  "capability": "sqlite-database",
-  "mode": "both",
-  "backend": "sqlite",
-  "deploymentProfile": "standalone-single-process",
-  "languages": [
-    "typescript",
-    "go"
-  ],
-  "setup": {
-    "tenantId": "sqlite-tck-tenant",
-    "executionMode": "direct",
-    "replicationOwnedObjects": [
-      {
-        "prefix": "_repl_vendor_"
-      },
-      {
-        "name": "_repl_custom"
-      }
-    ]
-  },
-  "operations": [
-    {
-      "op": "provision-and-inspect"
+[
+  {
+    "id": "TDB-SQL1-REC-001",
+    "specRef": "SPEC-SQLITE.md \u00a7\u00a73-9; SPEC.md \u00a7\u00a78,12",
+    "phase": "sqlite-1",
+    "capability": "sqlite-safety",
+    "mode": "sqlite-database",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "sqlite-tck-tenant",
+      "executionMode": "direct"
     },
-    {
-      "op": "reconcile-owned-objects"
-    }
-  ],
-  "expected": {
-    "results": [
+    "operations": [
       {
-        "status": "ok",
-        "value": {
-          "applicationId": "1414415426",
-          "placementState": "active",
-          "tables": [
-            "_tenant_db_identity",
-            "_tenant_db_schema_state"
-          ],
-          "tenantState": "active",
-          "userVersion": "1"
-        }
-      },
-      {
-        "status": "ok",
-        "value": {
-          "differenceCount": 0,
-          "outcome": "verified"
-        }
+        "op": "schema-converges"
       }
-    ]
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "fingerprintHexLength": 64,
+            "outcome": "pass",
+            "state": "current"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQL1-REC-002",
+    "specRef": "SPEC-SQLITE.md \u00a7\u00a73-9; SPEC.md \u00a7\u00a78,12",
+    "phase": "sqlite-1",
+    "capability": "sqlite-safety",
+    "mode": "sqlite-database",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "sqlite-tck-tenant",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "same-fingerprint-skips-work"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "appliedChangeCount": 0,
+            "outcome": "skipped"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQL1-REC-003",
+    "specRef": "SPEC-SQLITE.md \u00a7\u00a73-9; SPEC.md \u00a7\u00a78,12",
+    "phase": "sqlite-1",
+    "capability": "sqlite-safety",
+    "mode": "sqlite-database",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "sqlite-tck-tenant",
+      "executionMode": "direct",
+      "replicationOwnedObjects": [
+        {
+          "name": "_litestream_seq"
+        },
+        {
+          "prefix": "_litestream_"
+        }
+      ]
+    },
+    "operations": [
+      {
+        "op": "internal-objects-ignored"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "dropped": false,
+            "ignored": true,
+            "outcome": "pass"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQL1-REC-004",
+    "specRef": "SPEC-SQLITE.md \u00a7\u00a73-9; SPEC.md \u00a7\u00a78,12",
+    "phase": "sqlite-1",
+    "capability": "sqlite-safety",
+    "mode": "sqlite-database",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "sqlite-tck-tenant",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "close-rolls-back-uncommitted-reconciliation"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "closeVerified": true,
+            "outcome": "pass",
+            "rollback": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQL1-REC-005",
+    "specRef": "SPEC-SQLITE.md \u00a7\u00a73-9; SPEC.md \u00a7\u00a78,12",
+    "phase": "sqlite-1",
+    "capability": "sqlite-safety",
+    "mode": "sqlite-database",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "sqlite-tck-tenant",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "schema-freeze-blocks-mutation"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "errorCode": "SCHEMA_FROZEN",
+            "outcome": "pass"
+          }
+        }
+      ]
+    }
   }
-}
+]

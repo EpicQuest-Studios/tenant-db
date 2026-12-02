@@ -1,7 +1,6 @@
-import { fork, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { availableParallelism } from "node:os";
-import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 import { assertOperationCanStart, createOperationDeadline, type CallOptions } from "../core/call-options.js";
 import { TenantDbError } from "../core/errors.js";
 import type { DatabaseId } from "../core/ids.js";
@@ -78,9 +77,9 @@ interface PendingInvocation {
   abortListener?: () => void;
 }
 
-interface ProcessLane {
+interface WorkerLane {
   readonly databaseId: DatabaseId;
-  readonly child: ChildProcess;
+  readonly worker: Worker;
   readonly queue: PendingInvocation[];
   readonly ready: Promise<void>;
   exitPromise: Promise<void>;
@@ -88,6 +87,8 @@ interface ProcessLane {
   generation?: bigint;
   state: "active" | "terminating" | "terminated";
   terminationError?: TenantDbError;
+  started: boolean;
+  startWaiters: (() => void)[];
 }
 
 function forcedCloseResult(): SqliteCloseWorkerResult {
@@ -95,18 +96,16 @@ function forcedCloseResult(): SqliteCloseWorkerResult {
 }
 
 /**
- * Worker-mode executor backed by one terminable OS-process lane per open database.
- * node:sqlite does not expose sqlite3_interrupt, and worker_threads cannot reliably
- * interrupt a native SQLite call. A dedicated process lane is therefore the hard
- * cancellation boundary: SIGKILL closes every descriptor owned by that lane and the
- * parent records close evidence only after observing process exit. Logical worker
+ * Worker-mode executor backed by one terminable worker-thread lane per open database.
+ * The dedicated lane preserves per-database serialization while Worker.terminate()
+ * is the forced-close/deadline boundary for that database only. Logical worker
  * indexes remain deterministic for affinity reporting; lanes are bounded by the
  * handle manager's maxOpenDatabases budget.
  */
 export class WorkerSqliteBackend implements SqliteBackend {
   private readonly workerCount: number;
   private readonly maxQueuedOperations: number;
-  private readonly lanes = new Map<string, ProcessLane>();
+  private readonly lanes = new Map<string, WorkerLane>();
   private readonly terminatedCloses = new Map<string, SqliteCloseWorkerResult>();
   private nextId = 1;
   private started = false;
@@ -176,12 +175,20 @@ export class WorkerSqliteBackend implements SqliteBackend {
     };
   }
 
+  /** Deterministic test/probe barrier resolving when the lane's active operation begins execution. */
+  async waitForOperationStart(databaseId: DatabaseId): Promise<void> {
+    const lane = this.lanes.get(databaseId);
+    if (lane === undefined) throw closedError("sqlite.worker.waitForOperationStart");
+    if (lane.running !== undefined && lane.started === true) return;
+    await new Promise<void>((resolve) => lane.startWaiters.push(resolve));
+  }
+
   async cancelDatabase(databaseId: DatabaseId, generation: bigint, reason: string): Promise<void> {
     const lane = this.lanes.get(databaseId);
     if (lane === undefined || lane.generation !== generation) return;
     await this.terminateLane(lane, new TenantDbError("CANCELLED", {
       op: "sqlite.worker.cancelDatabase", backend: "sqlite", retryable: false,
-      message: `SQLite process lane was terminated for ${reason}`,
+      message: `SQLite worker lane was terminated for ${reason}`,
     }));
   }
 
@@ -192,31 +199,28 @@ export class WorkerSqliteBackend implements SqliteBackend {
     await Promise.all([...this.lanes.values()].map((lane) => this.terminateLane(lane, closedError("sqlite.worker.close"))));
   }
 
-  private createLane(databaseId: DatabaseId): ProcessLane {
-    const child = fork(fileURLToPath(new URL("./sqlite-lane-process.js", import.meta.url)), [], {
-      serialization: "advanced",
-      execArgv: [],
-      stdio: ["ignore", "ignore", "ignore", "ipc"],
-      env: { ...process.env, TENANT_DB_SQLITE_STATEMENT_CACHE_CAP: String(Math.max(1, Math.floor((this.options.processStatementCacheCap ?? SQLITE_DEFAULTS.processStatementCacheCap) / Math.max(1, this.options.maxOpenDatabases ?? SQLITE_DEFAULTS.maxOpenDatabases)))) },
+  private createLane(databaseId: DatabaseId): WorkerLane {
+    const worker = new Worker(new URL("./sqlite-worker.js", import.meta.url), {
+      workerData: { statementCacheCap: Math.max(1, this.options.processStatementCacheCap ?? SQLITE_DEFAULTS.processStatementCacheCap) },
     });
     let resolveReady!: () => void;
     const ready = new Promise<void>((resolve) => { resolveReady = resolve; });
-    child.once("spawn", () => resolveReady());
-    const lane: ProcessLane = { databaseId, child, queue: [], ready, exitPromise: Promise.resolve(), running: undefined, state: "active" };
+    worker.once("online", () => resolveReady());
+    const lane: WorkerLane = { databaseId, worker, queue: [], ready, exitPromise: Promise.resolve(), running: undefined, state: "active", started: false, startWaiters: [] };
     lane.exitPromise = new Promise<void>((resolve) => {
-      child.once("exit", (code, signal) => {
-        this.onLaneExit(lane, code, signal);
+      worker.once("exit", (code) => {
+        this.onLaneExit(lane, code);
         resolve();
       });
     });
-    child.on("error", (error) => {
-      lane.terminationError ??= new TenantDbError("DATABASE_CLOSED", { op: "sqlite.worker.process", backend: "sqlite", retryable: false, message: "SQLite process lane failed", cause: error });
+    worker.on("error", (error) => {
+      lane.terminationError ??= new TenantDbError("DATABASE_CLOSED", { op: "sqlite.worker.thread", backend: "sqlite", retryable: false, message: "SQLite worker lane failed", cause: error });
     });
-    child.on("message", (message) => this.onLaneMessage(lane, message as { type?: string; id?: number; ok?: boolean; value?: unknown; error?: unknown }));
+    worker.on("message", (message) => this.onLaneMessage(lane, message as { type?: string; id?: number; ok?: boolean; value?: unknown; error?: unknown }));
     return lane;
   }
 
-  private attachCancellation(lane: ProcessLane, pending: PendingInvocation, op: string): void {
+  private attachCancellation(lane: WorkerLane, pending: PendingInvocation, op: string): void {
     const cancel = () => {
       if (pending.settled) return;
       const error = new TenantDbError("CANCELLED", { op, backend: "sqlite", retryable: false, message: "SQLite operation was cancelled" });
@@ -250,35 +254,43 @@ export class WorkerSqliteBackend implements SqliteBackend {
     }
   }
 
-  private removeQueued(lane: ProcessLane, pending: PendingInvocation): void {
+  private removeQueued(lane: WorkerLane, pending: PendingInvocation): void {
     const index = lane.queue.indexOf(pending);
     if (index >= 0) lane.queue.splice(index, 1);
     pending.queued = false;
     this.queuedCount = Math.max(0, this.queuedCount - 1);
   }
 
-  private schedule(lane: ProcessLane): void {
+  private schedule(lane: WorkerLane): void {
     if (this.closing || lane.state !== "active" || lane.running !== undefined) return;
     const pending = lane.queue.shift();
     if (pending === undefined) return;
     pending.queued = false;
     this.queuedCount = Math.max(0, this.queuedCount - 1);
     lane.running = pending;
+    lane.started = false;
     void lane.ready.then(() => {
       if (lane.running !== pending || lane.state !== "active") return;
       try {
-        lane.child.send({ type: "request", id: pending.id, request: pending.request });
+        lane.worker.postMessage({ type: "request", id: pending.id, request: pending.request });
       } catch (error) {
         lane.running = undefined;
-        this.finish(pending, undefined, new TenantDbError("DATABASE_CLOSED", { op: "sqlite.worker.send", backend: "sqlite", retryable: false, message: "SQLite process lane could not accept work", cause: error }));
+        this.finish(pending, undefined, new TenantDbError("DATABASE_CLOSED", { op: "sqlite.worker.send", backend: "sqlite", retryable: false, message: "SQLite worker lane could not accept work", cause: error }));
         void this.terminateLane(lane, closedError("sqlite.worker.send"));
       }
     });
   }
 
-  private onLaneMessage(lane: ProcessLane, message: { type?: string; id?: number; ok?: boolean; value?: unknown; error?: unknown }): void {
-    if (message.type !== "response") return;
+  private onLaneMessage(lane: WorkerLane, message: { type?: string; id?: number; ok?: boolean; value?: unknown; error?: unknown }): void {
     const pending = lane.running;
+    if (message.type === "started") {
+      if (pending !== undefined && pending.id === message.id && lane.state === "active") {
+        lane.started = true;
+        for (const resolve of lane.startWaiters.splice(0)) resolve();
+      }
+      return;
+    }
+    if (message.type !== "response") return;
     if (pending === undefined || pending.id !== message.id || lane.state !== "active") return;
     lane.running = undefined;
     const op = `sqlite.worker.${pending.request.kind}`;
@@ -304,7 +316,7 @@ export class WorkerSqliteBackend implements SqliteBackend {
     this.schedule(lane);
   }
 
-  private shutdownLane(lane: ProcessLane): void {
+  private shutdownLane(lane: WorkerLane): void {
     if (this.lanes.get(lane.databaseId) === lane) this.lanes.delete(lane.databaseId);
     for (const pending of lane.queue.splice(0)) {
       this.queuedCount = Math.max(0, this.queuedCount - 1);
@@ -313,7 +325,7 @@ export class WorkerSqliteBackend implements SqliteBackend {
     void this.terminateLane(lane, closedError("sqlite.worker.shutdown"));
   }
 
-  private async terminateLane(lane: ProcessLane, error: TenantDbError): Promise<void> {
+  private async terminateLane(lane: WorkerLane, error: TenantDbError): Promise<void> {
     if (lane.state === "terminated") return;
     lane.terminationError ??= error;
     if (lane.state === "terminating") {
@@ -321,11 +333,11 @@ export class WorkerSqliteBackend implements SqliteBackend {
       return;
     }
     lane.state = "terminating";
-    try { lane.child.kill("SIGKILL"); } catch { /* process may already be dead */ }
+    try { await lane.worker.terminate(); } catch { /* worker may already be dead */ }
     await lane.exitPromise;
   }
 
-  private onLaneExit(lane: ProcessLane, _code: number | null, _signal: NodeJS.Signals | null): void {
+  private onLaneExit(lane: WorkerLane, _code: number): void {
     if (lane.state === "terminated") return;
     lane.state = "terminated";
     if (this.lanes.get(lane.databaseId) === lane) this.lanes.delete(lane.databaseId);

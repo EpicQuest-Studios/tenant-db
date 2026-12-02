@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { assertOperationCanStart, checkInvocation, createOperationDeadline, type CallOptions } from "../core/call-options.js";
 import { TenantDbError } from "../core/errors.js";
-import { computeVirtualShard, isGeneratedSqliteDatabaseId, isTenantKey, parseDatabaseId, parseSchemaFingerprint, parseTenantId, parseUuidV7, type DatabaseId, type InstanceId, type TenantId, type TenantKey, type VirtualShardId } from "../core/ids.js";
+import { computeVirtualShard, isGeneratedSqliteDatabaseId, isTenantKey, parseDatabaseId, parseSchemaFingerprint, parseSchemaUnitId, parseTenantId, parseUuidV7, type DatabaseId, type InstanceId, type TenantId, type TenantKey, type VirtualShardId } from "../core/ids.js";
 import type { OwnershipStore, ReplicationAdapter, TenantDbRuntime, TenantDirectory } from "../core/ports.js";
-import { tenantRecordCodec, type LifecycleOperationRecord, type PlacementRecord, type TenantRecord } from "../core/records.js";
+import { tenantRecordCodec, type LifecycleOperationRecord, type PlacementRecord, type SchemaUnitRecord, type TenantRecord } from "../core/records.js";
 import { epochMillisecondsToTimestamp } from "../core/timestamps.js";
 import type { ExecuteResult, SqlBindParameters, TenantDatabase, TenantTransaction, TransactionOptions } from "../core/index.js";
 import { createSqliteBackend } from "./backend.js";
@@ -101,6 +102,7 @@ export class SqliteTenantRuntime implements TenantDbRuntime {
   readonly backend: SqliteBackend;
   readonly handles: SqliteHandleManager;
   private readonly mutexes = new Map<string, Mutex>();
+  private readonly provisionMutex = new Mutex();
   private starting: Promise<void> | undefined;
   private closing: Promise<void> | undefined;
   private startedFlag = false;
@@ -139,151 +141,288 @@ export class SqliteTenantRuntime implements TenantDbRuntime {
   }
 
   async provisionTenant(request: ProvisionSqliteTenantRequest, idempotencyKey: string, callOptions?: CallOptions): Promise<ProvisionSqliteTenantResult> {
+    const release = await this.provisionMutex.acquire();
+    try {
+      return await this.provisionTenantLocked(request, idempotencyKey, callOptions);
+    } finally {
+      release();
+    }
+  }
+
+  private async provisionTenantLocked(request: ProvisionSqliteTenantRequest, idempotencyKey: string, callOptions?: CallOptions): Promise<ProvisionSqliteTenantResult> {
     const op = "sqlite.provisionTenant";
     assertOperationCanStart(callOptions, op);
     await this.start(callOptions);
     if (this.closedFlag) throw new TenantDbError("DATABASE_CLOSED", { op, backend: "sqlite", retryable: false, message: "runtime is closed" });
     const tenantId = parseTenantId(request.tenantId);
-    const priorOperations = await this.directory.listLifecycleOperations({ kind: "provision", idempotencyKey }, { limit: 1 }, callOptions);
-    const prior = priorOperations.items[0];
-    let tenantCurrent: TenantRecord;
-    let operationCurrent: LifecycleOperationRecord;
-    let placementCurrent: PlacementRecord;
-    let tenantKey: TenantKey;
-    let dbId: DatabaseId;
-    let shardId: VirtualShardId;
     const namespaceId = this.options.namespaceId ?? "default";
-    if (prior !== undefined) {
-      tenantCurrent = await this.directory.getTenantByKey(prior.tenantKey, callOptions);
-      tenantKey = tenantCurrent.tenantKey;
-      dbId = tenantCurrent.databaseId!;
-      shardId = tenantCurrent.shardId!;
-      operationCurrent = prior;
-      if (prior.state === "completed" && tenantCurrent.state === "active") {
-        const placement = await this.ownership.getPlacement(dbId, callOptions);
-        return { tenant: tenantCurrent, operation: prior, placement, databaseId: dbId };
+    const candidateTenantKey = request.tenantKey ?? parseUuidV7<TenantKey>(uuidV7(), "tenantKey");
+    if (!isTenantKey(candidateTenantKey)) throw new TypeError("tenantKey must be UUIDv7");
+    const candidateDatabaseId = request.databaseId ?? databaseId();
+    if (!isGeneratedSqliteDatabaseId(candidateDatabaseId)) throw new TypeError("sqlite-database databaseId must be dbt- plus 32 lowercase hex characters");
+    const candidateShardId = computeVirtualShard(tenantId, this.options.virtualShardCount ?? 1024);
+    const createdAt = now();
+    const candidateSchemaUnitId = parseSchemaUnitId(`sqlite-db/${candidateDatabaseId}`);
+    const tenantSeed = tenantRecordCodec.deserialize(tenantRecordCodec.serialize({
+      tenantId, tenantKey: candidateTenantKey, isolation: "sqlite-database", state: "provisioning", namespaceId,
+      databaseId: candidateDatabaseId, shardId: candidateShardId, schemaUnitId: candidateSchemaUnitId,
+      lifecycleGeneration: 1n, createdAt, updatedAt: createdAt, recordVersion: 1n,
+    } as TenantRecord));
+    let tenantCurrent = await this.directory.createTenant(tenantSeed, idempotencyKey, callOptions);
+    const tenantKey = tenantCurrent.tenantKey;
+    const dbId = tenantCurrent.databaseId!;
+    const shardId = tenantCurrent.shardId!;
+    const schemaUnitId = tenantCurrent.schemaUnitId ?? parseSchemaUnitId(`sqlite-db/${dbId}`);
+    const targetVersion = request.targetSchemaVersion ?? 0n;
+    const minimumVersion = request.minimumToleratedSchemaVersion ?? 0n;
+
+    const operationSeed: LifecycleOperationRecord = {
+      operationId: parseUuidV7(uuidV7(), "operationId"), idempotencyKey, tenantKey, kind: "provision", state: "running", priorTenantState: undefined,
+      targetTenantState: "active", artifactIds: undefined, checkpoint: undefined, errorCode: undefined,
+      actorRef: request.actorRef, reason: request.reason, approvalRef: undefined, createdAt, updatedAt: createdAt,
+      completedAt: undefined, recordVersion: 1n,
+    } as unknown as LifecycleOperationRecord;
+    let operationCurrent = await this.directory.createLifecycleOperation(operationSeed, idempotencyKey, callOptions);
+    if (operationCurrent.kind !== "provision" || operationCurrent.tenantKey !== tenantKey || operationCurrent.idempotencyKey !== idempotencyKey) {
+      throw new TenantDbError("LIFECYCLE_OPERATION_CONFLICT", { op, backend: "sqlite", retryable: false, message: "idempotency key resolved to a different provision operation" });
+    }
+
+    const paths = canonicalDatabaseFileSet(this.options.storageRoot, dbId, shardId);
+    const validatePlacement = (placement: PlacementRecord): void => {
+      if (placement.databaseId !== dbId || placement.tenantKey !== tenantKey || placement.shardId !== shardId
+          || placement.ownerInstanceId !== this.options.instanceId || placement.ownerEpoch < 1n
+          || placement.storageUri !== `file://${paths.databasePath}`) {
+        throw new TenantDbError("LIFECYCLE_OPERATION_CONFLICT", { op, backend: "sqlite", retryable: false, message: "placement evidence does not match the expected tenant database incarnation" });
       }
-      if (prior.state !== "running") {
-        throw new TenantDbError("LIFECYCLE_OPERATION_CONFLICT", { op, backend: "sqlite", retryable: false, message: "prior provisioning operation is terminal but incomplete" });
+    };
+    await this.ensureProvisionSchemaUnit(schemaUnitId, dbId, tenantKey, targetVersion, minimumVersion, callOptions);
+    let placementCurrent = await this.ensureProvisionPlacement(dbId, tenantKey, shardId, paths.databasePath, idempotencyKey, validatePlacement, callOptions);
+
+    if (operationCurrent.state === "completed") {
+      return await this.validatedProvisionResult(tenantKey, operationCurrent.operationId, dbId, shardId, tenantCurrent.lifecycleGeneration, validatePlacement, callOptions);
+    }
+    if (operationCurrent.state === "failed") {
+      operationCurrent = await this.casOperationState(operationCurrent.operationId, "running", "failed", { errorCode: null, completedAt: null }, callOptions);
+    }
+    if (operationCurrent.state !== "running") {
+      throw new TenantDbError("LIFECYCLE_OPERATION_CONFLICT", { op, backend: "sqlite", retryable: false, message: "provision operation is not running or recoverable" });
+    }
+
+    const fail = async (cause: unknown): Promise<never> => {
+      const code = cause instanceof TenantDbError ? cause.code : "PROVISIONING_FAILED";
+      const joined: unknown[] = [cause];
+      try {
+        await this.casPlacementState(dbId, "failed", "", {}, validatePlacement, callOptions);
+      } catch (placementError) {
+        joined.push(placementError);
       }
       try {
-        placementCurrent = await this.ownership.getPlacement(dbId, callOptions);
-      } catch {
-        const createdAt = now();
-        placementCurrent = await this.ownership.createPlacement({
-          databaseId: dbId, tenantKey, shardId, ownerInstanceId: this.options.instanceId, ownerEpoch: 1n,
-          state: "provisioning", dataReadiness: "unknown", storageUri: `file://${canonicalDatabaseFileSet(this.options.storageRoot, dbId, shardId).databasePath}`,
-          recordVersion: 1n, updatedAt: createdAt,
-        } as PlacementRecord, `${idempotencyKey}:placement`, callOptions);
+        await this.casOperationState(operationCurrent.operationId, "failed", "running", { errorCode: code, completedAt: now() }, callOptions);
+      } catch (operationError) {
+        joined.push(operationError);
       }
-    } else {
-      tenantKey = request.tenantKey ?? parseUuidV7<TenantKey>(uuidV7(), "tenantKey");
-      if (!isTenantKey(tenantKey)) throw new TypeError("tenantKey must be UUIDv7");
-      dbId = request.databaseId ?? databaseId();
-      if (!isGeneratedSqliteDatabaseId(dbId)) throw new TypeError("sqlite-database databaseId must be dbt- plus 32 lowercase hex characters");
-      shardId = computeVirtualShard(tenantId, this.options.virtualShardCount ?? 1024);
-      const operationId = parseUuidV7(uuidV7(), "operationId");
-      const createdAt = now();
-      const tenant = tenantRecordCodec.deserialize(tenantRecordCodec.serialize({
-        tenantId, tenantKey, isolation: "sqlite-database", state: "provisioning", namespaceId, databaseId: dbId, shardId,
-        lifecycleGeneration: 1n, createdAt, updatedAt: createdAt, recordVersion: 1n,
-      } as TenantRecord));
-      const operation: LifecycleOperationRecord = {
-        operationId, idempotencyKey, tenantKey, kind: "provision", state: "running", priorTenantState: undefined,
-        targetTenantState: "active", artifactIds: undefined, checkpoint: undefined, errorCode: undefined,
-        actorRef: request.actorRef, reason: request.reason, approvalRef: undefined, createdAt, updatedAt: createdAt,
-        completedAt: undefined, recordVersion: 1n,
-      } as unknown as LifecycleOperationRecord;
-      tenantCurrent = await this.directory.createTenant(tenant, idempotencyKey, callOptions);
-      operationCurrent = await this.directory.createLifecycleOperation(operation, idempotencyKey, callOptions);
-      placementCurrent = await this.ownership.createPlacement({
-        databaseId: dbId, tenantKey, shardId, ownerInstanceId: this.options.instanceId, ownerEpoch: 1n,
-        state: "provisioning", dataReadiness: "unknown", storageUri: `file://${canonicalDatabaseFileSet(this.options.storageRoot, dbId, shardId).databasePath}`,
-        recordVersion: 1n, updatedAt: createdAt,
-      } as PlacementRecord, `${idempotencyKey}:placement`, callOptions);
-    }
+      const aggregate = joined.length === 1 ? cause : new AggregateError(joined.slice(1), "SQLite provisioning failure evidence could not be fully persisted", { cause });
+      if (cause instanceof TenantDbError) {
+        throw new TenantDbError(code, { op, backend: "sqlite", isolation: "sqlite-database", retryable: cause.retryable, message: cause.message, cause: aggregate });
+      }
+      throw new TenantDbError("PROVISIONING_FAILED", { op, backend: "sqlite", isolation: "sqlite-database", retryable: true, message: "SQLite tenant provisioning failed", cause: aggregate });
+    };
+
     try {
-      const paths = canonicalDatabaseFileSet(this.options.storageRoot, dbId, shardId);
       const stagingPaths = stagingDatabaseFileSet(this.options.storageRoot, "provision", operationCurrent.operationId, dbId);
-      const { existsSync } = await import("node:fs");
-      if (existsSync(paths.databasePath) && existsSync(stagingPaths.databasePath)) {
+      if (existsSync(stagingPaths.databasePath) || existsSync(stagingPaths.walPath) || existsSync(stagingPaths.shmPath)) {
         quarantineFileSet(this.options.storageRoot, dbId, stagingPaths);
       }
-      const alreadyPublished = existsSync(paths.databasePath) && !existsSync(stagingPaths.databasePath);
-      let schemaFingerprint: string | undefined;
-      const targetVersion = request.targetSchemaVersion ?? 0n;
-      const minimumVersion = request.minimumToleratedSchemaVersion ?? 0n;
-      if (!alreadyPublished) {
+      if (!existsSync(paths.databasePath)) {
         prepareCanonicalFileSet(stagingPaths, this.options.storageRoot);
-        const schemaUnitId = `sqlite-db/${dbId}`;
         await this.openHandle(dbId, stagingPaths, shardId, {
-          ownerEpoch: 1n,
+          ownerEpoch: placementCurrent.ownerEpoch,
           initializeMetadata: {
             namespaceId,
             expectation: { tenantKey, shardId, databaseId: dbId, isolation: "sqlite-database", lifecycleGeneration: tenantCurrent.lifecycleGeneration },
             schemaUnitId, targetSchemaVersion: targetVersion, minimumToleratedSchemaVersion: minimumVersion, createdAtUnixMs: BigInt(Date.now()),
           },
         });
-        if (request.desiredSchemaSql !== undefined) {
-          const reconciliation = await this.reconcileDatabase(dbId, {
-            desiredSql: request.desiredSchemaSql, targetSchemaVersion: targetVersion, minimumToleratedSchemaVersion: minimumVersion,
-            ...(request.expectedSchemaFingerprint === undefined ? {} : { expectedFingerprint: request.expectedSchemaFingerprint }),
-          }, callOptions);
-          schemaFingerprint = reconciliation.schemaState?.schemaFingerprint ?? reconciliation.desiredFingerprint;
-        }
         const close = await this.handles.evict(dbId, "provision-publish", 5000, callOptions);
         if (!close.closeVerified) throw new TenantDbError("PROVISIONING_FAILED", { op, backend: "sqlite", retryable: true, message: "staged SQLite database close could not be verified before publication" });
-        publishStagedFileSet(this.options.storageRoot, stagingPaths, paths);
-        const directoryWithSchemaUnits = this.directory as TenantDirectory & { putSchemaUnit?: (record: unknown, options?: CallOptions) => Promise<unknown> };
-        if (directoryWithSchemaUnits.putSchemaUnit !== undefined) {
-          await directoryWithSchemaUnits.putSchemaUnit({
-            schemaUnitId, engine: "sqlite", scope: "sqlite-database", databaseId: dbId, tenantKey,
-            targetSchemaVersion: targetVersion, ...(request.desiredSchemaSql === undefined ? {} : { appliedSchemaVersion: targetVersion }),
-            minimumToleratedSchemaVersion: minimumVersion, ...(schemaFingerprint === undefined ? {} : { schemaFingerprint }),
-            state: request.desiredSchemaSql === undefined ? "pending" : "current", attempts: 0, updatedAt: now(), recordVersion: 1n,
-          }, callOptions);
+        try {
+          publishStagedFileSet(this.options.storageRoot, stagingPaths, paths);
+        } catch (publishError) {
+          if (!existsSync(paths.databasePath)) throw publishError;
         }
       }
-      // Reopen the published canonical file and validate exact tenant identity before
-      // activation. Keeping this verified handle open also makes the freshly provisioned
-      // tenant immediately servable through the normal singleflight path.
+
       await this.openHandle(dbId, paths, shardId, {
-        ownerEpoch: 1n,
+        ownerEpoch: placementCurrent.ownerEpoch,
         validateMetadata: {
           tenantKey, shardId, databaseId: dbId, isolation: "sqlite-database", lifecycleGeneration: tenantCurrent.lifecycleGeneration,
         },
       });
-      if (placementCurrent.state === "provisioning") {
-        placementCurrent = await this.ownership.compareAndSwapPlacement(dbId, placementCurrent.recordVersion, {
-          kind: "state-transition", expectedState: "provisioning", targetState: "activating", actorRef: request.actorRef, reason: request.reason,
+      let schemaFingerprint: string | undefined;
+      if (request.desiredSchemaSql !== undefined) {
+        const reconciliation = await this.reconcileDatabase(dbId, {
+          desiredSql: request.desiredSchemaSql, targetSchemaVersion: targetVersion, minimumToleratedSchemaVersion: minimumVersion,
+          ...(request.expectedSchemaFingerprint === undefined ? {} : { expectedFingerprint: request.expectedSchemaFingerprint }),
         }, callOptions);
+        schemaFingerprint = reconciliation.schemaState?.schemaFingerprint ?? reconciliation.desiredFingerprint;
+        await this.repairProvisionSchemaUnit(schemaUnitId, dbId, tenantKey, targetVersion, minimumVersion, schemaFingerprint, callOptions);
+      }
+
+      if (placementCurrent.state === "failed") {
+        placementCurrent = await this.casPlacementState(dbId, "provisioning", "failed", {}, validatePlacement, callOptions);
+      }
+      if (placementCurrent.state === "provisioning") {
+        placementCurrent = await this.casPlacementState(dbId, "activating", "provisioning", {}, validatePlacement, callOptions);
+      }
+      if (placementCurrent.state !== "activating" && placementCurrent.state !== "active") {
+        throw new TenantDbError("LIFECYCLE_OPERATION_CONFLICT", { op, backend: "sqlite", retryable: false, message: "placement state is not recoverable for provisioning" });
       }
       if (placementCurrent.state === "activating") {
-        placementCurrent = await this.ownership.compareAndSwapPlacement(dbId, placementCurrent.recordVersion, {
-          kind: "state-transition", expectedState: "activating", targetState: "active", patch: { dataReadiness: "local-ready" }, actorRef: request.actorRef, reason: request.reason,
-        }, callOptions);
+        placementCurrent = await this.casPlacementState(dbId, "active", "activating", { dataReadiness: "local-ready" }, validatePlacement, callOptions);
       }
-      if (tenantCurrent.state === "provisioning") {
-        tenantCurrent = await this.directory.compareAndSwapTenant(tenantKey, tenantCurrent.recordVersion, {
-          kind: "state-transition", expectedState: "provisioning", targetState: "active", actorRef: request.actorRef, reason: request.reason,
-        }, callOptions);
+      const reloadedTenant = await this.directory.getTenantByKey(tenantKey, callOptions);
+      if (reloadedTenant.state === "provisioning") {
+        tenantCurrent = await this.casTenantActive(tenantKey, reloadedTenant, request.actorRef, request.reason, callOptions);
+      } else if (reloadedTenant.state === "active") {
+        tenantCurrent = reloadedTenant;
+      } else {
+        throw new TenantDbError("TENANT_STATE_CONFLICT", { op, backend: "sqlite", retryable: false, message: "tenant state is not recoverable for activation" });
       }
-      if (operationCurrent.state === "running") {
-        operationCurrent = await this.directory.compareAndSwapLifecycleOperation(operationCurrent.operationId, operationCurrent.recordVersion, {
-          kind: "terminal", expectedState: "running", targetState: "completed", patch: { completedAt: now() }, actorRef: request.actorRef, reason: request.reason,
-        }, callOptions);
-      }
-      return { tenant: tenantCurrent, operation: operationCurrent, placement: placementCurrent, databaseId: dbId };
+      operationCurrent = await this.casOperationState(operationCurrent.operationId, "completed", "running", { completedAt: now() }, callOptions);
+      const finalPlacement = await this.ownership.resolvePlacement(dbId, callOptions);
+      validatePlacement(finalPlacement);
+      return { tenant: tenantCurrent, operation: operationCurrent, placement: finalPlacement, databaseId: dbId };
     } catch (error) {
-      const code = error instanceof TenantDbError ? error.code : "PROVISIONING_FAILED";
-      try {
-        await this.directory.compareAndSwapLifecycleOperation(operationCurrent.operationId, operationCurrent.recordVersion, {
-          kind: "terminal", targetState: "failed", patch: { errorCode: code, completedAt: now() }, actorRef: request.actorRef, reason: request.reason,
-        });
-      } catch { /* preserve provisioning cause */ }
-      if (error instanceof TenantDbError) throw error;
-      throw new TenantDbError("PROVISIONING_FAILED", { op, backend: "sqlite", isolation: "sqlite-database", retryable: true, message: "SQLite tenant provisioning failed", cause: error });
+      return await fail(error);
     }
+  }
+
+  private async putSchemaUnit(record: SchemaUnitRecord, callOptions?: CallOptions): Promise<void> {
+    const directory = this.directory as TenantDirectory & { putSchemaUnit(record: SchemaUnitRecord, options?: CallOptions): Promise<SchemaUnitRecord> };
+    await directory.putSchemaUnit(record, callOptions);
+  }
+
+  private async ensureProvisionSchemaUnit(schemaUnitId: SchemaUnitRecord["schemaUnitId"], dbId: DatabaseId, tenantKey: TenantKey, targetVersion: bigint, minimumVersion: bigint, callOptions?: CallOptions): Promise<void> {
+    const existingPage = await this.directory.listSchemaUnits({ schemaUnitId }, { limit: 1 }, callOptions);
+    const existing = existingPage.items[0];
+    if (existing === undefined) {
+      await this.putSchemaUnit({
+        schemaUnitId, engine: "sqlite", scope: "sqlite-database", databaseId: dbId, tenantKey,
+        targetSchemaVersion: targetVersion, minimumToleratedSchemaVersion: minimumVersion,
+        state: "pending", attempts: 0, updatedAt: now(), recordVersion: 1n,
+      } as SchemaUnitRecord, callOptions);
+      return;
+    }
+    if (existing.engine !== "sqlite" || existing.scope !== "sqlite-database" || existing.databaseId !== dbId || existing.tenantKey !== tenantKey
+        || existing.targetSchemaVersion !== targetVersion || existing.minimumToleratedSchemaVersion !== minimumVersion) {
+      throw new TenantDbError("LIFECYCLE_OPERATION_CONFLICT", { op: "sqlite.provisionTenant.schemaUnit", backend: "sqlite", retryable: false, message: "schema unit evidence does not match the provision request" });
+    }
+  }
+
+  private async repairProvisionSchemaUnit(schemaUnitId: SchemaUnitRecord["schemaUnitId"], dbId: DatabaseId, tenantKey: TenantKey, targetVersion: bigint, minimumVersion: bigint, schemaFingerprint: string | undefined, callOptions?: CallOptions): Promise<void> {
+    const current = await this.directory.getSchemaUnit(schemaUnitId, callOptions);
+    if (current.state === "current" && current.appliedSchemaVersion === targetVersion
+        && (schemaFingerprint === undefined || current.schemaFingerprint === schemaFingerprint)) return;
+    await this.putSchemaUnit({
+      ...current,
+      databaseId: dbId,
+      tenantKey,
+      targetSchemaVersion: targetVersion,
+      appliedSchemaVersion: targetVersion,
+      minimumToleratedSchemaVersion: minimumVersion,
+      ...(schemaFingerprint === undefined ? {} : { schemaFingerprint: parseSchemaFingerprint(schemaFingerprint) }),
+      state: "current",
+      updatedAt: now(),
+    } as SchemaUnitRecord, callOptions);
+  }
+
+  private async ensureProvisionPlacement(dbId: DatabaseId, tenantKey: TenantKey, shardId: VirtualShardId, databasePath: string, idempotencyKey: string, validate: (placement: PlacementRecord) => void, callOptions?: CallOptions): Promise<PlacementRecord> {
+    try {
+      const existing = await this.ownership.getPlacement(dbId, callOptions);
+      validate(existing);
+      if (!["provisioning", "activating", "active", "failed"].includes(existing.state)) {
+        throw new TenantDbError("LIFECYCLE_OPERATION_CONFLICT", { op: "sqlite.provisionTenant.placement", backend: "sqlite", retryable: false, message: "placement state conflicts with provisioning recovery" });
+      }
+      return existing;
+    } catch (error) {
+      if (!(error instanceof TenantDbError) || error.code !== "OWNER_NOT_FOUND") throw error;
+    }
+    const created = await this.ownership.createPlacement({
+      databaseId: dbId, tenantKey, shardId, ownerInstanceId: this.options.instanceId, ownerEpoch: 1n,
+      state: "provisioning", dataReadiness: "unknown", storageUri: `file://${databasePath}`,
+      recordVersion: 1n, updatedAt: now(),
+    } as PlacementRecord, idempotencyKey, callOptions);
+    validate(created);
+    return created;
+  }
+
+  private async casPlacementState(dbId: DatabaseId, targetState: PlacementRecord["state"], expectedState: PlacementRecord["state"] | "", patch: Record<string, unknown>, validate: (placement: PlacementRecord) => void, callOptions?: CallOptions): Promise<PlacementRecord> {
+    const current = await this.ownership.getPlacement(dbId, callOptions);
+    validate(current);
+    if (current.state === targetState) return current;
+    if (expectedState !== "" && current.state !== expectedState) {
+      throw new TenantDbError("LIFECYCLE_OPERATION_CONFLICT", { op: "sqlite.provisionTenant.placementCas", backend: "sqlite", retryable: false, message: "placement state does not match provisioning transition expectation", recordVersion: current.recordVersion });
+    }
+    try {
+      const updated = await this.ownership.compareAndSwapPlacement(dbId, current.recordVersion, {
+        kind: "state-transition", ...(expectedState === "" ? {} : { expectedState }), targetState, patch: patch as never, actorRef: "embedded-control-plane", reason: "provision-recovery",
+      }, callOptions);
+      validate(updated);
+      return updated;
+    } catch (error) {
+      const reloaded = await this.ownership.getPlacement(dbId, callOptions).catch(() => undefined);
+      if (reloaded !== undefined && reloaded.state === targetState) {
+        validate(reloaded);
+        return reloaded;
+      }
+      throw error;
+    }
+  }
+
+  private async casTenantActive(tenantKey: TenantKey, current: TenantRecord, actorRef: string, reason: string, callOptions?: CallOptions): Promise<TenantRecord> {
+    try {
+      return await this.directory.compareAndSwapTenant(tenantKey, current.recordVersion, {
+        kind: "state-transition", expectedState: "provisioning", targetState: "active", actorRef, reason,
+      }, callOptions);
+    } catch (error) {
+      const reloaded = await this.directory.getTenantByKey(tenantKey, callOptions).catch(() => undefined);
+      if (reloaded !== undefined && reloaded.state === "active" && reloaded.lifecycleGeneration === current.lifecycleGeneration && reloaded.databaseId === current.databaseId) return reloaded;
+      throw error;
+    }
+  }
+
+  private async casOperationState(operationId: string, targetState: LifecycleOperationRecord["state"], expectedState: LifecycleOperationRecord["state"], patch: Record<string, unknown>, callOptions?: CallOptions): Promise<LifecycleOperationRecord> {
+    const current = await this.directory.getLifecycleOperation(operationId, callOptions);
+    if (current.state === targetState) return current;
+    if (current.state !== expectedState) {
+      throw new TenantDbError("LIFECYCLE_OPERATION_CONFLICT", { op: "sqlite.provisionTenant.operationCas", backend: "sqlite", retryable: false, message: "lifecycle operation state does not match transition expectation", recordVersion: current.recordVersion });
+    }
+    try {
+      return await this.directory.compareAndSwapLifecycleOperation(operationId, current.recordVersion, {
+        kind: "terminal", expectedState, targetState, patch: patch as never, actorRef: "embedded-control-plane", reason: "provision-recovery",
+      }, callOptions);
+    } catch (error) {
+      const reloaded = await this.directory.getLifecycleOperation(operationId, callOptions).catch(() => undefined);
+      if (reloaded !== undefined && reloaded.state === targetState && reloaded.kind === current.kind && reloaded.tenantKey === current.tenantKey && reloaded.idempotencyKey === current.idempotencyKey) return reloaded;
+      throw error;
+    }
+  }
+
+  private async validatedProvisionResult(tenantKey: TenantKey, operationId: string, dbId: DatabaseId, shardId: VirtualShardId, lifecycleGeneration: bigint, validatePlacement: (placement: PlacementRecord) => void, callOptions?: CallOptions): Promise<ProvisionSqliteTenantResult> {
+    const tenant = await this.directory.getTenantByKey(tenantKey, callOptions);
+    const operation = await this.directory.getLifecycleOperation(operationId, callOptions);
+    const placement = await this.ownership.resolvePlacement(dbId, callOptions);
+    validatePlacement(placement);
+    if (tenant.state !== "active" || placement.state !== "active" || operation.state !== "completed") {
+      throw new TenantDbError("LIFECYCLE_OPERATION_CONFLICT", { op: "sqlite.provisionTenant.recovery", backend: "sqlite", retryable: false, message: "completed provision evidence is not in the expected terminal state" });
+    }
+    const paths = canonicalDatabaseFileSet(this.options.storageRoot, dbId, shardId);
+    assertCanonicalExistingFileSet(paths, this.options.storageRoot);
+    await this.openHandle(dbId, paths, shardId, {
+      ownerEpoch: placement.ownerEpoch,
+      validateMetadata: { tenantKey, shardId, databaseId: dbId, isolation: "sqlite-database", lifecycleGeneration },
+    });
+    return { tenant, operation, placement, databaseId: dbId };
   }
 
   async withTenant<T>(tenantId: TenantId, callback: (database: TenantDatabase) => T | Promise<T>, callOptions?: CallOptions): Promise<T> {
@@ -390,8 +529,8 @@ export class SqliteTenantRuntime implements TenantDbRuntime {
         kind: "reconcile", databaseId, generation, desiredSql: input.desiredSql, targetSchemaVersion: input.targetSchemaVersion,
         minimumToleratedSchemaVersion: input.minimumToleratedSchemaVersion ?? 0n, schemaUnitId: `sqlite-db/${databaseId}`,
         ...(input.expectedFingerprint === undefined ? {} : { expectedFingerprint: parseSchemaFingerprint(input.expectedFingerprint) }),
-        ignoredObjectPrefixes: input.ignoredObjectPrefixes ?? ["_tenant_db_", ...ownedPrefixes],
-        ignoredObjectNames: input.ignoredObjectNames ?? [...ownedNames], lockTimeoutMs: input.lockTimeoutMs ?? 5000,
+        ignoredObjectPrefixes: [...new Set(["_tenant_db_", ...ownedPrefixes, ...(input.ignoredObjectPrefixes ?? [])])],
+        ignoredObjectNames: [...new Set([...ownedNames, ...(input.ignoredObjectNames ?? [])])], lockTimeoutMs: input.lockTimeoutMs ?? 5000,
         verifyOnly: input.verifyOnly === true, updateSchemaState: input.verifyOnly !== true,
       }, callOptions);
       return result;
@@ -492,8 +631,25 @@ class SqliteTenantDatabaseImpl implements TenantDatabase {
   execute(sql: string, params?: SqlBindParameters, options?: CallOptions): Promise<ExecuteResult> {
     return this.transaction((tx) => tx.execute(sql, params, options), undefined, options);
   }
-  query<T = Record<string, unknown>>(sql: string, params?: SqlBindParameters, options?: CallOptions): Promise<readonly T[]> {
-    return this.transaction((tx) => tx.query<T>(sql, params, options), { readOnly: true }, options);
+  async query<T = Record<string, unknown>>(sql: string, params?: SqlBindParameters, options?: CallOptions): Promise<readonly T[]> {
+    const op = "sqlite.query";
+    assertOperationCanStart(options, op);
+    assertRuntimeSql(sql, op);
+    const mutex = this.runtime.mutexFor(this.databaseId);
+    const releaseMutex = await mutex.acquire();
+    let lease: SqliteLease | undefined;
+    try {
+      const generation = this.runtime.handles.generation(this.databaseId);
+      if (generation === undefined) throw new TenantDbError("DATABASE_CLOSED", { op, backend: "sqlite", retryable: false, message: "database handle is closed" });
+      lease = this.runtime.handles.acquire(this.databaseId, "operation", op, generation);
+      return await runtimeInvoke(this.runtime, { kind: "query-readonly", databaseId: this.databaseId, generation, sql, ...(params === undefined ? {} : { params }) }, options) as readonly T[];
+    } catch (error) {
+      releaseMutex();
+      throw error;
+    } finally {
+      lease?.release();
+      releaseMutex();
+    }
   }
   stream<T = Record<string, unknown>>(sql: string, params?: SqlBindParameters, options?: CallOptions): AsyncIterable<T> {
     return sqliteRowsStream<T>(this.runtime, this.databaseId, sql, params, options);

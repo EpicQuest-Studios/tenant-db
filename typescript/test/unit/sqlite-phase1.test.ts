@@ -274,9 +274,9 @@ test("worker forced close is wall-clock bounded while a long SQLite operation is
     const result = await provision(f.standalone);
     let operationError: unknown;
     const operation = f.standalone.runtime.withTenant(tid("acme"), async (db) => {
-      await db.query("WITH RECURSIVE cnt(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM cnt WHERE x < 2000000000) SELECT count(*) AS c FROM cnt");
+      await db.query("WITH RECURSIVE cnt(x) AS (SELECT 0 UNION ALL SELECT x+1+_tenant_db_scheduling_checkpoint() FROM cnt WHERE x < 2000000000) SELECT count(*) AS c FROM cnt");
     }).catch((error) => { operationError = error; });
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await (f.standalone.runtime.backend as unknown as { waitForOperationStart(databaseId: string): Promise<void> }).waitForOperationStart(result.databaseId);
     assert.equal(f.standalone.runtime.backend.queueMetrics().running, 1);
     const started = performance.now();
     const close = await f.standalone.runtime.handles.fence(result.databaseId, "bounded-close-test", 50, true);
@@ -287,6 +287,68 @@ test("worker forced close is wall-clock bounded while a long SQLite operation is
     assert.equal(operationError instanceof TenantDbError, true);
     assert.equal(["CANCELLED", "DATABASE_CLOSED", "OWNER_FENCED"].includes((operationError as TenantDbError).code), true);
   } finally { await f.cleanup(); }
+});
+
+
+test("sqlite provisioning retries a failed operation idempotently and repairs schema-unit evidence", async () => {
+  const f = fixture({ executionMode: "direct" });
+  try {
+    const request = {
+      tenantId: tid("recoverable"), actorRef: "test", reason: "recovery test", targetSchemaVersion: 1n,
+      desiredSchemaSql: "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT);",
+    };
+    const runtime = f.standalone.runtime as unknown as {
+      provisionTenant: typeof f.standalone.runtime.provisionTenant;
+      reconcileDatabase: typeof f.standalone.runtime.reconcileDatabase;
+    };
+    const originalReconcile = f.standalone.runtime.reconcileDatabase.bind(f.standalone.runtime);
+    let injectFailure = true;
+    runtime.reconcileDatabase = async (databaseId, input, callOptions) => {
+      if (injectFailure) {
+        injectFailure = false;
+        throw new TenantDbError("MIGRATION_FAILED", { op: "test.injectedReconcile", backend: "sqlite", retryable: true, message: "injected reconciliation failure" });
+      }
+      return originalReconcile(databaseId, input, callOptions);
+    };
+    await assert.rejects(f.standalone.runtime.provisionTenant(request, "recoverable-provision"), (error: unknown) => error instanceof TenantDbError && error.code === "MIGRATION_FAILED");
+    const recovered = await f.standalone.runtime.provisionTenant(request, "recoverable-provision");
+    assert.equal(recovered.tenant.state, "active");
+    assert.equal(recovered.operation.state, "completed");
+    const schemaUnit = await f.standalone.tenantDirectory.getSchemaUnit(`sqlite-db/${recovered.databaseId}`);
+    assert.equal(schemaUnit.state, "current");
+    assert.equal(schemaUnit.appliedSchemaVersion, 1n);
+    const replay = await f.standalone.runtime.provisionTenant(request, "recoverable-provision");
+    assert.equal(replay.operation.operationId, recovered.operation.operationId);
+    assert.equal(replay.databaseId, recovered.databaseId);
+  } finally { await f.cleanup(); }
+});
+
+test("standalone embedded registry durably replays idempotency entries across restart", async () => {
+  const f = fixture({ executionMode: "direct" });
+  try {
+    const first = await provision(f.standalone);
+    await f.standalone.runtime.close();
+
+    const DatabaseSync = (await import("node:sqlite")).DatabaseSync;
+    const registry = new DatabaseSync(path.join(f.storageRoot, "controlplane", "registry.db"));
+    try {
+      const row = registry.prepare("SELECT count(*) AS n FROM _tenant_registry_idempotency").get() as {n:bigint|number};
+      assert.equal(Number(row.n) >= 3, true);
+      const tenantRow = registry.prepare("SELECT scope,record_table FROM _tenant_registry_idempotency WHERE record_table='tenant_records'").get() as {scope:string;record_table:string};
+      assert.equal(tenantRow.scope, "provision:acme");
+    } finally { registry.close(); }
+
+    const restarted = createStandaloneSqliteRuntime({ storageRoot: f.storageRoot, instanceId: "test-instance" as InstanceId, executionMode: "direct" });
+    try {
+      const replay = await provision(restarted);
+      assert.equal(replay.databaseId, first.databaseId);
+      assert.equal(replay.operation.operationId, first.operation.operationId);
+    } finally {
+      await restarted.runtime.close().catch(() => undefined);
+    }
+  } finally {
+    rmSync(f.storageRoot, { recursive: true, force: true });
+  }
 });
 
 test("standalone embedded registry is durable across restart and uses canonical cross-language schema tables", async () => {

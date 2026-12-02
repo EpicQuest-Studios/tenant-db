@@ -191,6 +191,14 @@ function filterAndPage<T extends Record<string, unknown>>(
   };
 }
 
+export interface EmbeddedRegistryIdempotencyEntry {
+  readonly scope: string;
+  readonly idempotencyKey: string;
+  readonly recordTable: string;
+  readonly recordKey: string;
+  readonly createdAtUnixMs: number;
+}
+
 export interface EmbeddedOwnershipStoreSeed {
   readonly namespaces?: readonly PlacementNamespace[];
   readonly shardAssignments?: readonly ShardAssignment[];
@@ -199,6 +207,7 @@ export interface EmbeddedOwnershipStoreSeed {
   readonly movements?: readonly MovementRecord[];
   readonly redistributionPlans?: readonly RedistributionPlan[];
   readonly shardMovementBatches?: readonly ShardMovementBatch[];
+  readonly idempotency?: readonly EmbeddedRegistryIdempotencyEntry[];
 }
 
 /**
@@ -216,7 +225,7 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
   private readonly movements = new Map<string, MovementRecord>();
   private readonly redistributionPlans = new Map<string, RedistributionPlan>();
   private readonly shardMovementBatches = new Map<string, ShardMovementBatch>();
-  private readonly idempotency = new Map<string, string>();
+  private readonly idempotency = new Map<string, EmbeddedRegistryIdempotencyEntry>();
 
   constructor(seed: EmbeddedOwnershipStoreSeed = {}) {
     for (const record of seed.namespaces ?? []) {
@@ -240,6 +249,7 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
     for (const record of seed.shardMovementBatches ?? []) {
       this.shardMovementBatches.set(record.batchId, cloneWithCodec(shardMovementBatchCodec, record));
     }
+    for (const entry of seed.idempotency ?? []) this.idempotency.set(idempotencyMapKey(entry.scope, entry.idempotencyKey), { ...entry });
   }
 
   snapshot(): EmbeddedOwnershipStoreSeed {
@@ -251,6 +261,7 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
       movements: [...this.movements.values()].map((record) => cloneWithCodec(movementRecordCodec, record)),
       redistributionPlans: [...this.redistributionPlans.values()].map((record) => cloneWithCodec(redistributionPlanCodec, record)),
       shardMovementBatches: [...this.shardMovementBatches.values()].map((record) => cloneWithCodec(shardMovementBatchCodec, record)),
+      idempotency: [...this.idempotency.values()].map((entry) => ({ ...entry })).sort((left, right) => `${left.scope}\0${left.idempotencyKey}`.localeCompare(`${right.scope}\0${right.idempotencyKey}`)),
     };
   }
 
@@ -264,13 +275,13 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
   async createPlacementNamespace(record: PlacementNamespace, idempotencyKey: string, options?: CallOptions): Promise<PlacementNamespace> {
     assertOperationCanStart(options, "EmbeddedOwnershipStore.createPlacementNamespace");
     const validated = cloneWithCodec(placementNamespaceCodec, record);
-    return this.createIdempotent("namespace", idempotencyKey, validated.namespaceId, () => {
+    return this.createIdempotent(`placement-namespace:${validated.namespaceId}`, idempotencyKey, "placement_namespaces", validated.namespaceId, () => {
       if (this.namespaces.has(validated.namespaceId)) {
         throw registryConflict("EmbeddedOwnershipStore.createPlacementNamespace", "placement namespace already exists", validated.recordVersion);
       }
       this.namespaces.set(validated.namespaceId, validated);
       return validated;
-    }, () => this.namespaces.get(validated.namespaceId));
+    }, (key) => this.namespaces.get(key));
   }
 
   async getShardAssignment(namespaceId: string, shardId: VirtualShardId, options?: CallOptions): Promise<ShardAssignment> {
@@ -284,13 +295,13 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
     assertOperationCanStart(options, "EmbeddedOwnershipStore.initializeShardAssignment");
     const validated = cloneWithCodec(shardAssignmentCodec, record);
     const key = assignmentKey(validated.namespaceId, validated.shardId);
-    return this.createIdempotent("shard-assignment", idempotencyKey, key, () => {
+    return this.createIdempotent(`shard-assignment:${validated.namespaceId}`, idempotencyKey, "shard_assignments", key, () => {
       if (this.shardAssignments.has(key)) {
         throw registryConflict("EmbeddedOwnershipStore.initializeShardAssignment", "shard assignment already exists", validated.recordVersion);
       }
       this.shardAssignments.set(key, validated);
       return validated;
-    }, () => this.shardAssignments.get(key));
+    }, (storedKey) => this.shardAssignments.get(storedKey));
   }
 
   async compareAndSwapShardAssignment(namespaceId: string, shardId: VirtualShardId, expectedRecordVersion: bigint, transition: StoreTransition, options?: CallOptions): Promise<ShardAssignment> {
@@ -315,13 +326,13 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
     assertOperationCanStart(options, "EmbeddedOwnershipStore.createPhysicalShard");
     const validated = cloneWithCodec(physicalShardRecordCodec, record);
     const key = physicalKey(validated.namespaceId, validated.physicalShardIndex);
-    return this.createIdempotent("physical-shard", idempotencyKey, key, () => {
+    return this.createIdempotent(`physical-shard:${validated.namespaceId}`, idempotencyKey, "physical_shards", key, () => {
       if (this.physicalShards.has(key)) {
         throw registryConflict("EmbeddedOwnershipStore.createPhysicalShard", "physical shard already exists", validated.recordVersion);
       }
       this.physicalShards.set(key, validated);
       return validated;
-    }, () => this.physicalShards.get(key));
+    }, (storedKey) => this.physicalShards.get(storedKey));
   }
 
   async compareAndSwapPhysicalShard(namespaceId: string, physicalShardIndex: number, expectedRecordVersion: bigint, transition: StoreTransition, options?: CallOptions): Promise<PhysicalShardRecord> {
@@ -345,13 +356,13 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
   async createPlacement(record: PlacementRecord, idempotencyKey: string, options?: CallOptions): Promise<PlacementRecord> {
     assertOperationCanStart(options, "EmbeddedOwnershipStore.createPlacement");
     const validated = cloneWithCodec(placementRecordCodec, record);
-    return this.createIdempotent("placement", idempotencyKey, validated.databaseId, () => {
+    return this.createIdempotent(`placement:${validated.databaseId}`, idempotencyKey, "placements", validated.databaseId, () => {
       if (this.placements.has(validated.databaseId)) {
         throw registryConflict("EmbeddedOwnershipStore.createPlacement", "placement already exists", validated.recordVersion);
       }
       this.placements.set(validated.databaseId, validated);
       return validated;
-    }, () => this.placements.get(validated.databaseId));
+    }, (key) => this.placements.get(key as typeof validated.databaseId));
   }
 
   async compareAndSwapPlacement(databaseId: DatabaseId, expectedRecordVersion: bigint, transition: StoreTransition, options?: CallOptions): Promise<PlacementRecord> {
@@ -371,13 +382,13 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
   async createMovement(record: MovementRecord, idempotencyKey: string, options?: CallOptions): Promise<MovementRecord> {
     assertOperationCanStart(options, "EmbeddedOwnershipStore.createMovement");
     const validated = cloneWithCodec(movementRecordCodec, record);
-    return this.createIdempotent("movement", idempotencyKey, validated.movementId, () => {
+    return this.createIdempotent(`movement:${validated.databaseId}`, idempotencyKey, "movements", validated.movementId, () => {
       if (this.movements.has(validated.movementId)) {
         throw registryConflict("EmbeddedOwnershipStore.createMovement", "movement already exists", validated.recordVersion);
       }
       this.movements.set(validated.movementId, validated);
       return validated;
-    }, () => this.movements.get(validated.movementId));
+    }, (key) => this.movements.get(key));
   }
 
   async getMovement(movementId: string, options?: CallOptions): Promise<MovementRecord> {
@@ -400,13 +411,13 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
   async createRedistributionPlan(record: RedistributionPlan, idempotencyKey: string, options?: CallOptions): Promise<RedistributionPlan> {
     assertOperationCanStart(options, "EmbeddedOwnershipStore.createRedistributionPlan");
     const validated = cloneWithCodec(redistributionPlanCodec, record);
-    return this.createIdempotent("redistribution-plan", idempotencyKey, validated.planId, () => {
+    return this.createIdempotent(`redistribution-plan:${validated.namespaceId}`, idempotencyKey, "redistribution_plans", validated.planId, () => {
       if (this.redistributionPlans.has(validated.planId)) {
         throw registryConflict("EmbeddedOwnershipStore.createRedistributionPlan", "redistribution plan already exists", validated.recordVersion);
       }
       this.redistributionPlans.set(validated.planId, validated);
       return validated;
-    }, () => this.redistributionPlans.get(validated.planId));
+    }, (key) => this.redistributionPlans.get(key));
   }
 
   async getRedistributionPlan(planId: string, options?: CallOptions): Promise<RedistributionPlan> {
@@ -429,13 +440,13 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
   async createShardMovementBatch(record: ShardMovementBatch, idempotencyKey: string, options?: CallOptions): Promise<ShardMovementBatch> {
     assertOperationCanStart(options, "EmbeddedOwnershipStore.createShardMovementBatch");
     const validated = cloneWithCodec(shardMovementBatchCodec, record);
-    return this.createIdempotent("shard-movement-batch", idempotencyKey, validated.batchId, () => {
+    return this.createIdempotent(`shard-movement-batch:${validated.planId}`, idempotencyKey, "shard_movement_batches", validated.batchId, () => {
       if (this.shardMovementBatches.has(validated.batchId)) {
         throw registryConflict("EmbeddedOwnershipStore.createShardMovementBatch", "shard movement batch already exists", validated.recordVersion);
       }
       this.shardMovementBatches.set(validated.batchId, validated);
       return validated;
-    }, () => this.shardMovementBatches.get(validated.batchId));
+    }, (key) => this.shardMovementBatches.get(key));
   }
 
   async getShardMovementBatch(batchId: string, options?: CallOptions): Promise<ShardMovementBatch> {
@@ -545,18 +556,20 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
     return { batch: nextBatch, assignment: nextAssignment, committedAt };
   }
 
-  private createIdempotent<T>(kind: string, key: string, recordKey: string, create: () => T, lookup: () => T | undefined): T {
-    const idemKey = `${kind}:${key}`;
-    const existingKey = this.idempotency.get(idemKey);
-    if (existingKey !== undefined) {
-      const existing = lookup();
-      if (existing !== undefined && existingKey === recordKey) {
-        return existing;
+  private createIdempotent<T>(scope: string, key: string, recordTable: string, recordKey: string, create: () => T, lookup: (key: string) => T | undefined): T {
+    const idempotencyKey = key.length === 0 ? recordKey : key;
+    const idemKey = idempotencyMapKey(scope, idempotencyKey);
+    const existingEntry = this.idempotency.get(idemKey);
+    if (existingEntry !== undefined) {
+      if (existingEntry.recordTable !== recordTable) {
+        throw registryConflict("EmbeddedOwnershipStore.createIdempotent", "idempotency key resolved to a different ownership record table");
       }
-      throw registryConflict("EmbeddedOwnershipStore.createIdempotent", "idempotency key was reused for a different ownership record");
+      const existing = lookup(existingEntry.recordKey);
+      if (existing !== undefined) return existing;
+      throw registryConflict("EmbeddedOwnershipStore.createIdempotent", "idempotency key resolved to a missing ownership record");
     }
     const created = create();
-    this.idempotency.set(idemKey, recordKey);
+    this.idempotency.set(idemKey, { scope, idempotencyKey, recordTable, recordKey, createdAtUnixMs: Date.now() });
     return created;
   }
 
@@ -585,4 +598,8 @@ function assignmentKey(namespaceId: string, shardId: number): string {
 
 function physicalKey(namespaceId: string, physicalShardIndex: number): string {
   return `${namespaceId}/${physicalShardIndex}`;
+}
+
+function idempotencyMapKey(scope: string, key: string): string {
+  return `${scope}\0${key}`;
 }

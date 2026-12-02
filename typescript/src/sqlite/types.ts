@@ -185,6 +185,12 @@ export interface SqliteQueryRequest extends DatabaseRequestBase {
   readonly params?: SqlBindParameters;
 }
 
+export interface SqliteQueryReadOnlyRequest extends DatabaseRequestBase {
+  readonly kind: "query-readonly";
+  readonly sql: string;
+  readonly params?: SqlBindParameters;
+}
+
 export interface SqliteStreamOpenRequest extends DatabaseRequestBase {
   readonly kind: "stream-open";
   readonly cursorId: string;
@@ -243,6 +249,7 @@ export type SqliteBackendRequest =
   | SqliteExecuteRequest
   | SqliteExecScriptRequest
   | SqliteQueryRequest
+  | SqliteQueryReadOnlyRequest
   | SqliteStreamOpenRequest
   | SqliteStreamNextRequest
   | SqliteStreamCloseRequest

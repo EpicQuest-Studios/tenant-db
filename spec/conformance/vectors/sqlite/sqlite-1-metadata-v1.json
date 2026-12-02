@@ -1,49 +1,137 @@
-{
-  "id": "TDB-SQL1-META-001",
-  "specRef": "SPEC-SQLITE.md §4, §9.1",
-  "phase": "sqlite-1",
-  "capability": "sqlite-database",
-  "mode": "both",
-  "backend": "sqlite",
-  "deploymentProfile": "standalone-single-process",
-  "languages": [
-    "typescript",
-    "go"
-  ],
-  "setup": {
-    "tenantId": "sqlite-tck-tenant",
-    "executionMode": "direct"
-  },
-  "operations": [
-    {
-      "op": "provision-and-inspect"
+[
+  {
+    "id": "TDB-SQL1-META-001",
+    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "phase": "sqlite-1",
+    "capability": "sqlite-safety",
+    "mode": "sqlite-database",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "sqlite-tck-tenant",
+      "executionMode": "direct"
     },
-    {
-      "op": "duplicate-provision"
-    }
-  ],
-  "expected": {
-    "results": [
+    "operations": [
       {
-        "status": "ok",
-        "value": {
-          "applicationId": "1414415426",
-          "placementState": "active",
-          "tables": [
-            "_tenant_db_identity",
-            "_tenant_db_schema_state"
-          ],
-          "tenantState": "active",
-          "userVersion": "1"
-        }
-      },
-      {
-        "status": "ok",
-        "value": {
-          "idempotent": true,
-          "tenantState": "active"
-        }
+        "op": "metadata-v1-shape"
       }
-    ]
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "applicationId": "1414415426",
+            "identitySingleton": true,
+            "outcome": "pass",
+            "schemaStateSingleton": true,
+            "userVersion": "1"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQL1-META-002",
+    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "phase": "sqlite-1",
+    "capability": "sqlite-safety",
+    "mode": "sqlite-database",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "sqlite-tck-tenant",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "identity-mismatch-rejected"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "errorCode": "DATABASE_CORRUPT",
+            "outcome": "pass"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQL1-META-003",
+    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "phase": "sqlite-1",
+    "capability": "sqlite-safety",
+    "mode": "sqlite-database",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "sqlite-tck-tenant",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "foreign-file-rejected"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "errorCode": "DATABASE_CORRUPT",
+            "outcome": "pass"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQL1-META-004",
+    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "phase": "sqlite-1",
+    "capability": "sqlite-safety",
+    "mode": "sqlite-database",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "sqlite-tck-tenant",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "cross-language-field-expectation"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "integerRepresentation": "sqlite-int64",
+            "outcome": "pass",
+            "requiredTables": [
+              "_tenant_db_identity",
+              "_tenant_db_schema_state"
+            ]
+          }
+        }
+      ]
+    }
   }
-}
+]

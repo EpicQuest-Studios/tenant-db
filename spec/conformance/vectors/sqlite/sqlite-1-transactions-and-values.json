@@ -1,63 +1,200 @@
-{
-  "id": "TDB-SQL1-TXN-001",
-  "specRef": "SPEC-SQLITE.md §6, §13",
-  "phase": "sqlite-1",
-  "capability": "sqlite-database",
-  "mode": "both",
-  "backend": "sqlite",
-  "deploymentProfile": "standalone-single-process",
-  "languages": [
-    "typescript",
-    "go"
-  ],
-  "setup": {
-    "tenantId": "sqlite-tck-tenant",
-    "executionMode": "direct"
-  },
-  "operations": [
-    {
-      "op": "provision-and-inspect"
+[
+  {
+    "id": "TDB-SQL1-TX-001",
+    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "phase": "sqlite-1",
+    "capability": "sqlite-safety",
+    "mode": "sqlite-database",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "sqlite-tck-tenant",
+      "executionMode": "direct"
     },
-    {
-      "op": "transactions-and-values"
-    },
-    {
-      "op": "nested-savepoints"
-    }
-  ],
-  "expected": {
-    "results": [
+    "operations": [
       {
-        "status": "ok",
-        "value": {
-          "applicationId": "1414415426",
-          "placementState": "active",
-          "tables": [
-            "_tenant_db_identity",
-            "_tenant_db_schema_state"
-          ],
-          "tenantState": "active",
-          "userVersion": "1"
-        }
-      },
-      {
-        "status": "ok",
-        "value": {
-          "blobHex": "00ff",
-          "largeInteger": "9007199254740991",
-          "rollback": true,
-          "rollbackCount": "0",
-          "unicode": "café"
-        }
-      },
-      {
-        "status": "ok",
-        "value": {
-          "names": [
-            "outer-sp"
-          ]
-        }
+        "op": "rollback-on-callback-error"
       }
-    ]
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "committed": false,
+            "errorPropagates": true,
+            "outcome": "pass",
+            "visibleRows": 0
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQL1-TX-002",
+    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "phase": "sqlite-1",
+    "capability": "sqlite-safety",
+    "mode": "sqlite-database",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "sqlite-tck-tenant",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "nested-savepoint-partial-rollback"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "nestedVisible": false,
+            "outcome": "pass",
+            "outerVisible": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQL1-TX-003",
+    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "phase": "sqlite-1",
+    "capability": "sqlite-safety",
+    "mode": "sqlite-database",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "sqlite-tck-tenant",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "foreign-key-enforced"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "outcome": "pass",
+            "rowCommitted": false,
+            "typedFailure": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQL1-TX-004",
+    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "phase": "sqlite-1",
+    "capability": "sqlite-safety",
+    "mode": "sqlite-database",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "sqlite-tck-tenant",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "explicit-readonly-enforced"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "outcome": "pass",
+            "queryOnlyReset": true,
+            "typedFailure": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQL1-VAL-001",
+    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "phase": "sqlite-1",
+    "capability": "sqlite-safety",
+    "mode": "sqlite-database",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "sqlite-tck-tenant",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "int64-exact-roundtrip"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "exact": true,
+            "outcome": "pass"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQL1-VAL-002",
+    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "phase": "sqlite-1",
+    "capability": "sqlite-safety",
+    "mode": "sqlite-database",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "sqlite-tck-tenant",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "blob-and-unicode-roundtrip"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "byteExact": true,
+            "outcome": "pass",
+            "textExact": true
+          }
+        }
+      ]
+    }
   }
-}
+]

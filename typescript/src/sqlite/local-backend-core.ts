@@ -55,6 +55,8 @@ export class LocalSqliteBackendCore {
         return undefined;
       case "query":
         return state.query(request.sql, request.params);
+      case "query-readonly":
+        return state.queryReadOnly(request.sql, request.params);
       case "stream-open":
         state.streamOpen(request.cursorId, request.sql, request.params);
         return undefined;

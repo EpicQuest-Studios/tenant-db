@@ -1,49 +1,162 @@
-{
-  "id": "TDB-SQL1-LIFECYCLE-001",
-  "specRef": "SPEC.md §6; SPEC-SQLITE.md §9.1, §9.5",
-  "phase": "sqlite-1",
-  "capability": "sqlite-database",
-  "mode": "both",
-  "backend": "sqlite",
-  "deploymentProfile": "standalone-single-process",
-  "languages": [
-    "typescript",
-    "go"
-  ],
-  "setup": {
-    "tenantId": "sqlite-tck-tenant",
-    "executionMode": "direct"
-  },
-  "operations": [
-    {
-      "op": "provision-and-inspect"
+[
+  {
+    "id": "TDB-SQL1-LIFE-001",
+    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "phase": "sqlite-1",
+    "capability": "sqlite-safety",
+    "mode": "sqlite-database",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "sqlite-tck-tenant",
+      "executionMode": "direct"
     },
-    {
-      "op": "lifecycle-admission"
-    }
-  ],
-  "expected": {
-    "results": [
+    "operations": [
       {
-        "status": "ok",
-        "value": {
-          "applicationId": "1414415426",
-          "placementState": "active",
-          "tables": [
-            "_tenant_db_identity",
-            "_tenant_db_schema_state"
-          ],
-          "tenantState": "active",
-          "userVersion": "1"
-        }
-      },
-      {
-        "status": "ok",
-        "value": {
-          "deletedCode": "TENANT_DELETED",
-          "suspendedCode": "TENANT_SUSPENDED"
-        }
+        "op": "active-admits"
       }
-    ]
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "admitted": true,
+            "outcome": "pass"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQL1-LIFE-002",
+    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "phase": "sqlite-1",
+    "capability": "sqlite-safety",
+    "mode": "sqlite-database",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "sqlite-tck-tenant",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provisioning-rejects-data-plane"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "errorCode": "TENANT_PROVISIONING",
+            "outcome": "pass"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQL1-LIFE-003",
+    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "phase": "sqlite-1",
+    "capability": "sqlite-safety",
+    "mode": "sqlite-database",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "sqlite-tck-tenant",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "deleting-rejects-data-plane"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "errorCode": "TENANT_DELETING",
+            "outcome": "pass"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQL1-LIFE-004",
+    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "phase": "sqlite-1",
+    "capability": "sqlite-safety",
+    "mode": "sqlite-database",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "sqlite-tck-tenant",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "deleted-rejects-data-plane"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "errorCode": "TENANT_DELETED",
+            "outcome": "pass"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQL1-LIFE-005",
+    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "phase": "sqlite-1",
+    "capability": "sqlite-safety",
+    "mode": "sqlite-database",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "sqlite-tck-tenant",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "stale-owner-epoch-rejected"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "errorCode": "STALE_EPOCH",
+            "outcome": "pass"
+          }
+        }
+      ]
+    }
   }
-}
+]

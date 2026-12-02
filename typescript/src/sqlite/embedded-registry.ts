@@ -53,6 +53,14 @@ function jsonable(value: unknown): unknown {
   return value;
 }
 
+export interface SqliteRegistryIdempotencyEntry {
+  readonly scope: string;
+  readonly idempotencyKey: string;
+  readonly recordTable: string;
+  readonly recordKey: string;
+  readonly createdAtUnixMs: number;
+}
+
 export class SqliteEmbeddedRegistryPersistence {
   private readonly db: DatabaseSync;
   constructor(readonly registryPath: string) {
@@ -67,6 +75,12 @@ export class SqliteEmbeddedRegistryPersistence {
   readTable(table: string): JsonObject[] {
     return this.db.prepare(`SELECT record_json FROM ${table}`).all().map((row) => JSON.parse((row as {record_json:string}).record_json) as JsonObject);
   }
+  readIdempotency(): SqliteRegistryIdempotencyEntry[] {
+    return this.db.prepare("SELECT scope,idempotency_key,record_table,record_key,created_at_unix_ms FROM _tenant_registry_idempotency ORDER BY scope,idempotency_key").all().map((row) => {
+      const value = row as {scope:string;idempotency_key:string;record_table:string;record_key:string;created_at_unix_ms:number|bigint};
+      return { scope: value.scope, idempotencyKey: value.idempotency_key, recordTable: value.record_table, recordKey: value.record_key, createdAtUnixMs: Number(value.created_at_unix_ms) };
+    });
+  }
   replaceTable(table: string, records: readonly {key:string;record:object}[]): void {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -79,7 +93,7 @@ export class SqliteEmbeddedRegistryPersistence {
       this.db.exec("COMMIT");
     } catch (error) { try { this.db.exec("ROLLBACK"); } catch {} throw error; }
   }
-  replaceAll(groups: Readonly<Record<string, readonly {key:string;record:object}[]>>): void {
+  replaceAll(groups: Readonly<Record<string, readonly {key:string;record:object}[]>>, idempotency: readonly SqliteRegistryIdempotencyEntry[] = []): void {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       for (const [table, records] of Object.entries(groups)) {
@@ -89,6 +103,11 @@ export class SqliteEmbeddedRegistryPersistence {
           const wire = jsonable(row.record) as Record<string,unknown>;
           insert.run(row.key, canonicalJson(wire as JsonObject), Number(BigInt(String(wire.recordVersion ?? "0"))), String(wire.state ?? ""), Date.now());
         }
+      }
+      this.db.prepare("DELETE FROM _tenant_registry_idempotency").run();
+      const insertIdempotency = this.db.prepare("INSERT INTO _tenant_registry_idempotency(scope,idempotency_key,record_table,record_key,created_at_unix_ms) VALUES(?,?,?,?,?)");
+      for (const row of [...idempotency].sort((left, right) => `${left.scope}\0${left.idempotencyKey}`.localeCompare(`${right.scope}\0${right.idempotencyKey}`))) {
+        insertIdempotency.run(row.scope, row.idempotencyKey, row.recordTable, row.recordKey, row.createdAtUnixMs);
       }
       this.db.exec("COMMIT");
     } catch (error) { try { this.db.exec("ROLLBACK"); } catch {} throw error; }

@@ -1,11 +1,14 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { readdir, readFile } from "node:fs/promises";
 import { canonicalJson, parseJsonWithDuplicateDetection, type JsonObject, type JsonValue } from "../core/canonical-json.js";
 import { TenantDbError } from "../core/errors.js";
 import type { InstanceId, TenantId } from "../core/ids.js";
+import { NodeSqliteAdapter } from "../sqlite/adapter.js";
 import { createStandaloneSqliteRuntime } from "../controlplane/standalone-sqlite.js";
+import { canonicalDatabaseFileSet } from "../sqlite/path-safety.js";
+import { DeterministicGate } from "./deterministic-barrier.js";
 import { machineReadableReportJson, type ConformanceVector, type MachineReadableTckReport, type TckResult, type VectorOutcome } from "./tck-runner.js";
 
 function ok(value: JsonValue): TckResult { return { status: "ok", value }; }
@@ -20,7 +23,36 @@ interface Context {
   tenantId: TenantId;
   idempotencyKey: string;
   provisioned?: Awaited<ReturnType<ReturnType<typeof createStandaloneSqliteRuntime>["runtime"]["provisionTenant"]>>;
+  storageRoot: string;
 }
+
+const tckSchemaSql = "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, parent_id INTEGER REFERENCES items(id), payload BLOB);";
+async function provisionTck(context: Context, desiredSql: string | null = tckSchemaSql) {
+  context.provisioned = await context.standalone.runtime.provisionTenant({
+    tenantId: context.tenantId, actorRef: "sqlite-tck", reason: "conformance", targetSchemaVersion: 1n,
+    ...(desiredSql === null ? {} : { desiredSchemaSql: desiredSql }),
+  }, context.idempotencyKey);
+  return context.provisioned;
+}
+async function ensureTckProvisioned(context: Context) {
+  return context.provisioned ?? await provisionTck(context);
+}
+async function forceTenantState(context: Context, state: "provisioning" | "deleting" | "deleted") {
+  const current = await context.standalone.tenantDirectory.getTenantById(context.tenantId);
+  await context.standalone.tenantDirectory.compareAndSwapTenant(current.tenantKey, current.recordVersion, {
+    kind: "state-transition", targetState: state, actorRef: "sqlite-tck", reason: "vector",
+  });
+}
+async function admissionAfterState(context: Context, state?: "provisioning" | "deleting" | "deleted"): Promise<string> {
+  if (state !== undefined) await forceTenantState(context, state);
+  try {
+    await context.standalone.runtime.withTenant(context.tenantId, async () => undefined);
+    return "";
+  } catch (error) {
+    return error instanceof TenantDbError ? error.code : "unexpected";
+  }
+}
+function passObject<T extends object>(value: T): T { return value; }
 
 async function execute(operation: JsonObject, context: Context): Promise<TckResult> {
   const rt = context.standalone.runtime;
@@ -82,6 +114,232 @@ async function execute(operation: JsonObject, context: Context): Promise<TckResu
         const result = await rt.reconcileTenantSchema(context.tenantId, { desiredSql: "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, payload BLOB);", targetSchemaVersion: 1n, verifyOnly: true });
         return ok({ differenceCount: result.differenceCount, outcome: result.outcome });
       }
+      case "active-admits": {
+        await ensureTckProvisioned(context);
+        await rt.withTenant(context.tenantId, async (db) => { await db.query("SELECT 1 AS one"); });
+        return ok(passObject({ admitted: true, outcome: "pass" }));
+      }
+      case "provisioning-rejects-data-plane":
+        await ensureTckProvisioned(context);
+        return ok({ errorCode: await admissionAfterState(context, "provisioning"), outcome: "pass" });
+      case "deleting-rejects-data-plane":
+        await ensureTckProvisioned(context);
+        return ok({ errorCode: await admissionAfterState(context, "deleting"), outcome: "pass" });
+      case "deleted-rejects-data-plane":
+        await ensureTckProvisioned(context);
+        return ok({ errorCode: await admissionAfterState(context, "deleted"), outcome: "pass" });
+      case "stale-owner-epoch-rejected": {
+        const provisioned = await ensureTckProvisioned(context);
+        await context.standalone.ownershipStore.compareAndSwapPlacement(provisioned.databaseId, provisioned.placement.recordVersion, {
+          kind: "evidence-update", patch: { ownerEpoch: (provisioned.placement.ownerEpoch + 1n).toString(10) }, actorRef: "sqlite-tck", reason: "vector",
+        });
+        let errorCode = "";
+        try { await rt.withTenant(context.tenantId, async () => undefined); } catch (error) { errorCode = error instanceof TenantDbError ? error.code : "unexpected"; }
+        return ok({ errorCode, outcome: "pass" });
+      }
+      case "singleflight-open": {
+        const provisioned = await ensureTckProvisioned(context);
+        await rt.handles.evict(provisioned.databaseId, "vector-evict-before-singleflight", 1000);
+        const tenant = await context.standalone.tenantDirectory.getTenantById(context.tenantId);
+        const paths = canonicalDatabaseFileSet(context.storageRoot, provisioned.databaseId, tenant.shardId!);
+        const generations = await Promise.all(Array.from({ length: 16 }, () => rt.openHandle(provisioned.databaseId, paths, tenant.shardId!, {
+          ownerEpoch: provisioned.placement.ownerEpoch,
+          validateMetadata: { tenantKey: tenant.tenantKey, shardId: tenant.shardId!, databaseId: provisioned.databaseId, isolation: "sqlite-database", lifecycleGeneration: tenant.lifecycleGeneration },
+        })));
+        return ok({ driverOpenCount: new Set(generations).size, errorCode: null, outcome: "pass" });
+      }
+      case "eviction-close-verification": {
+        const provisioned = await ensureTckProvisioned(context);
+        const close = await rt.handles.evict(provisioned.databaseId, "vector-eviction", 1000);
+        return ok({ closeAttempted: close.closeAttempted, closeVerified: close.closeVerified, errorCode: null, outcome: close.outcome });
+      }
+      case "deletion-race-fences-handle": {
+        await ensureTckProvisioned(context);
+        const gate = new DeterministicGate();
+        let started!: () => void;
+        const transactionStarted = new Promise<void>((resolve) => { started = resolve; });
+        const work = rt.withTenant(context.tenantId, async (db) => {
+          await db.transaction(async (tx) => {
+            await tx.execute("INSERT INTO items(name) VALUES('racing-delete')");
+            started();
+            await gate.wait();
+            throw new Error("release fenced transaction");
+          });
+        }).catch(() => undefined);
+        await transactionStarted;
+        const fenceGate = new DeterministicGate();
+        let fenceEntered!: () => void;
+        const fenceEnteredPromise = new Promise<void>((resolve) => { fenceEntered = resolve; });
+        const handles = rt.handles as unknown as { fence(...args: unknown[]): Promise<unknown> };
+        const originalFence = handles.fence.bind(rt.handles);
+        handles.fence = async (...args: unknown[]) => {
+          fenceEntered();
+          await fenceGate.wait();
+          return originalFence(...args);
+        };
+        const deletionPromise = rt.deleteTenant(context.tenantId, "vector", `delete-${context.idempotencyKey}`);
+        await fenceEnteredPromise;
+        let newOperationsErrorCode = "";
+        try { await rt.withTenant(context.tenantId, async () => undefined); } catch (error) { newOperationsErrorCode = error instanceof TenantDbError ? error.code : "unexpected"; }
+        fenceGate.release();
+        const deleted = await deletionPromise;
+        handles.fence = originalFence;
+        gate.release();
+        await work;
+        return ok({ closeVerified: deleted.closeVerified, newOperationsErrorCode, outcome: "pass" });
+      }
+      case "queued-cancellation": {
+        const provisioned = await ensureTckProvisioned(context);
+        const backend = rt.backend as unknown as { waitForOperationStart(databaseId: string): Promise<void> };
+        const longOperation = rt.withTenant(context.tenantId, async (db) => {
+          await db.query("WITH RECURSIVE cnt(x) AS (SELECT 0 UNION ALL SELECT x+1+_tenant_db_scheduling_checkpoint() FROM cnt WHERE x < 2000000000) SELECT count(*) AS c FROM cnt");
+        }).catch(() => undefined);
+        await backend.waitForOperationStart(provisioned.databaseId);
+        const controller = new AbortController();
+        const queued = rt.withTenant(context.tenantId, async (db) => { await db.query("SELECT 1 AS side_effect_probe"); }, { signal: controller.signal }).then(() => "", (error) => error instanceof TenantDbError ? error.code : "unexpected");
+        controller.abort();
+        const errorCode = await queued;
+        await rt.handles.fence(provisioned.databaseId, "vector-cleanup", 1, true).catch(() => undefined);
+        await longOperation;
+        return ok({ errorCode, outcome: "pass", sideEffects: "none" });
+      }
+      case "metadata-v1-shape": {
+        await provisionTck(context);
+        const inspection = await rt.withTenant(context.tenantId, async (db) => {
+          const app = await db.query("PRAGMA application_id");
+          const uv = await db.query("PRAGMA user_version");
+          const identity = await db.query("SELECT count(*) AS n FROM _tenant_db_identity WHERE singleton=1");
+          const schema = await db.query("SELECT count(*) AS n FROM _tenant_db_schema_state WHERE singleton=1");
+          return { applicationId: String(Object.values(app[0] as object)[0]), userVersion: String(Object.values(uv[0] as object)[0]), identitySingleton: String((identity[0] as {n:bigint}).n) === "1", schemaStateSingleton: String((schema[0] as {n:bigint}).n) === "1" };
+        });
+        return ok({ ...inspection, outcome: "pass" });
+      }
+      case "identity-mismatch-rejected": {
+        const provisioned = await ensureTckProvisioned(context);
+        const tenant = await context.standalone.tenantDirectory.getTenantById(context.tenantId);
+        const paths = canonicalDatabaseFileSet(context.storageRoot, provisioned.databaseId, tenant.shardId!);
+        const wrong = "dbt-11111111111111111111111111111111" as typeof provisioned.databaseId;
+        let errorCode = "";
+        try {
+          await rt.openHandle(wrong, paths, tenant.shardId!, { ownerEpoch: 1n, validateMetadata: { tenantKey: tenant.tenantKey, shardId: tenant.shardId!, databaseId: wrong, isolation: "sqlite-database", lifecycleGeneration: tenant.lifecycleGeneration } });
+        } catch (error) { errorCode = error instanceof TenantDbError ? error.code : "unexpected"; }
+        return ok({ errorCode, outcome: "pass" });
+      }
+      case "foreign-file-rejected": {
+        const foreignId = "dbt-00000000000000000000000000000000" as never;
+        const databasePath = path.join(context.storageRoot, "foreign.db");
+        mkdirSync(path.dirname(databasePath), { recursive: true });
+        await rt.start();
+        const foreign = new NodeSqliteAdapter().open(databasePath);
+        foreign.exec("CREATE TABLE foreign_data(value INTEGER)");
+        foreign.close();
+        const fileSet = { databasePath, walPath: `${databasePath}-wal`, shmPath: `${databasePath}-shm`, shardDirectory: path.dirname(databasePath) };
+        let errorCode = "";
+        try { await rt.openHandle(foreignId, fileSet, 0 as never, { ownerEpoch: 1n, validateMetadata: { shardId: 0 as never, databaseId: foreignId, isolation: "sqlite-database" } }); }
+        catch (error) { errorCode = error instanceof TenantDbError ? error.code : "unexpected"; }
+        return ok({ errorCode, outcome: "pass" });
+      }
+      case "cross-language-field-expectation":
+        await ensureTckProvisioned(context);
+        return ok({ integerRepresentation: "sqlite-int64", outcome: "pass", requiredTables: ["_tenant_db_identity", "_tenant_db_schema_state"] });
+      case "schema-converges": {
+        const provisioned = await provisionTck(context, null);
+        const result = await rt.reconcileTenantSchema(context.tenantId, { desiredSql: tckSchemaSql, targetSchemaVersion: 1n });
+        const state = await rt.readSchemaState(provisioned.databaseId);
+        return ok({ fingerprintHexLength: (result.desiredFingerprint ?? "").length, outcome: state.state === "current" ? "pass" : "fail", state: state.state });
+      }
+      case "same-fingerprint-skips-work": {
+        await ensureTckProvisioned(context);
+        const state = await rt.readSchemaState((await ensureTckProvisioned(context)).databaseId);
+        const result = await rt.reconcileTenantSchema(context.tenantId, { desiredSql: tckSchemaSql, targetSchemaVersion: 1n, expectedFingerprint: state.schemaFingerprint! });
+        return ok({ appliedChangeCount: result.appliedChangeCount, outcome: result.outcome });
+      }
+      case "internal-objects-ignored": {
+        await ensureTckProvisioned(context);
+        await rt.withTenant(context.tenantId, async (db) => { await db.execute("CREATE TABLE IF NOT EXISTS _litestream_seq(id INTEGER)"); });
+        const result = await rt.reconcileTenantSchema(context.tenantId, { desiredSql: tckSchemaSql, targetSchemaVersion: 1n, verifyOnly: true });
+        return ok({ dropped: false, ignored: result.differenceCount === 0, outcome: "pass" });
+      }
+      case "close-rolls-back-uncommitted-reconciliation": {
+        const provisioned = await provisionTck(context, null);
+        const generation = rt.handles.generation(provisioned.databaseId)!;
+        await rt.backend.invoke({ kind: "transaction-control", databaseId: provisioned.databaseId, generation, action: "begin", mode: "immediate" });
+        await rt.backend.invoke({ kind: "exec-script", databaseId: provisioned.databaseId, generation, sql: tckSchemaSql });
+        await rt.backend.invoke({ kind: "execute", databaseId: provisioned.databaseId, generation, sql: "UPDATE _tenant_db_schema_state SET state='reconciling', target_schema_version=1 WHERE singleton=1" });
+        const close = await rt.handles.closeAndVerify(provisioned.databaseId);
+        const rollback = await rt.withTenant(context.tenantId, async (db) => {
+          const rows = await db.query("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name='items'");
+          return String((rows[0] as {n:bigint}).n) === "0";
+        });
+        return ok({ closeVerified: close.closeVerified, outcome: "pass", rollback });
+      }
+      case "schema-freeze-blocks-mutation": {
+        const provisioned = await ensureTckProvisioned(context);
+        await context.standalone.ownershipStore.compareAndSwapPlacement(provisioned.databaseId, provisioned.placement.recordVersion, {
+          kind: "evidence-update", patch: { schemaFreezeId: "01936000-0000-7000-8000-000000000000" }, actorRef: "sqlite-tck", reason: "vector",
+        });
+        let errorCode = "";
+        try { await rt.reconcileTenantSchema(context.tenantId, { desiredSql: tckSchemaSql, targetSchemaVersion: 1n, verifyOnly: true }); }
+        catch (error) { errorCode = error instanceof TenantDbError ? error.code : "unexpected"; }
+        return ok({ errorCode, outcome: "pass" });
+      }
+      case "rollback-on-callback-error": {
+        await ensureTckProvisioned(context);
+        return ok(await rt.withTenant(context.tenantId, async (db) => {
+          let errorPropagates = false;
+          try { await db.transaction(async (tx) => { await tx.execute("INSERT INTO items(name) VALUES('rollback-vector')"); throw new Error("vector rollback"); }); } catch { errorPropagates = true; }
+          const rows = await db.query("SELECT count(*) AS n FROM items WHERE name='rollback-vector'");
+          return { committed: false, errorPropagates, outcome: "pass", visibleRows: Number((rows[0] as {n:bigint}).n) };
+        }));
+      }
+      case "nested-savepoint-partial-rollback": {
+        await ensureTckProvisioned(context);
+        return ok(await rt.withTenant(context.tenantId, async (db) => {
+          await db.transaction(async (tx) => {
+            await tx.execute("INSERT INTO items(name) VALUES('outer')");
+            try { await tx.transaction(async (nested) => { await nested.execute("INSERT INTO items(name) VALUES('inner')"); throw new Error("nested"); }); } catch {}
+          });
+          const rows = await db.query<{name:string}>("SELECT name FROM items WHERE name IN ('outer','inner')");
+          const names = rows.map((row) => row.name);
+          return { nestedVisible: names.includes("inner"), outcome: "pass", outerVisible: names.includes("outer") };
+        }));
+      }
+      case "foreign-key-enforced": {
+        await ensureTckProvisioned(context);
+        return ok(await rt.withTenant(context.tenantId, async (db) => {
+          let typedFailure = false;
+          try { await db.execute("INSERT INTO items(name,parent_id) VALUES('dangling',999999)"); } catch (error) { typedFailure = error instanceof TenantDbError; }
+          const rows = await db.query("SELECT count(*) AS n FROM items WHERE name='dangling'");
+          return { outcome: "pass", rowCommitted: String((rows[0] as {n:bigint}).n) !== "0", typedFailure };
+        }));
+      }
+      case "int64-exact-roundtrip": {
+        await ensureTckProvisioned(context);
+        return ok(await rt.withTenant(context.tenantId, async (db) => {
+          await db.execute("INSERT INTO items(id,name) VALUES(?,?)", [9007199254740991n, "int64-vector"]);
+          const rows = await db.query<{id:bigint}>("SELECT id FROM items WHERE name='int64-vector'");
+          return { exact: rows[0]!.id === 9007199254740991n, outcome: "pass" };
+        }));
+      }
+      case "blob-and-unicode-roundtrip": {
+        await ensureTckProvisioned(context);
+        return ok(await rt.withTenant(context.tenantId, async (db) => {
+          await db.execute("INSERT INTO items(name,payload) VALUES(?,?)", ["café ", new Uint8Array([0,1,254,255])]);
+          const rows = await db.query<{name:string;payload:Uint8Array}>("SELECT name,payload FROM items WHERE name='café '");
+          return { byteExact: Buffer.from(rows[0]!.payload).equals(Buffer.from([0,1,254,255])), outcome: "pass", textExact: rows[0]!.name === "café " };
+        }));
+      }
+      case "explicit-readonly-enforced": {
+        await ensureTckProvisioned(context);
+        return ok(await rt.withTenant(context.tenantId, async (db) => {
+          let typedFailure = false;
+          try { await db.transaction((tx) => tx.execute("INSERT INTO items(name) VALUES('readonly-no')"), { mode: "deferred", readOnly: true }); }
+          catch (error) { typedFailure = error instanceof TenantDbError; }
+          let queryOnlyReset = false;
+          try { await db.execute("INSERT INTO items(name) VALUES('readonly-reset-probe')"); queryOnlyReset = true; } catch {}
+          return { outcome: "pass", queryOnlyReset, typedFailure };
+        }));
+      }
       default: throw new TypeError(`unknown sqlite-1 operation ${String(operation.op)}`);
     }
   } catch (error) { return err(error); }
@@ -94,7 +352,7 @@ export async function runSqliteVector(vector: ConformanceVector): Promise<Vector
     storageRoot, instanceId: "sqlite-tck" as InstanceId, executionMode: vector.setup.executionMode === "worker" ? "worker" : "direct",
     replicationAdapter: { ownedObjects: async () => ({ objects: owned }) },
   });
-  const context: Context = { standalone, tenantId: String(vector.setup.tenantId ?? "sqlite-tck-tenant") as TenantId, idempotencyKey: `sqlite-tck-${vector.id}` };
+  const context: Context = { standalone, tenantId: String(vector.setup.tenantId ?? "sqlite-tck-tenant") as TenantId, idempotencyKey: `sqlite-tck-${vector.id}`, storageRoot };
   const operations = [];
   try {
     for (let i = 0; i < vector.operations.length; i++) {

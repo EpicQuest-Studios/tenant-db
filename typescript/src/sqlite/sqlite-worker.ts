@@ -3,7 +3,8 @@ import { serializeWorkerError } from "./error-mapping.js";
 import { LocalSqliteBackendCore } from "./local-backend-core.js";
 import type { SqliteBackendRequest } from "./types.js";
 
-interface WorkerEnvelope {
+interface WorkerRequestEnvelope {
+  readonly type: "request";
   readonly id: number;
   readonly request: SqliteBackendRequest;
 }
@@ -12,13 +13,15 @@ if (parentPort === null) throw new Error("sqlite worker must be started as a wor
 const port = parentPort;
 const core = new LocalSqliteBackendCore(typeof workerData === "object" && workerData !== null && typeof workerData.statementCacheCap === "number" ? workerData.statementCacheCap : 512);
 
-port.on("message", (envelope: WorkerEnvelope) => {
+port.on("message", (envelope: WorkerRequestEnvelope) => {
+  if (envelope.type !== "request") return;
+  port.postMessage({ type: "started", id: envelope.id });
   void (async () => {
     try {
       const value = await core.handle(envelope.request);
-      port.postMessage({ id: envelope.id, ok: true, value });
+      port.postMessage({ type: "response", id: envelope.id, ok: true, value });
     } catch (error) {
-      port.postMessage({ id: envelope.id, ok: false, error: serializeWorkerError(error, `sqlite.worker.${envelope.request.kind}`) });
+      port.postMessage({ type: "response", id: envelope.id, ok: false, error: serializeWorkerError(error, `sqlite.worker.${envelope.request.kind}`) });
     }
   })();
 });

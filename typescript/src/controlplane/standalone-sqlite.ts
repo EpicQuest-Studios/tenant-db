@@ -60,7 +60,7 @@ function persistAll(persistence: SqliteEmbeddedRegistryPersistence, directory: E
     movements: rows(owner.movements ?? [], (r: any) => r.movementId),
     redistribution_plans: rows(owner.redistributionPlans ?? [], (r: any) => r.planId),
     shard_movement_batches: rows(owner.shardMovementBatches ?? [], (r: any) => r.batchId),
-  });
+  }, [...(tenant.idempotency ?? []), ...(owner.idempotency ?? [])]);
 }
 
 const directoryMutations = new Set(["createTenant","compareAndSwapTenant","createLifecycleOperation","compareAndSwapLifecycleOperation","putArtifactRecord","compareAndSwapArtifact","createDownloadGrant","compareAndSwapDownloadGrant","putErasureRecord","compareAndSwapErasure","putRetentionPolicy","putLegalHold","compareAndSwapLegalHold","putSchemaUnit","compareAndSwapSchemaUnit"]);
@@ -80,6 +80,9 @@ function persisting<T extends object>(target: T, names: Set<string>, persist: ()
   });
 }
 
+const directoryIdempotencyTables = new Set(["tenant_records", "lifecycle_operations", "download_grants", "erasure_records"]);
+const ownershipIdempotencyTables = new Set(["placement_namespaces", "shard_assignments", "physical_shards", "placements", "movements", "redistribution_plans", "shard_movement_batches"]);
+
 /**
  * Standalone-single-process composition root. Registry records are durable in
  * the local SQLite control-plane registry; tenant database bytes and metadata
@@ -91,10 +94,12 @@ export function createStandaloneSqliteRuntime(options: StandaloneSqliteRuntimeOp
   const createdAt = epochMillisecondsToTimestamp(Date.now());
   const persistence = new SqliteEmbeddedRegistryPersistence(path.join(options.storageRoot, "controlplane", "registry.db"));
   const read = (table: string) => persistence.readTable(table).map((row) => reviveSeedRecord(row)) as never[];
+  const registryIdempotency = persistence.readIdempotency();
   const tenantDirectoryBase = new EmbeddedTenantDirectory({
     tenants: read("tenant_records"), lifecycleOperations: read("lifecycle_operations"), artifacts: read("artifact_records"),
     downloadGrants: read("download_grants"), erasures: read("erasure_records"), retentionPolicies: read("retention_policies"),
     legalHolds: read("legal_holds"), schemaUnits: read("schema_units"),
+    idempotency: registryIdempotency.filter((entry) => directoryIdempotencyTables.has(entry.recordTable)),
   });
   const namespaceRows = read("placement_namespaces");
   const ownershipStoreBase = new EmbeddedOwnershipStore({
@@ -104,6 +109,7 @@ export function createStandaloneSqliteRuntime(options: StandaloneSqliteRuntimeOp
     }] : namespaceRows,
     shardAssignments: read("shard_assignments"), physicalShards: read("physical_shards"), placements: read("placements"),
     movements: read("movements"), redistributionPlans: read("redistribution_plans"), shardMovementBatches: read("shard_movement_batches"),
+    idempotency: registryIdempotency.filter((entry) => ownershipIdempotencyTables.has(entry.recordTable)),
   });
   const persist = () => persistAll(persistence, tenantDirectoryBase, ownershipStoreBase);
   persist();

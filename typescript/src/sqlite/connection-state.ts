@@ -221,6 +221,7 @@ export class SqliteConnectionState {
       database.exec(`PRAGMA cache_size = ${SQLITE_DEFAULTS.cacheSize}`);
       database.exec(`PRAGMA mmap_size = ${SQLITE_DEFAULTS.mmapSize}`);
       database.exec(`PRAGMA wal_autocheckpoint = ${SQLITE_DEFAULTS.walAutocheckpoint}`);
+      database.function("_tenant_db_scheduling_checkpoint", () => 0);
       const state = new SqliteConnectionState(
         request.databaseId,
         request.generation,
@@ -308,6 +309,19 @@ export class SqliteConnectionState {
       return this.prepare(sql).all(...asParams(params)).map(rowObject);
     } catch (error) {
       throw mapSqliteDriverError(error, "sqlite.query");
+    }
+  }
+
+  queryReadOnly(sql: string, params?: SqlBindParameters): readonly Record<string, unknown>[] {
+    if (this.inTransaction) throw new TenantDbError("DATABASE_BUSY", { op: "sqlite.queryReadOnly", backend: "sqlite", retryable: true, message: "single-statement read-only query cannot enter an already-open transaction" });
+    try {
+      this.database.exec("PRAGMA query_only = ON");
+      this.queryOnly = true;
+      return this.query(sql, params);
+    } finally {
+      if (this.queryOnly) {
+        try { this.database.exec("PRAGMA query_only = OFF"); } finally { this.queryOnly = false; }
+      }
     }
   }
 
@@ -618,7 +632,12 @@ export class SqliteConnectionState {
   }
 
   private validateMetadata(expectation: SqliteMetadataExpectation): void {
-    const row = this.query("SELECT * FROM _tenant_db_identity WHERE singleton = 1")[0];
+    let row: Record<string, unknown> | undefined;
+    try {
+      row = this.query("SELECT * FROM _tenant_db_identity WHERE singleton = 1")[0];
+    } catch {
+      row = undefined;
+    }
     const valid = row !== undefined
       && String(row.database_id) === expectation.databaseId
       && bigintValue(row.shard_id, "shard_id") === BigInt(expectation.shardId)

@@ -6,6 +6,7 @@ export interface RawSqliteDatabase {
   readonly isTransaction: boolean;
   exec(sql: string): unknown;
   prepare(sql: string): RawSqliteStatement;
+  function(name: string, implementation: (...args: never[]) => unknown): unknown;
   close(): void;
 }
 

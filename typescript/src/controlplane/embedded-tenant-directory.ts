@@ -184,6 +184,14 @@ function filterAndPage<T extends object>(
   };
 }
 
+export interface EmbeddedRegistryIdempotencyEntry {
+  readonly scope: string;
+  readonly idempotencyKey: string;
+  readonly recordTable: string;
+  readonly recordKey: string;
+  readonly createdAtUnixMs: number;
+}
+
 export interface EmbeddedTenantDirectorySeed {
   readonly tenants?: readonly TenantRecord[];
   readonly lifecycleOperations?: readonly LifecycleOperationRecord[];
@@ -193,6 +201,7 @@ export interface EmbeddedTenantDirectorySeed {
   readonly retentionPolicies?: readonly RetentionPolicy[];
   readonly legalHolds?: readonly LegalHold[];
   readonly schemaUnits?: readonly SchemaUnitRecord[];
+  readonly idempotency?: readonly EmbeddedRegistryIdempotencyEntry[];
 }
 
 /**
@@ -212,7 +221,7 @@ export class EmbeddedTenantDirectory implements TenantDirectory {
   private readonly retentionPolicies = new Map<string, RetentionPolicy>();
   private readonly legalHolds = new Map<string, LegalHold>();
   private readonly schemaUnits = new Map<string, SchemaUnitRecord>();
-  private readonly idempotency = new Map<string, string>();
+  private readonly idempotency = new Map<string, EmbeddedRegistryIdempotencyEntry>();
 
   constructor(seed: EmbeddedTenantDirectorySeed = {}) {
     for (const record of seed.tenants ?? []) {
@@ -229,6 +238,7 @@ export class EmbeddedTenantDirectory implements TenantDirectory {
     for (const record of seed.retentionPolicies ?? []) this.retentionPolicies.set(record.retentionClass, cloneWithCodec(retentionPolicyCodec, record));
     for (const record of seed.legalHolds ?? []) this.legalHolds.set(record.legalHoldId, cloneWithCodec(legalHoldCodec, record));
     for (const record of seed.schemaUnits ?? []) this.schemaUnits.set(record.schemaUnitId, cloneWithCodec(schemaUnitRecordCodec, record));
+    for (const entry of seed.idempotency ?? []) this.idempotency.set(idempotencyMapKey(entry.scope, entry.idempotencyKey), { ...entry });
   }
 
   snapshot(): EmbeddedTenantDirectorySeed {
@@ -241,6 +251,7 @@ export class EmbeddedTenantDirectory implements TenantDirectory {
       retentionPolicies: [...this.retentionPolicies.values()].map((r) => cloneWithCodec(retentionPolicyCodec, r)),
       legalHolds: [...this.legalHolds.values()].map((r) => cloneWithCodec(legalHoldCodec, r)),
       schemaUnits: [...this.schemaUnits.values()].map((r) => cloneWithCodec(schemaUnitRecordCodec, r)),
+      idempotency: [...this.idempotency.values()].map((entry) => ({ ...entry })).sort((left, right) => `${left.scope}\0${left.idempotencyKey}`.localeCompare(`${right.scope}\0${right.idempotencyKey}`)),
     };
   }
 
@@ -262,8 +273,7 @@ export class EmbeddedTenantDirectory implements TenantDirectory {
   async createTenant(record: TenantRecord, idempotencyKey: string, options?: CallOptions): Promise<TenantRecord> {
     assertOperationCanStart(options, "EmbeddedTenantDirectory.createTenant");
     const validated = cloneWithCodec(tenantRecordCodec, record);
-    const idemScope = validated.tenantId ?? validated.tenantKey;
-    return this.createIdempotent("tenant", idempotencyKey, idemScope, validated.tenantKey, () => {
+    return this.createIdempotent(`provision${validated.tenantId === undefined ? "" : `:${validated.tenantId}`}`, idempotencyKey, "tenant_records", validated.tenantKey, () => {
       if (this.tenantsByKey.has(validated.tenantKey)) {
         throw conflict("EmbeddedTenantDirectory.createTenant", "tenant key already exists", validated.recordVersion);
       }
@@ -303,7 +313,7 @@ export class EmbeddedTenantDirectory implements TenantDirectory {
   async createLifecycleOperation(record: LifecycleOperationRecord, idempotencyKey: string, options?: CallOptions): Promise<LifecycleOperationRecord> {
     assertOperationCanStart(options, "EmbeddedTenantDirectory.createLifecycleOperation");
     const validated = cloneWithCodec(lifecycleOperationRecordCodec, record);
-    return this.createIdempotent("lifecycle-operation", idempotencyKey, `${validated.kind}:${validated.tenantKey}`, validated.operationId, () => {
+    return this.createIdempotent(`${validated.kind}:${validated.tenantKey}`, idempotencyKey, "lifecycle_operations", validated.operationId, () => {
       if (this.lifecycleOperations.has(validated.operationId)) {
         throw conflict("EmbeddedTenantDirectory.createLifecycleOperation", "lifecycle operation id already exists", validated.recordVersion);
       }
@@ -356,7 +366,7 @@ export class EmbeddedTenantDirectory implements TenantDirectory {
   async createDownloadGrant(record: DownloadGrant, idempotencyKey: string, options?: CallOptions): Promise<DownloadGrant> {
     assertOperationCanStart(options, "EmbeddedTenantDirectory.createDownloadGrant");
     const validated = cloneWithCodec(downloadGrantCodec, record);
-    return this.createIdempotent("download-grant", idempotencyKey, validated.tenantKey, validated.grantId, () => {
+    return this.createIdempotent(`download-grant:${validated.tenantKey}`, idempotencyKey, "download_grants", validated.grantId, () => {
       if (this.downloadGrants.has(validated.grantId)) throw conflict("EmbeddedTenantDirectory.createDownloadGrant", "download grant id already exists", validated.recordVersion);
       this.downloadGrants.set(validated.grantId, validated);
       return validated;
@@ -383,7 +393,7 @@ export class EmbeddedTenantDirectory implements TenantDirectory {
   async putErasureRecord(record: ErasureRecord, idempotencyKey: string, options?: CallOptions): Promise<ErasureRecord> {
     assertOperationCanStart(options, "EmbeddedTenantDirectory.putErasureRecord");
     const validated = cloneWithCodec(erasureRecordCodec, record);
-    return this.createIdempotent("erasure", idempotencyKey, validated.tenantKey ?? validated.dataSubjectRef ?? validated.erasureId, validated.erasureId, () => {
+    return this.createIdempotent("erasure", idempotencyKey, "erasure_records", validated.erasureId, () => {
       this.erasures.set(validated.erasureId, validated);
       return validated;
     }, (key) => this.erasures.get(key));
@@ -468,16 +478,20 @@ export class EmbeddedTenantDirectory implements TenantDirectory {
     return filterAndPage([...this.schemaUnits.values()].map((r) => cloneWithCodec(schemaUnitRecordCodec, r)), filter, pageRequest, ["schemaUnitId"], "EmbeddedTenantDirectory.listSchemaUnits");
   }
 
-  private createIdempotent<T>(kind: string, key: string, scope: string, recordKey: string, create: () => T, lookup: (key: string) => T | undefined): T {
-    const idemKey = `${kind}:${key}:${scope}`;
-    const existingKey = this.idempotency.get(idemKey);
-    if (existingKey !== undefined) {
-      const existing = lookup(existingKey);
-      if (existing !== undefined && existingKey === recordKey) return existing;
-      throw conflict("EmbeddedTenantDirectory.createIdempotent", "idempotency key was reused for a different control-plane record");
+  private createIdempotent<T>(scope: string, key: string, recordTable: string, recordKey: string, create: () => T, lookup: (key: string) => T | undefined): T {
+    const idempotencyKey = key.length === 0 ? recordKey : key;
+    const idemKey = idempotencyMapKey(scope, idempotencyKey);
+    const existingEntry = this.idempotency.get(idemKey);
+    if (existingEntry !== undefined) {
+      if (existingEntry.recordTable !== recordTable) {
+        throw conflict("EmbeddedTenantDirectory.createIdempotent", "idempotency key resolved to a different control-plane record table");
+      }
+      const existing = lookup(existingEntry.recordKey);
+      if (existing !== undefined) return existing;
+      throw conflict("EmbeddedTenantDirectory.createIdempotent", "idempotency key resolved to a missing control-plane record");
     }
     const created = create();
-    this.idempotency.set(idemKey, recordKey);
+    this.idempotency.set(idemKey, { scope, idempotencyKey, recordTable, recordKey, createdAtUnixMs: Date.now() });
     return created;
   }
 
@@ -498,4 +512,8 @@ export class EmbeddedTenantDirectory implements TenantDirectory {
     map.set(key, next);
     return cloneWithCodec(codec, next);
   }
+}
+
+function idempotencyMapKey(scope: string, key: string): string {
+  return `${scope}\0${key}`;
 }

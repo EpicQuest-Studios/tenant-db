@@ -9,7 +9,7 @@ const vectors = path.resolve(import.meta.dirname, "../../../../spec/conformance/
 
 test("sqlite-1 vector files use the executable top-level vector schema", async () => {
   const loaded = await loadVectorDirectory(vectors);
-  assert.equal(loaded.length, 5);
+  assert.equal(loaded.length, 24);
   assert.equal(new Set(loaded.map((vector) => vector.phase)).has("sqlite-1"), true);
 });
 
