@@ -1,50 +1,149 @@
-// Package benchmarks contains deterministic Phase 0 benchmark scaffolding.
-// These benchmarks intentionally skip before measuring: Phase 0 makes no
-// performance claim. They exist so CI has a stable command and later phases can
-// fill in comparable workloads without changing package layout or names.
+// Package benchmarks contains measurable Phase 1 embedded-SQLite benchmarks.
+// They intentionally use small deterministic workloads so `-benchtime=1x` is a
+// meaningful smoke measurement in CI rather than a skipped scaffold.
 package benchmarks
 
-import "testing"
+import (
+	"context"
+	"fmt"
+	"testing"
 
-const unmeasured = "unmeasured target / no performance claim yet"
+	"github.com/EpicQuest-Studios/tenant-db/go/controlplane"
+	"github.com/EpicQuest-Studios/tenant-db/go/core"
+	"github.com/EpicQuest-Studios/tenant-db/go/sqlite"
+)
 
-func skipUnmeasured(b *testing.B, target string) {
+func openBenchmarkStandalone(b *testing.B) (*controlplane.Standalone, core.TenantKey) {
 	b.Helper()
-	b.Skipf("%s: %s", target, unmeasured)
+	ctx := context.Background()
+	standalone, err := controlplane.OpenStandalone(ctx, controlplane.StandaloneConfig{StorageRoot: b.TempDir()})
+	if err != nil {
+		b.Fatal(err)
+	}
+	provisioned, err := standalone.ProvisionTenant(ctx, controlplane.ProvisionRequest{
+		TenantID: core.TenantId("bench-tenant"), TargetSchemaVersion: 1, IdempotencyKey: "bench-provision",
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = standalone.Close(context.Background()) })
+	return standalone, provisioned.Tenant.TenantKey
 }
 
-func BenchmarkCanonicalJSONEncode1MiBScaffold(b *testing.B) {
-	skipUnmeasured(b, "canonical JSON encode 1 MiB deterministic object")
+func BenchmarkSQLiteProvisionAndOpen(b *testing.B) {
+	ctx := context.Background()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		standalone, err := controlplane.OpenStandalone(ctx, controlplane.StandaloneConfig{StorageRoot: b.TempDir()})
+		if err != nil {
+			b.Fatal(err)
+		}
+		provisioned, err := standalone.ProvisionTenant(ctx, controlplane.ProvisionRequest{
+			TenantID: core.TenantId(fmt.Sprintf("bench-provision-%d", i)), TargetSchemaVersion: 1, IdempotencyKey: fmt.Sprintf("bench-provision-%d", i),
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		db, err := standalone.OpenTenantDatabase(ctx, provisioned.Tenant.TenantKey)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			b.Fatal(err)
+		}
+		if err := standalone.Close(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
-func BenchmarkCanonicalJSONDecode1MiBScaffold(b *testing.B) {
-	skipUnmeasured(b, "canonical JSON decode 1 MiB deterministic object")
+func BenchmarkSQLiteHandleAcquireRelease(b *testing.B) {
+	standalone, tenantKey := openBenchmarkStandalone(b)
+	ctx := context.Background()
+	tenant, err := standalone.Store.GetTenantByKey(ctx, tenantKey)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		db, err := standalone.OpenTenantDatabase(ctx, tenant.TenantKey)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
-func BenchmarkTDBA1Write1GiBScaffold(b *testing.B) {
-	skipUnmeasured(b, "tdba1 streaming write 1 GiB deterministic payload")
+func BenchmarkSQLiteExecInsertPrepared(b *testing.B) {
+	standalone, tenantKey := openBenchmarkStandalone(b)
+	ctx := context.Background()
+	db, err := standalone.OpenTenantDatabase(ctx, tenantKey)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(ctx, `CREATE TABLE bench_items(id INTEGER PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := db.Exec(ctx, `INSERT INTO bench_items(value) VALUES(?)`, fmt.Sprintf("value-%d", i)); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
-func BenchmarkTDBA1Read1GiBScaffold(b *testing.B) {
-	skipUnmeasured(b, "tdba1 streaming read/verify 1 GiB deterministic payload")
+func BenchmarkSQLiteImmediateTransactionWrite(b *testing.B) {
+	standalone, tenantKey := openBenchmarkStandalone(b)
+	ctx := context.Background()
+	db, err := standalone.OpenTenantDatabase(ctx, tenantKey)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(ctx, `CREATE TABLE bench_tx(id INTEGER PRIMARY KEY, value INTEGER NOT NULL)`); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := db.Transaction(ctx, sqlite.TxOptions{}, func(tx *sqlite.Tx) error {
+			_, err := tx.Exec(ctx, `INSERT INTO bench_tx(value) VALUES(?)`, i)
+			return err
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
-func BenchmarkTDBA1GCMEncrypt1GiBScaffold(b *testing.B) {
-	skipUnmeasured(b, "tdba1 AES-256-GCM streaming encrypt 1 GiB")
-}
-
-func BenchmarkTDBA1GCMDecrypt1GiBScaffold(b *testing.B) {
-	skipUnmeasured(b, "tdba1 AES-256-GCM streaming decrypt/authenticate 1 GiB")
-}
-
-func BenchmarkZstdCompress1GiBScaffold(b *testing.B) {
-	skipUnmeasured(b, "zstd streaming compress 1 GiB deterministic payload")
-}
-
-func BenchmarkZstdDecompress1GiBScaffold(b *testing.B) {
-	skipUnmeasured(b, "zstd streaming decompress 1 GiB deterministic payload")
-}
-
-func BenchmarkSHA256Stream1GiBScaffold(b *testing.B) {
-	skipUnmeasured(b, "SHA-256 streaming digest 1 GiB deterministic payload")
+func BenchmarkSQLiteSchemaReconcileNoop(b *testing.B) {
+	standalone, tenantKey := openBenchmarkStandalone(b)
+	ctx := context.Background()
+	db, err := standalone.OpenTenantDatabase(ctx, tenantKey)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+	tenant, err := standalone.Store.GetTenantByKey(ctx, tenantKey)
+	if err != nil {
+		b.Fatal(err)
+	}
+	request := sqlite.SchemaReconcileRequest{
+		SchemaUnitID: *tenant.SchemaUnitId, TargetSchemaVersion: 1, MinimumToleratedSchemaVersion: 0,
+		DesiredSQL: `CREATE TABLE bench_schema(id INTEGER PRIMARY KEY, value TEXT);`,
+	}
+	if _, err := db.ReconcileSchema(ctx, request); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := db.ReconcileSchema(ctx, request); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
