@@ -1021,5 +1021,93 @@
         }
       ]
     }
+  },
+  {
+    "id": "TDB-CORE0-SER-016",
+    "specRef": "SPEC.md §§2.1,5.1",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "tenant-record-validation-parity",
+    "operations": [
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-database",
+          "state": "active",
+          "namespaceId": "default",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "shardId": 713,
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-database",
+          "state": "active",
+          "namespaceId": "default",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "shardId": 4096,
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-database",
+          "state": "active",
+          "namespaceId": "default",
+          "databaseId": "abc-def",
+          "shardId": 713,
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "error",
+          "error": {
+            "kind": "missing-field"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        }
+      ]
+    }
   }
 ]

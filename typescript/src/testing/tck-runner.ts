@@ -41,6 +41,7 @@ import {
   deserializeTdba1Header,
   encodeTdba1Envelope,
   inspectZstdFrameBlockTypes,
+  TDBA1_MAX_HEADER_BYTES,
   TDBA1_PREFIX_LENGTH,
   type Tdba1CodecOptions,
   type Tdba1EncryptionMaterial,
@@ -168,6 +169,38 @@ function encryptionMaterial(operation: Record<string, unknown>): Tdba1Encryption
     dataKey: hexToBytes(requiredString(operation.dataKeyHex, "dataKeyHex")),
     nonce: hexToBytes(requiredString(operation.nonceHex, "nonceHex")),
   };
+}
+
+const MAX_GENERATED_HEADER_STRING_BYTES = 4 * TDBA1_MAX_HEADER_BYTES;
+
+function expandedTdba1Header(operation: Record<string, unknown>): unknown {
+  const header = requiredObject(operation.header, "operation.header");
+  const directivesValue = operation.expandHeaderStrings;
+  if (directivesValue === undefined) {
+    return header;
+  }
+  const directives = requiredObject(directivesValue, "operation.expandHeaderStrings");
+  const expanded: Record<string, unknown> = { ...header };
+  for (const [field, directiveValue] of Object.entries(directives)) {
+    if (expanded[field] !== undefined) {
+      throw new TypeError(`expandHeaderStrings.${field} conflicts with an explicit header field`);
+    }
+    const directive = requiredObject(directiveValue, `expandHeaderStrings.${field}`);
+    for (const key of Object.keys(directive)) {
+      if (!["prefix", "repeat", "repeatCount"].includes(key)) {
+        throw new TypeError(`expandHeaderStrings.${field} has unknown member ${key}`);
+      }
+    }
+    const prefix = requiredString(directive.prefix, `expandHeaderStrings.${field}.prefix`);
+    const repeat = requiredString(directive.repeat, `expandHeaderStrings.${field}.repeat`);
+    const repeatCount = requiredNumber(directive.repeatCount, `expandHeaderStrings.${field}.repeatCount`);
+    const repeatByteLength = new TextEncoder().encode(repeat).length;
+    if (!Number.isSafeInteger(repeatCount) || repeatCount < 0 || repeatByteLength === 0 || repeatCount * repeatByteLength > MAX_GENERATED_HEADER_STRING_BYTES) {
+      throw new TypeError(`expandHeaderStrings.${field} must generate at most ${MAX_GENERATED_HEADER_STRING_BYTES} bytes`);
+    }
+    expanded[field] = prefix + repeat.repeat(repeatCount);
+  }
+  return expanded;
 }
 
 function tdba1Options(operation: Record<string, unknown>): Tdba1CodecOptions {
@@ -310,7 +343,7 @@ function executeOperation(operationDocument: JsonObject, vector: ConformanceVect
       case "deadline-check":
         return ok(deadlineCheck(operation));
       case "encode-tdba1": {
-        const header = deserializeTdba1Header(operation.header);
+        const header = deserializeTdba1Header(expandedTdba1Header(operation));
         const encoded = encodeTdba1Envelope(
           header,
           hexToBytes(requiredString(operation.payloadHex, "payloadHex")),
@@ -338,7 +371,7 @@ function executeOperation(operationDocument: JsonObject, vector: ConformanceVect
         });
       }
       case "roundtrip-tdba1": {
-        const header = deserializeTdba1Header(operation.header);
+        const header = deserializeTdba1Header(expandedTdba1Header(operation));
         const payload = hexToBytes(requiredString(operation.payloadHex, "payloadHex"));
         const options = tdba1Options(operation);
         const encoded = encodeTdba1Envelope(header, payload, options);

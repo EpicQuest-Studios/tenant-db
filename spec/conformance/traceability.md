@@ -15,6 +15,7 @@ This matrix maps normative specification sections to stable test IDs. IDs are ne
 | SPEC.md §§2.2,5.3 | Canonical signed int64 nanosecond durations, including 24h/zero/int64 boundaries | `TDB-CORE0-SER-012` | `vectors/core/core-0-serialization.json` |
 | SPEC.md §2.2 | Finite high-precision binary64 generic JSON number round-trips | `TDB-CORE0-SER-013` | `vectors/core/core-0-serialization.json` |
 | SPEC.md §§2.2,5.1 | `TenantRecord` mode-specific cross-field required/forbidden validation | `TDB-CORE0-SER-014` | `vectors/core/core-0-serialization.json` |
+| SPEC.md §§2.1,5.1 | `TenantRecord` required-`tenantId`, maximum virtual-shard wire bound, and SQLite DATABASE `dbt-` lexical parity | `TDB-CORE0-SER-016` | `vectors/core/core-0-serialization.json` |
 | SPEC.md §§2.2,5.8 | `PlacementNamespace` power-of-two dimension validation | `TDB-CORE0-SER-015` | `vectors/core/core-0-serialization.json` |
 | SPEC.md §§2.2,5.1 | `TenantRecord` canonical round-trip and exact field names | `TDB-CORE0-SER-010` | `vectors/core/core-0-serialization.json` |
 | SPEC.md §§2.1,5.8 | `sha256-first8be-mod-v` tenant placement hash goldens | `TDB-CORE0-SER-005` | `vectors/core/core-0-serialization.json` |
@@ -37,6 +38,7 @@ This matrix maps normative specification sections to stable test IDs. IDs are ne
 | SPEC.md §5.5 | Malformed, truncated, and trailing-byte single-frame zstd rejection | `TDB-CORE0-ART-009` | `vectors/core/core-0-artifact-envelope.json` |
 | SPEC.md §5.5 | Tag-inclusive AES-GCM encrypted-payload cap boundary (`cap-16` pass, `cap-15`/`cap` fail) | `TDB-CORE0-ART-010` | `vectors/core/core-0-artifact-envelope.json` |
 | SPEC.md §5.5 | Normative 16 MiB `tdba1` header-size bound rejection before allocation | `TDB-CORE0-ART-011` | `vectors/core/core-0-artifact-envelope.json` |
+| SPEC.md §5.5 | Normative 16 MiB `tdba1` header-size bound rejection by artifact producers | `TDB-CORE0-ART-012` | `vectors/core/core-0-artifact-envelope.json` |
 | SPEC.md §5.5 | Valid deterministic `tdbtar1` profile goldens | `TDB-CORE0-TAR-001` | `vectors/core/core-0-artifact-envelope.json` |
 | SPEC.md §5.5 | `tdbtar1` nonconforming magic/type/name/order/padding/trailer/truncation rejection | `TDB-CORE0-TAR-002` | `vectors/core/core-0-artifact-envelope.json` |
 | SPEC.md §5.5 | `tdbtar1` empty-interior-path-segment and non-zero-padded octal rejection | `TDB-CORE0-TAR-003` | `vectors/core/core-0-artifact-envelope.json` |

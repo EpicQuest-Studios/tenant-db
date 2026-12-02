@@ -11,6 +11,10 @@ export type IncarnationId = string & { readonly __tenantDbBrand: "IncarnationId"
 export type OwnerEpoch = bigint & { readonly __tenantDbBrand: "OwnerEpoch" };
 export type RecordVersion = bigint & { readonly __tenantDbBrand: "RecordVersion" };
 
+export const MIN_VIRTUAL_SHARD_COUNT = 256;
+export const MAX_VIRTUAL_SHARD_COUNT = 4096;
+export const MAX_VIRTUAL_SHARD_ID = MAX_VIRTUAL_SHARD_COUNT - 1;
+
 export const TENANT_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 export const UUIDV7_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 export const DATABASE_ID_PATTERN = /^[a-z][a-z0-9-]{2,63}$/;
@@ -97,8 +101,8 @@ export interface ShardNamespaceParameters {
 
 export function validateShardNamespaceParameters(parameters: ShardNamespaceParameters): ShardNamespaceParameters {
   const { virtualShardCount, queryPhysicalShardGroupSize } = parameters;
-  if (!isPowerOfTwo(virtualShardCount) || virtualShardCount < 256 || virtualShardCount > 4096) {
-    throw new IdentifierValidationError("virtualShardCount must be a power of two in [256,4096]");
+  if (!isPowerOfTwo(virtualShardCount) || virtualShardCount < MIN_VIRTUAL_SHARD_COUNT || virtualShardCount > MAX_VIRTUAL_SHARD_COUNT) {
+    throw new IdentifierValidationError(`virtualShardCount must be a power of two in [${MIN_VIRTUAL_SHARD_COUNT},${MAX_VIRTUAL_SHARD_COUNT}]`);
   }
   if (!isPowerOfTwo(queryPhysicalShardGroupSize) || queryPhysicalShardGroupSize < 1 || queryPhysicalShardGroupSize > 64) {
     throw new IdentifierValidationError("queryPhysicalShardGroupSize must be a power of two in [1,64]");

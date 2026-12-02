@@ -103,6 +103,7 @@ func TestDAGCheckerRejectsSyntheticDriverImports(t *testing.T) {
 		{"ownership imports sqlite driver", "modernc.org/sqlite", "database driver"},
 		{"ownership imports mattn driver", "github.com/mattn/go-sqlite3", "database driver"},
 		{"ownership imports pgx driver", "github.com/jackc/pgx/v5", "database driver"},
+		{"ownership imports lib pq driver", "github.com/lib/pq", "database driver"},
 		{"ownership imports database sql", "database/sql", "database driver"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -251,7 +252,7 @@ func isDatabaseDriverImport(path string) bool {
 		return true
 	}
 	lower := strings.ToLower(path)
-	for _, marker := range []string{"modernc.org/sqlite", "github.com/mattn/go-sqlite3", "github.com/jackc/pgx"} {
+	for _, marker := range []string{"modernc.org/sqlite", "github.com/mattn/go-sqlite3", "github.com/jackc/pgx", "github.com/lib/pq"} {
 		if lower == marker || strings.HasPrefix(lower, marker+"/") {
 			return true
 		}

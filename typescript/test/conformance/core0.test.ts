@@ -17,7 +17,7 @@ test("TDB-CORE0-TCK-001 all shared core-0 vectors produce identical machine-read
   assert.equal(report.status, "pass");
   assert.equal(report.failed, 0);
   assert.equal(report.passed, report.vectorCount);
-  assert.equal(report.vectorCount, 82);
+  assert.equal(report.vectorCount, 84);
   assert.equal(report.reportVersion, 1);
   assert.equal(report.phase, "core-0");
   assert.deepEqual(
@@ -26,10 +26,10 @@ test("TDB-CORE0-TCK-001 all shared core-0 vectors produce identical machine-read
   );
   assert.equal("skippedOutcomes" in report, false);
   assert.ok(report.outcomes.some((outcome) => outcome.vectorId === "TDB-CORE0-SER-001"));
-  assert.ok(report.outcomes.some((outcome) => outcome.vectorId === "TDB-CORE0-SER-015"));
+  assert.ok(report.outcomes.some((outcome) => outcome.vectorId === "TDB-CORE0-SER-016"));
   assert.ok(report.outcomes.some((outcome) => outcome.vectorId === "TDB-CORE0-ERR-050"));
   assert.ok(report.outcomes.some((outcome) => outcome.vectorId === "TDB-CORE0-ART-010"));
-  assert.ok(report.outcomes.some((outcome) => outcome.vectorId === "TDB-CORE0-ART-011"));
+  assert.ok(report.outcomes.some((outcome) => outcome.vectorId === "TDB-CORE0-ART-012"));
   assert.ok(report.outcomes.some((outcome) => outcome.vectorId === "TDB-CORE0-TAR-003"));
   assert.deepEqual(new Set(Object.keys(report)), new Set(["reportVersion", "phase", "status", "vectorCount", "passed", "failed", "skipped", "outcomes"]));
   for (const outcome of report.outcomes) {

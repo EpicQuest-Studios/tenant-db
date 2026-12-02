@@ -168,6 +168,9 @@ func WriteEnvelope(ctx context.Context, dst io.Writer, input TenantArtifactManif
 	if err != nil {
 		return nil, WrapError(ErrorCodeArtifactFormatUnsupported, "tdba1.write", "cannot serialize canonical artifact header", false, err)
 	}
+	if len(header) > MaxTDBA1HeaderBytes {
+		return nil, NewError(ErrorCodeArtifactFormatUnsupported, "tdba1.write", "canonical artifact header exceeds the 16 MiB tdba1 v1 limit", false)
+	}
 	if uint64(len(header)) > uint64(^uint32(0)) {
 		return nil, NewError(ErrorCodeArtifactFormatUnsupported, "tdba1.write", "artifact header exceeds uint32 length", false)
 	}

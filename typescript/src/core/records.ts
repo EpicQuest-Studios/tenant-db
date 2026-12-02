@@ -1,6 +1,10 @@
 import { canonicalJson, parseCanonicalJson, type JsonObject, type JsonValue } from "./canonical-json.js";
 import {
+  isGeneratedSqliteDatabaseId,
   isPowerOfTwo,
+  MAX_VIRTUAL_SHARD_ID,
+  MAX_VIRTUAL_SHARD_COUNT,
+  MIN_VIRTUAL_SHARD_COUNT,
   parseDatabaseId,
   parseSchemaFingerprint,
   parseTenantId,
@@ -959,8 +963,14 @@ const uuidV7Field: FieldSpec = { type: "uuidv7" };
 const schemaFingerprintField: FieldSpec = { type: "schemaFingerprint" };
 
 function validateTenantRecordCrossFields(record: TenantRecord): void {
+  if (record.state !== "erased" && record.tenantId === undefined) {
+    throw new RecordValidationError("TenantRecord", "missing-field", "tenantId is required except in minimized erased tombstones", "tenantId");
+  }
   if (record.isolation === "sqlite-database" && record.databaseId === undefined) {
     throw new RecordValidationError("TenantRecord", "missing-field", "databaseId is required for sqlite-database", "databaseId");
+  }
+  if (record.isolation === "sqlite-database" && record.databaseId !== undefined && !isGeneratedSqliteDatabaseId(record.databaseId)) {
+    throw new RecordValidationError("TenantRecord", "invalid-field-value", "databaseId must be dbt- plus 32 lowercase hex characters for sqlite-database", "databaseId");
   }
   if (record.isolation !== "sqlite-database" && record.databaseId !== undefined) {
     throw new RecordValidationError("TenantRecord", "invalid-field-value", "databaseId is forbidden unless isolation is sqlite-database", "databaseId");
@@ -978,7 +988,7 @@ function validateTenantRecordCrossFields(record: TenantRecord): void {
 
 function validatePlacementNamespaceCrossFields(record: PlacementNamespace): void {
   if (!isPowerOfTwo(record.virtualShardCount)) {
-    throw new RecordValidationError("PlacementNamespace", "invalid-field-value", "virtualShardCount must be a power of two in [256,4096]", "virtualShardCount");
+    throw new RecordValidationError("PlacementNamespace", "invalid-field-value", `virtualShardCount must be a power of two in [${MIN_VIRTUAL_SHARD_COUNT},${MAX_VIRTUAL_SHARD_COUNT}]`, "virtualShardCount");
   }
   if (!isPowerOfTwo(record.queryPhysicalShardGroupSize)) {
     throw new RecordValidationError("PlacementNamespace", "invalid-field-value", "queryPhysicalShardGroupSize must be a power of two in [1,64]", "queryPhysicalShardGroupSize");
@@ -994,7 +1004,7 @@ export const tenantRecordCodec = createRecordCodec<TenantRecord>(
     state: enumSpec(TENANT_LIFECYCLE_STATES),
     namespaceId: stringField,
     databaseId: databaseIdField,
-    shardId: { type: "integer", min: 0, max: 4095 },
+    shardId: { type: "integer", min: 0, max: MAX_VIRTUAL_SHARD_ID },
     physicalShardIndex: integerField,
     schemaName: stringField,
     schemaUnitId: stringField,
@@ -1111,7 +1121,7 @@ const tenantArtifactManifestHeaderFields = {
   tenantKey: tenantKeyField,
   databaseId: databaseIdField,
   schemaName: stringField,
-  shardId: { type: "integer", min: 0, max: 4095 } as FieldSpec,
+  shardId: { type: "integer", min: 0, max: MAX_VIRTUAL_SHARD_ID } as FieldSpec,
   sourceInstanceId: stringField,
   sourceOwnerEpoch: bigintField,
   movementId: uuidV7Field,
@@ -1220,7 +1230,7 @@ export const placementNamespaceCodec = createRecordCodec<PlacementNamespace>(
   "PlacementNamespace",
   {
     namespaceId: stringField,
-    virtualShardCount: { type: "integer", min: 256, max: 4096 } as FieldSpec,
+    virtualShardCount: { type: "integer", min: MIN_VIRTUAL_SHARD_COUNT, max: MAX_VIRTUAL_SHARD_COUNT } as FieldSpec,
     queryPhysicalShardGroupSize: { type: "integer", min: 1, max: 64 } as FieldSpec,
     hashAlgorithm: enumSpec(["sha256-first8be-mod-v"]),
     hashVersion: { type: "integer", min: 1, max: 1 } as FieldSpec,
@@ -1238,7 +1248,7 @@ export const physicalShardRecordCodec = createRecordCodec<PhysicalShardRecord>(
     namespaceId: stringField,
     physicalShardIndex: integerField,
     databaseId: databaseIdField,
-    firstShardId: { type: "integer", min: 0, max: 4095 } as FieldSpec,
+    firstShardId: { type: "integer", min: 0, max: MAX_VIRTUAL_SHARD_ID } as FieldSpec,
     shardCount: { type: "integer", min: 1 } as FieldSpec,
     state: enumSpec(PHYSICAL_SHARD_STATES),
     schemaUnitId: stringField,
@@ -1270,7 +1280,7 @@ export const shardAssignmentCodec = createRecordCodec<ShardAssignment>(
   "ShardAssignment",
   {
     namespaceId: stringField,
-    shardId: { type: "integer", min: 0, max: 4095 } as FieldSpec,
+    shardId: { type: "integer", min: 0, max: MAX_VIRTUAL_SHARD_ID } as FieldSpec,
     ownerInstanceId: stringField,
     state: enumSpec(SHARD_ASSIGNMENT_STATES),
     generation: bigintField,
@@ -1287,7 +1297,7 @@ export const placementRecordCodec = createRecordCodec<PlacementRecord>(
   {
     databaseId: databaseIdField,
     tenantKey: tenantKeyField,
-    shardId: { type: "integer", min: 0, max: 4095 } as FieldSpec,
+    shardId: { type: "integer", min: 0, max: MAX_VIRTUAL_SHARD_ID } as FieldSpec,
     physicalShardIndex: integerField,
     ownerInstanceId: stringField,
     ownerEpoch: bigintField,
@@ -1313,7 +1323,7 @@ export const movementRecordCodec = createRecordCodec<MovementRecord>(
     movementId: uuidV7Field,
     idempotencyKey: stringField,
     databaseId: databaseIdField,
-    shardId: { type: "integer", min: 0, max: 4095 } as FieldSpec,
+    shardId: { type: "integer", min: 0, max: MAX_VIRTUAL_SHARD_ID } as FieldSpec,
     batchId: uuidV7Field,
     kind: enumSpec(MOVEMENT_KINDS),
     sourceInstanceId: stringField,
@@ -1370,7 +1380,7 @@ export const shardMovementBatchCodec = createRecordCodec<ShardMovementBatch>(
   {
     batchId: uuidV7Field,
     planId: uuidV7Field,
-    firstShardId: { type: "integer", min: 0, max: 4095 } as FieldSpec,
+    firstShardId: { type: "integer", min: 0, max: MAX_VIRTUAL_SHARD_ID } as FieldSpec,
     shardCount: { type: "integer", min: 1, max: 64 } as FieldSpec,
     sourceInstanceId: stringField,
     targetInstanceId: stringField,

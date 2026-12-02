@@ -33,6 +33,9 @@ test("TenantRecord cross-field post-validation enforces mode-specific required a
   const tenantBase = tenantRecordCodec.deserialize(tenantWireBase);
   assert.equal(tenantRecordCodec.deserialize(tenantRecordCodec.serialize(tenantBase)).databaseId, tenantBase.databaseId);
   const cases: Array<[Record<string, unknown>, string]> = [
+    [omit(tenantWireBase, "tenantId"), "missing-field"],
+    [{ ...tenantWireBase, shardId: 4096 }, "invalid-field-value"],
+    [{ ...tenantWireBase, databaseId: "abc-def" }, "invalid-field-value"],
     [{ ...tenantWireBase, isolation: "postgres-query" }, "invalid-field-value"],
     [omit(tenantWireBase, "databaseId"), "missing-field"],
     [{ ...omit(tenantWireBase, "databaseId"), isolation: "sqlite-query" }, "missing-field"],
@@ -48,6 +51,10 @@ test("TenantRecord cross-field post-validation enforces mode-specific required a
       JSON.stringify(wire),
     );
   }
+
+  const erasedTombstone = tenantRecordCodec.deserialize({ ...omit(tenantWireBase, "tenantId"), state: "erased" });
+  assert.equal(erasedTombstone.tenantId, undefined);
+  assert.equal(tenantRecordCodec.serialize(erasedTombstone).state, "erased");
 });
 
 test("PlacementNamespace post-validation rejects non-power-of-two dimensions independently of range checks", () => {

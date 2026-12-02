@@ -237,6 +237,23 @@ func (v ErasureId) Validate() error   { return validateUUIDv7Type(v) }
 func (v GrantId) Validate() error     { return validateUUIDv7Type(v) }
 func (v FenceId) Validate() error     { return validateUUIDv7Type(v) }
 
+// ValidateVirtualShardId validates the namespace-independent wire bound for a
+// VirtualShardId. Namespace-specific placement code must additionally enforce
+// the tighter [0,V) bound for the namespace being used.
+func ValidateVirtualShardId(value uint32) error {
+	if value >= MaxVirtualShardCount {
+		return fmt.Errorf("virtual shard id must be in [0,%d)", MaxVirtualShardCount)
+	}
+	return nil
+}
+
+func validateVirtualShardIdInt(value int) error {
+	if value < 0 || value >= int(MaxVirtualShardCount) {
+		return fmt.Errorf("virtual shard id must be in [0,%d)", MaxVirtualShardCount)
+	}
+	return nil
+}
+
 // ValidateVirtualShardCount validates the immutable namespace shard count V.
 func ValidateVirtualShardCount(v uint32) error {
 	if v < MinVirtualShardCount || v > MaxVirtualShardCount || !isPowerOfTwo(v) {

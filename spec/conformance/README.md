@@ -104,6 +104,8 @@ Artifact vectors store exact lowercase hexadecimal envelope bytes. The fixed non
 
 `tdbtar1` vectors store complete small archives as base64 so mutation cases are exact bytes rather than descriptions subject to implementation drift.
 
+Large artifact-header producer inputs must not be pasted into vectors as megabytes of repeated text. An `encode-tdba1`/`roundtrip-tdba1` operation may instead contain an `expandHeaderStrings` object. Each key is a header string field omitted from the literal `header` object; each value has exactly `prefix`, `repeat`, and integer `repeatCount` members. Before invoking the implementation, runners deterministically set that field to `prefix + repeat repeated repeatCount times`. This expansion is conformance-input generation only, not artifact wire syntax, and implementations must still validate the fully expanded header exactly as though it had been supplied literally.
+
 ## Machine-readable outcomes
 
 Runners produce the normalized report contract defined exactly by `report-schema.json`:
@@ -113,8 +115,8 @@ Runners produce the normalized report contract defined exactly by `report-schema
   "reportVersion": 1,
   "phase": "core-0",
   "status": "pass",
-  "vectorCount": 82,
-  "passed": 82,
+  "vectorCount": 84,
+  "passed": 84,
   "failed": 0,
   "skipped": 0,
   "outcomes": []

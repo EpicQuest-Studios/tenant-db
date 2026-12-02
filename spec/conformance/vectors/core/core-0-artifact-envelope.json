@@ -1,7 +1,7 @@
 [
   {
     "id": "TDB-CORE0-ART-001",
-    "specRef": "SPEC.md \u00a75.5",
+    "specRef": "SPEC.md §5.5",
     "phase": "core-0",
     "mode": "not-applicable",
     "backend": "transport",
@@ -64,7 +64,7 @@
   },
   {
     "id": "TDB-CORE0-ART-002",
-    "specRef": "SPEC.md \u00a75.5",
+    "specRef": "SPEC.md §5.5",
     "phase": "core-0",
     "mode": "not-applicable",
     "backend": "transport",
@@ -137,7 +137,7 @@
   },
   {
     "id": "TDB-CORE0-ART-003",
-    "specRef": "SPEC.md \u00a75.5",
+    "specRef": "SPEC.md §5.5",
     "phase": "core-0",
     "mode": "not-applicable",
     "backend": "transport",
@@ -171,7 +171,7 @@
   },
   {
     "id": "TDB-CORE0-ART-004",
-    "specRef": "SPEC.md \u00a75.5",
+    "specRef": "SPEC.md §5.5",
     "phase": "core-0",
     "mode": "not-applicable",
     "backend": "transport",
@@ -211,7 +211,7 @@
   },
   {
     "id": "TDB-CORE0-ART-005",
-    "specRef": "SPEC.md \u00a75.5",
+    "specRef": "SPEC.md §5.5",
     "phase": "core-0",
     "mode": "not-applicable",
     "backend": "transport",
@@ -255,7 +255,7 @@
   },
   {
     "id": "TDB-CORE0-ART-006",
-    "specRef": "SPEC.md \u00a75.5",
+    "specRef": "SPEC.md §5.5",
     "phase": "core-0",
     "mode": "not-applicable",
     "backend": "transport",
@@ -307,7 +307,7 @@
   },
   {
     "id": "TDB-CORE0-ART-007",
-    "specRef": "SPEC.md \u00a7\u00a72.2,5.5",
+    "specRef": "SPEC.md §§2.2,5.5",
     "phase": "core-0",
     "mode": "not-applicable",
     "backend": "transport",
@@ -347,7 +347,7 @@
   },
   {
     "id": "TDB-CORE0-TAR-001",
-    "specRef": "SPEC.md \u00a75.5",
+    "specRef": "SPEC.md §5.5",
     "phase": "core-0",
     "mode": "not-applicable",
     "backend": "transport",
@@ -391,7 +391,7 @@
   },
   {
     "id": "TDB-CORE0-TAR-002",
-    "specRef": "SPEC.md \u00a75.5",
+    "specRef": "SPEC.md §5.5",
     "phase": "core-0",
     "mode": "not-applicable",
     "backend": "transport",
@@ -488,7 +488,7 @@
   },
   {
     "id": "TDB-CORE0-ART-008",
-    "specRef": "SPEC.md \u00a75.5",
+    "specRef": "SPEC.md §5.5",
     "phase": "core-0",
     "mode": "not-applicable",
     "backend": "transport",
@@ -548,7 +548,7 @@
   },
   {
     "id": "TDB-CORE0-ART-009",
-    "specRef": "SPEC.md \u00a75.5",
+    "specRef": "SPEC.md §5.5",
     "phase": "core-0",
     "mode": "not-applicable",
     "backend": "transport",
@@ -598,7 +598,7 @@
   },
   {
     "id": "TDB-CORE0-ART-010",
-    "specRef": "SPEC.md \u00a75.5",
+    "specRef": "SPEC.md §5.5",
     "phase": "core-0",
     "mode": "not-applicable",
     "backend": "transport",
@@ -724,7 +724,7 @@
   },
   {
     "id": "TDB-CORE0-TAR-003",
-    "specRef": "SPEC.md \u00a75.5",
+    "specRef": "SPEC.md §5.5",
     "phase": "core-0",
     "mode": "not-applicable",
     "backend": "transport",
@@ -766,7 +766,7 @@
   },
   {
     "id": "TDB-CORE0-ART-011",
-    "specRef": "SPEC.md \u00a75.5",
+    "specRef": "SPEC.md §5.5",
     "phase": "core-0",
     "mode": "not-applicable",
     "backend": "transport",
@@ -781,6 +781,57 @@
       {
         "op": "decode-tdba1",
         "envelopeHex": "54444241310a01000001"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "error",
+          "error": {
+            "code": "ARTIFACT_FORMAT_UNSUPPORTED"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ART-012",
+    "specRef": "SPEC.md §5.5",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "transport",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "artifact-envelope-header-producer-limit",
+    "operations": [
+      {
+        "op": "encode-tdba1",
+        "header": {
+          "formatVersion": 1,
+          "envelope": "tdba1",
+          "artifactId": "019b8f3a-0012-7000-8000-000000000012",
+          "purpose": "backup",
+          "artifactKind": "sqlite-database-image",
+          "engine": "sqlite",
+          "isolation": "sqlite-database",
+          "coverage": "complete-post-freeze",
+          "compression": "none",
+          "payloadByteLength": "11",
+          "payloadSha256": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+          "createdAt": "2026-01-02T03:04:05.006Z"
+        },
+        "expandHeaderStrings": {
+          "payloadMediaType": {
+            "prefix": "application/vnd.sqlite3+",
+            "repeat": "x",
+            "repeatCount": 16777216
+          }
+        },
+        "payloadHex": "68656c6c6f20776f726c64"
       }
     ],
     "expected": {

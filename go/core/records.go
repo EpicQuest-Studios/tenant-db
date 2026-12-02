@@ -88,6 +88,11 @@ func (r TenantRecord) Validate() error {
 	if r.State != TenantErased && r.TenantId == nil {
 		return fmt.Errorf("tenantId is required except in minimized erased tombstones")
 	}
+	if r.ShardId != nil {
+		if err := ValidateVirtualShardId(*r.ShardId); err != nil {
+			return fmt.Errorf("shardId: %w", err)
+		}
+	}
 	if r.Isolation == IsolationSQLiteDatabase {
 		if r.DatabaseId == nil {
 			return fmt.Errorf("databaseId is required for sqlite-database")
@@ -418,6 +423,11 @@ type TenantArtifactManifest struct {
 }
 
 func (m TenantArtifactManifest) Validate() error {
+	if m.ShardId != nil {
+		if err := ValidateVirtualShardId(*m.ShardId); err != nil {
+			return fmt.Errorf("shardId: %w", err)
+		}
+	}
 	if m.FormatVersion != 1 {
 		return fmt.Errorf("formatVersion must be 1")
 	}
@@ -690,6 +700,13 @@ type PhysicalShardRecord struct {
 	RecordVersion      int64              `json:"recordVersion"`
 }
 
+func (r PhysicalShardRecord) Validate() error {
+	if err := validateVirtualShardIdInt(r.FirstShardId); err != nil {
+		return fmt.Errorf("firstShardId: %w", err)
+	}
+	return nil
+}
+
 type InstanceState string
 
 const (
@@ -742,6 +759,13 @@ type ShardAssignment struct {
 	ActiveBatchId    *BatchId             `json:"activeBatchId,omitempty"`
 	UpdatedAt        time.Time            `json:"updatedAt"`
 	RecordVersion    int64                `json:"recordVersion"`
+}
+
+func (r ShardAssignment) Validate() error {
+	if err := validateVirtualShardIdInt(r.ShardId); err != nil {
+		return fmt.Errorf("shardId: %w", err)
+	}
+	return nil
 }
 
 type PlacementState string
@@ -801,6 +825,13 @@ type PlacementRecord struct {
 	SchemaFingerprint        *SchemaFingerprint `json:"schemaFingerprint,omitempty"`
 	RecordVersion            int64              `json:"recordVersion"`
 	UpdatedAt                time.Time          `json:"updatedAt"`
+}
+
+func (r PlacementRecord) Validate() error {
+	if err := validateVirtualShardIdInt(r.ShardId); err != nil {
+		return fmt.Errorf("shardId: %w", err)
+	}
+	return nil
 }
 
 type MovementKind string
@@ -879,6 +910,13 @@ type MovementRecord struct {
 	RecordVersion       int64               `json:"recordVersion"`
 }
 
+func (r MovementRecord) Validate() error {
+	if err := validateVirtualShardIdInt(r.ShardId); err != nil {
+		return fmt.Errorf("shardId: %w", err)
+	}
+	return nil
+}
+
 type RedistributionPlanState string
 
 const (
@@ -943,6 +981,13 @@ type ShardMovementBatch struct {
 	CreatedAt            time.Time                `json:"createdAt"`
 	UpdatedAt            time.Time                `json:"updatedAt"`
 	RecordVersion        int64                    `json:"recordVersion"`
+}
+
+func (r ShardMovementBatch) Validate() error {
+	if err := validateVirtualShardIdInt(r.FirstShardId); err != nil {
+		return fmt.Errorf("firstShardId: %w", err)
+	}
+	return nil
 }
 
 type SchemaUnitScope string

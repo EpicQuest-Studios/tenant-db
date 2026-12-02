@@ -71,10 +71,27 @@ func TestTenantRecordCanonicalRoundTripAndValidation(t *testing.T) {
 		}
 	}
 
+	erasedTombstone := record
+	erasedTombstone.State = TenantErased
+	erasedTombstone.TenantId = nil
+	canonicalRoundTrip(t, erasedTombstone)
+
 	bad := record
 	bad.TenantId = nil
 	if _, err := json.Marshal(bad); err == nil {
 		t.Fatal("active tenant without tenantId was accepted")
+	}
+	bad = record
+	oversizedShard := uint32(MaxVirtualShardCount)
+	bad.ShardId = &oversizedShard
+	if _, err := json.Marshal(bad); err == nil {
+		t.Fatal("tenant with shardId 4096 was accepted")
+	}
+	bad = record
+	genericDatabaseId := DatabaseId("abc-def")
+	bad.DatabaseId = &genericDatabaseId
+	if _, err := json.Marshal(bad); err == nil {
+		t.Fatal("sqlite-database tenant with generic non-dbt databaseId was accepted")
 	}
 	bad = record
 	bad.Isolation = IsolationSQLiteQuery
@@ -207,11 +224,27 @@ func TestPlacementInstanceAndMovementRecordsRoundTrip(t *testing.T) {
 	}
 	canonicalRoundTrip(t, assignment)
 
+	badPhysical := physical
+	badPhysical.FirstShardId = int(MaxVirtualShardCount)
+	if _, err := json.Marshal(badPhysical); err == nil {
+		t.Fatal("physical shard record with firstShardId 4096 was accepted")
+	}
+	badAssignment := assignment
+	badAssignment.ShardId = int(MaxVirtualShardCount)
+	if _, err := json.Marshal(badAssignment); err == nil {
+		t.Fatal("shard assignment with shardId 4096 was accepted")
+	}
+
 	placement := PlacementRecord{
 		DatabaseId: testDatabase, TenantKey: &testTenantKey, ShardId: 520, OwnerInstanceId: "instance-a", OwnerEpoch: 9,
 		State: PlacementActive, DataReadiness: DataReadinessLocalReady, StorageUri: "file:///data/root", RecordVersion: 4, UpdatedAt: testTime,
 	}
 	canonicalRoundTrip(t, placement)
+	badPlacement := placement
+	badPlacement.ShardId = int(MaxVirtualShardCount)
+	if _, err := json.Marshal(badPlacement); err == nil {
+		t.Fatal("placement record with shardId 4096 was accepted")
+	}
 	data, _ := json.Marshal(placement)
 	if !strings.Contains(string(data), `"ownerEpoch":"9"`) {
 		t.Fatalf("ownerEpoch was not canonical int64 string: %s", data)
@@ -225,6 +258,11 @@ func TestPlacementInstanceAndMovementRecordsRoundTrip(t *testing.T) {
 		CreatedAt: testTime, UpdatedAt: testTime, RecordVersion: 11,
 	}
 	canonicalRoundTrip(t, movement)
+	badMovement := movement
+	badMovement.ShardId = int(MaxVirtualShardCount)
+	if _, err := json.Marshal(badMovement); err == nil {
+		t.Fatal("movement record with shardId 4096 was accepted")
+	}
 }
 
 func TestRedistributionSchemaAndWriteFenceRoundTrip(t *testing.T) {
@@ -242,6 +280,11 @@ func TestRedistributionSchemaAndWriteFenceRoundTrip(t *testing.T) {
 		CreatedAt: testTime, UpdatedAt: testTime, RecordVersion: 2,
 	}
 	canonicalRoundTrip(t, batch)
+	badBatch := batch
+	badBatch.FirstShardId = int(MaxVirtualShardCount)
+	if _, err := json.Marshal(badBatch); err == nil {
+		t.Fatal("shard movement batch with firstShardId 4096 was accepted")
+	}
 
 	schemaFingerprint := SchemaFingerprint(testSHA256)
 	unit := SchemaUnitRecord{

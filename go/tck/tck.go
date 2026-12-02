@@ -1217,6 +1217,7 @@ func recordValidationError(err error) error {
 	case strings.Contains(message, "unknown field"):
 		return newKindError("unknown-field", message)
 	case strings.Contains(message, "missing required field"),
+		strings.Contains(message, "tenantId is required"),
 		strings.Contains(message, "databaseId is required"),
 		strings.Contains(message, "physicalShardIndex is required"):
 		return newKindError("missing-field", message)
@@ -1496,8 +1497,63 @@ func evaluateSharedEncodeTDBA1(ctx context.Context, operation map[string]any) (a
 	}, nil
 }
 
-func operationManifest(operation map[string]any) (core.TenantArtifactManifest, error) {
+const maxGeneratedHeaderStringBytes = 4 * core.MaxTDBA1HeaderBytes
+
+func expandedOperationHeader(operation map[string]any) (map[string]any, error) {
 	header, err := requiredOperationObject(operation, "header")
+	if err != nil {
+		return nil, err
+	}
+	if _, exists := operation["expandHeaderStrings"]; !exists {
+		return header, nil
+	}
+	directives, ok := operation["expandHeaderStrings"].(map[string]any)
+	if !ok {
+		return nil, errors.New("operation field expandHeaderStrings must be an object")
+	}
+	expanded := make(map[string]any, len(header)+len(directives))
+	for key, value := range header {
+		expanded[key] = value
+	}
+	for field, rawDirective := range directives {
+		if _, exists := expanded[field]; exists {
+			return nil, fmt.Errorf("expandHeaderStrings.%s conflicts with an explicit header field", field)
+		}
+		directive, ok := rawDirective.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("expandHeaderStrings.%s must be an object", field)
+		}
+		for key := range directive {
+			if key != "prefix" && key != "repeat" && key != "repeatCount" {
+				return nil, fmt.Errorf("expandHeaderStrings.%s has unknown member %s", field, key)
+			}
+		}
+		prefix, ok := directive["prefix"].(string)
+		if !ok {
+			return nil, fmt.Errorf("expandHeaderStrings.%s.prefix must be a string", field)
+		}
+		repeat, ok := directive["repeat"].(string)
+		if !ok || repeat == "" {
+			return nil, fmt.Errorf("expandHeaderStrings.%s.repeat must be a non-empty string", field)
+		}
+		rawCount, exists := directive["repeatCount"]
+		if !exists {
+			return nil, fmt.Errorf("expandHeaderStrings.%s.repeatCount is required", field)
+		}
+		repeatCount, err := operationInt64(rawCount, "repeatCount")
+		if err != nil {
+			return nil, err
+		}
+		if repeatCount < 0 || repeatCount > int64(maxGeneratedHeaderStringBytes/len(repeat)) {
+			return nil, fmt.Errorf("expandHeaderStrings.%s must generate at most %d repeated bytes", field, maxGeneratedHeaderStringBytes)
+		}
+		expanded[field] = prefix + strings.Repeat(repeat, int(repeatCount))
+	}
+	return expanded, nil
+}
+
+func operationManifest(operation map[string]any) (core.TenantArtifactManifest, error) {
+	header, err := expandedOperationHeader(operation)
 	if err != nil {
 		return core.TenantArtifactManifest{}, err
 	}

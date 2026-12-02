@@ -207,6 +207,20 @@ func TestWriteReadEnvelopeUnencrypted(t *testing.T) {
 	}
 }
 
+func TestWriteEnvelopeRejectsOversizedHeaderBeforeWriting(t *testing.T) {
+	manifest := manifestFixture()
+	manifest.PayloadMediaType = "application/vnd.tenant-db.oversized+" + strings.Repeat("x", MaxTDBA1HeaderBytes)
+
+	var envelope bytes.Buffer
+	_, err := WriteEnvelope(context.Background(), &envelope, manifest, bytes.NewReader([]byte("small payload")), EnvelopeWriteOptions{})
+	if !errors.Is(err, ErrArtifactFormatUnsupported) {
+		t.Fatalf("oversized header error = %v, want ARTIFACT_FORMAT_UNSUPPORTED", err)
+	}
+	if envelope.Len() != 0 {
+		t.Fatalf("oversized header wrote %d envelope bytes before rejection", envelope.Len())
+	}
+}
+
 func TestWriteReadEnvelopeEncryptedWithKeyProvider(t *testing.T) {
 	payload := patternedPayload(65537)
 	manifest := manifestFixture()
