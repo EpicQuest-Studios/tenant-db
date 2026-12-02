@@ -98,6 +98,7 @@ type TenantDirectory interface {
 	CompareAndSwapLegalHold(ctx context.Context, legalHoldId string, expectedRecordVersion int64, transition Transition) (*LegalHold, error)
 
 	GetSchemaUnit(ctx context.Context, schemaUnitId SchemaUnitId) (*SchemaUnitRecord, error)
+	PutSchemaUnit(ctx context.Context, record SchemaUnitRecord) (*SchemaUnitRecord, error)
 	CompareAndSwapSchemaUnit(ctx context.Context, schemaUnitId SchemaUnitId, expectedRecordVersion int64, transition Transition) (*SchemaUnitRecord, error)
 	ListSchemaUnits(ctx context.Context, filter SchemaUnitFilter, pageRequest PageRequest) (*Page[SchemaUnitRecord], error)
 }

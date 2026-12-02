@@ -1,11 +1,13 @@
 package core
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -70,6 +72,62 @@ const (
 	MinQueryPhysicalShardGroupSize     = 1
 	MaxQueryPhysicalShardGroupSize     = 64
 )
+
+// NewUUIDv7 generates a lowercase canonical UUIDv7 using crypto/rand.
+func NewUUIDv7() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	ms := uint64(time.Now().UnixMilli())
+	b[0] = byte(ms >> 40)
+	b[1] = byte(ms >> 32)
+	b[2] = byte(ms >> 24)
+	b[3] = byte(ms >> 16)
+	b[4] = byte(ms >> 8)
+	b[5] = byte(ms)
+	b[6] = (b[6] & 0x0f) | 0x70
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+// MustNewUUIDv7 is NewUUIDv7 for initialization paths where crypto/rand
+// failure is correctly treated as fatal process corruption.
+func MustNewUUIDv7() string {
+	value, err := NewUUIDv7()
+	if err != nil {
+		panic(err)
+	}
+	return value
+}
+
+// NewTenantKey generates a new tenant-incarnation key.
+func NewTenantKey() (TenantKey, error) {
+	value, err := NewUUIDv7()
+	return TenantKey(value), err
+}
+
+// NewOperationId generates a lifecycle operation identifier.
+func NewOperationId() (OperationId, error) {
+	value, err := NewUUIDv7()
+	return OperationId(value), err
+}
+
+// NewFenceId generates a write/schema fence identifier.
+func NewFenceId() (FenceId, error) {
+	value, err := NewUUIDv7()
+	return FenceId(value), err
+}
+
+// NewSQLiteDatabaseId generates the mandatory dbt-<32 lowercase hex> form.
+func NewSQLiteDatabaseId() (DatabaseId, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return DatabaseId("dbt-" + hex.EncodeToString(b[:])), nil
+}
 
 // ParseTenantId validates and returns an external tenant identity.
 func ParseTenantId(value string) (TenantId, error) {

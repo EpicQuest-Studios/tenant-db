@@ -192,6 +192,46 @@ func (e *Error) WithCause(cause error) *Error {
 	return &copy
 }
 
+// WithBackend returns a copy tagged with the bounded backend discriminator.
+func (e *Error) WithBackend(backend ErrorBackend) *Error {
+	if e == nil {
+		return nil
+	}
+	copy := *e
+	copy.Backend = &backend
+	return &copy
+}
+
+// WithIsolation returns a copy tagged with the isolation mode.
+func (e *Error) WithIsolation(mode IsolationMode) *Error {
+	if e == nil {
+		return nil
+	}
+	copy := *e
+	copy.Isolation = &mode
+	return &copy
+}
+
+// WithOwnerEpoch returns a copy carrying the newest known owner epoch.
+func (e *Error) WithOwnerEpoch(epoch int64) *Error {
+	if e == nil {
+		return nil
+	}
+	copy := *e
+	copy.OwnerEpoch = &epoch
+	return &copy
+}
+
+// WithRecordVersion returns a copy carrying the newest known record version.
+func (e *Error) WithRecordVersion(version int64) *Error {
+	if e == nil {
+		return nil
+	}
+	copy := *e
+	copy.RecordVersion = &version
+	return &copy
+}
+
 // WithDetails returns a copy of e with privacy-classified details installed.
 // Callers remain responsible for ensuring details contain no tenant data or secrets.
 func (e *Error) WithDetails(details JSONObject) *Error {
