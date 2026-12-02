@@ -1,0 +1,46 @@
+{
+  "name": "@epicquest-studios/tenant-db",
+  "version": "0.2.0-alpha.0",
+  "description": "Tenant isolation, lifecycle, ownership, placement, and artifact control plane",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=24.15.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/core/index.d.ts",
+      "import": "./dist/core/index.js"
+    },
+    "./sqlite": {
+      "types": "./dist/sqlite/index.d.ts",
+      "import": "./dist/sqlite/index.js"
+    },
+    "./postgres": {
+      "types": "./dist/postgres/index.d.ts",
+      "import": "./dist/postgres/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "import": "./dist/testing/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/core",
+    "dist/sqlite",
+    "dist/postgres",
+    "dist/testing",
+    "BINDING.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && tsc -p tsconfig.test.json && node --test '.test-dist/test/**/*.test.js'",
+    "check:boundaries": "node ../scripts/check-module-dag.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "typescript": "7.0.2"
+  }
+}

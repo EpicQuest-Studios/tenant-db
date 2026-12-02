@@ -1,0 +1,186 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://epicquest-studios.dev/tenant-db/conformance/vector-schema.json",
+  "title": "tenant-db conformance vector file",
+  "description": "A vector file is either one vector object or a JSON array of vector objects. Arrays keep related vectors in one language-neutral file while preserving one stable ID per vector.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/vector"
+    },
+    {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/vector"
+      }
+    }
+  ],
+  "$defs": {
+    "vector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "specRef",
+        "phase",
+        "capability",
+        "mode",
+        "backend",
+        "deploymentProfile",
+        "languages",
+        "setup",
+        "operations",
+        "expected"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^TDB-[A-Z0-9]+(?:-[A-Z0-9]+)+$",
+          "description": "Stable vector identifier. Once published, an identifier is never reused for different behavior."
+        },
+        "specRef": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Normative specification reference, for example 'SPEC.md \u00a72.2'."
+        },
+        "phase": {
+          "type": "string",
+          "pattern": "^(?:core-0|sqlite-[0-9]+|postgres-[0-9]+|ownership-[0-9]+|movement-[0-9]+|lifecycle-[0-9]+|privacy-[0-9]+)$",
+          "description": "Implementation/conformance phase at which the vector becomes mandatory."
+        },
+        "capability": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Capability axis of the applicability matrix, such as canonical-serialization or artifact-envelope."
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "not-applicable",
+            "sqlite-query",
+            "sqlite-database",
+            "postgres-query",
+            "postgres-schema",
+            "all"
+          ]
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "backend-neutral",
+            "sqlite",
+            "postgres",
+            "registry",
+            "transport",
+            "replication",
+            "all"
+          ]
+        },
+        "deploymentProfile": {
+          "type": "string",
+          "enum": [
+            "profile-neutral",
+            "standalone-single-process",
+            "local-multi-process",
+            "multi-vm-portable",
+            "docker-compose",
+            "kubernetes",
+            "all"
+          ]
+        },
+        "languages": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "typescript",
+              "go"
+            ]
+          }
+        },
+        "setup": {
+          "type": "object",
+          "description": "Language-neutral deterministic fixture state. Setup must not require sleeps, wall-clock time, randomness, network access, or a database unless the vector's capability explicitly says so."
+        },
+        "operations": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "op"
+            ],
+            "properties": {
+              "op": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "expected": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "results"
+          ],
+          "properties": {
+            "results": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "status",
+                      "value"
+                    ],
+                    "properties": {
+                      "status": {
+                        "const": "ok"
+                      },
+                      "value": true
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "status",
+                      "error"
+                    ],
+                    "properties": {
+                      "status": {
+                        "const": "error"
+                      },
+                      "error": {
+                        "type": "object",
+                        "minProperties": 1,
+                        "properties": {
+                          "code": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "type": "string"
+                          }
+                        },
+                        "additionalProperties": true
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          "description": "Results aligned by index with operations. Typed-error assertions use stable SPEC.md codes; local validation assertions use stable TCK kind strings."
+        }
+      },
+      "title": "tenant-db conformance vector object"
+    }
+  }
+}

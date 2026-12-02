@@ -1,0 +1,1448 @@
+import { canonicalJson, parseCanonicalJson, type JsonObject, type JsonValue } from "./canonical-json.js";
+import {
+  parseDatabaseId,
+  parseSchemaFingerprint,
+  parseTenantId,
+  parseTenantKey,
+  parseUuidV7,
+  type DatabaseId,
+  type IncarnationId,
+  type InstanceId,
+  type PhysicalShardIndex,
+  type SchemaFingerprint,
+  type TenantId,
+  type TenantKey,
+  type VirtualShardId,
+} from "./ids.js";
+import { parseUtcTimestamp, type UtcTimestamp } from "./timestamps.js";
+
+export const ISOLATION_MODES = ["sqlite-query", "sqlite-database", "postgres-query", "postgres-schema"] as const;
+export type IsolationMode = (typeof ISOLATION_MODES)[number];
+
+export const TENANT_LIFECYCLE_STATES = [
+  "provisioning",
+  "active",
+  "suspended",
+  "archiving",
+  "archived",
+  "restoring",
+  "deleting",
+  "deleted",
+  "purging",
+  "purged",
+  "erasing",
+  "erased",
+] as const;
+export type TenantLifecycleState = (typeof TENANT_LIFECYCLE_STATES)[number];
+
+export const LIFECYCLE_OPERATION_KINDS = [
+  "provision",
+  "suspend",
+  "resume",
+  "archive",
+  "restore",
+  "export",
+  "delete",
+  "purge",
+  "erase",
+] as const;
+export type LifecycleOperationKind = (typeof LIFECYCLE_OPERATION_KINDS)[number];
+
+export const LIFECYCLE_OPERATION_STATES = [
+  "pending",
+  "running",
+  "blocked",
+  "waiting-approval",
+  "completed",
+  "failed",
+  "cancelled",
+] as const;
+export type LifecycleOperationState = (typeof LIFECYCLE_OPERATION_STATES)[number];
+
+export const LEGAL_HOLD_STATES = ["active", "expired", "released"] as const;
+export type LegalHoldState = (typeof LEGAL_HOLD_STATES)[number];
+
+export const ARTIFACT_PURPOSES = [
+  "movement-prefetch",
+  "movement-final",
+  "backup",
+  "archive",
+  "export",
+  "restore-test",
+] as const;
+export type ArtifactPurpose = (typeof ARTIFACT_PURPOSES)[number];
+
+export const ARTIFACT_RECORD_STATES = [
+  "staging",
+  "published",
+  "available",
+  "expired",
+  "purge-pending",
+  "purged",
+  "failed",
+] as const;
+export type ArtifactRecordState = (typeof ARTIFACT_RECORD_STATES)[number];
+
+export const ARTIFACT_KINDS = [
+  "sqlite-database-image",
+  "sqlite-logical-export",
+  "postgres-copy-bundle",
+  "postgres-schema-dump",
+  "jsonl-table-bundle",
+] as const;
+export type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
+
+export const ARTIFACT_ENGINES = ["sqlite", "postgres"] as const;
+export type ArtifactEngine = (typeof ARTIFACT_ENGINES)[number];
+
+export const ARTIFACT_COVERAGES = [
+  "prefetch-nonauthoritative",
+  "consistent-snapshot",
+  "complete-post-freeze",
+  "archive-point",
+  "export-snapshot",
+] as const;
+export type ArtifactCoverage = (typeof ARTIFACT_COVERAGES)[number];
+
+export const ARTIFACT_COMPRESSIONS = ["none", "zstd"] as const;
+export type ArtifactCompression = (typeof ARTIFACT_COMPRESSIONS)[number];
+
+export const DOWNLOAD_GRANT_STATES = ["active", "expired", "revoked", "exhausted", "purged"] as const;
+export type DownloadGrantState = (typeof DOWNLOAD_GRANT_STATES)[number];
+
+export const DOWNLOAD_GRANT_DELIVERIES = ["application-mediated", "signed-url"] as const;
+export type DownloadGrantDelivery = (typeof DOWNLOAD_GRANT_DELIVERIES)[number];
+
+export const INVENTORY_OWNERSHIPS = ["tenant", "shared-reference", "internal", "derived"] as const;
+export type InventoryOwnership = (typeof INVENTORY_OWNERSHIPS)[number];
+
+export const ERASURE_SCOPES = ["tenant", "data-subject"] as const;
+export type ErasureScope = (typeof ERASURE_SCOPES)[number];
+
+export const ERASURE_STATES = [
+  "pending",
+  "approved",
+  "quiescing",
+  "deleting",
+  "propagating",
+  "completed",
+  "blocked",
+  "failed",
+  "cancelled",
+] as const;
+export type ErasureState = (typeof ERASURE_STATES)[number];
+
+export const COPY_CLASSES = [
+  "primary",
+  "quarantine",
+  "transfer-artifact",
+  "backup-artifact",
+  "archive-artifact",
+  "export-artifact",
+  "download-cache",
+  "replica",
+  "object-version",
+  "control-plane",
+  "control-plane-backup",
+  "log-trace",
+  "delivered-copy",
+] as const;
+export type CopyClass = (typeof COPY_CLASSES)[number];
+
+export const COPY_PROPAGATION_STATES = [
+  "pending",
+  "in-progress",
+  "completed",
+  "blocked",
+  "not-applicable",
+  "retention-exception",
+] as const;
+export type CopyPropagationState = (typeof COPY_PROPAGATION_STATES)[number];
+
+export const PLACEMENT_NAMESPACE_STATES = ["active", "frozen", "retired"] as const;
+export type PlacementNamespaceState = (typeof PLACEMENT_NAMESPACE_STATES)[number];
+
+export const PHYSICAL_SHARD_STATES = ["planned", "provisioning", "active", "deleting", "retired"] as const;
+export type PhysicalShardState = (typeof PHYSICAL_SHARD_STATES)[number];
+
+export const INSTANCE_STATES = ["joining", "active", "draining", "offline", "decommissioned"] as const;
+export type InstanceState = (typeof INSTANCE_STATES)[number];
+
+export const SHARD_ASSIGNMENT_STATES = ["active", "redistributing", "draining", "inactive"] as const;
+export type ShardAssignmentState = (typeof SHARD_ASSIGNMENT_STATES)[number];
+
+export const PLACEMENT_STATES = [
+  "inactive",
+  "provisioning",
+  "activating",
+  "active",
+  "moving-out",
+  "moving-in",
+  "quiesced",
+  "restoring",
+  "fenced",
+  "deleting",
+  "quarantined",
+  "failed",
+] as const;
+export type PlacementState = (typeof PLACEMENT_STATES)[number];
+
+export const DATA_READINESS_STATES = [
+  "unknown",
+  "local-ready",
+  "copy-verified",
+  "restore-verified",
+  "handoff-closed",
+] as const;
+export type DataReadiness = (typeof DATA_READINESS_STATES)[number];
+
+export const MOVEMENT_KINDS = [
+  "rebalance",
+  "scale-in",
+  "scale-out",
+  "operator-move",
+  "restore-failover",
+  "hot-tenant-move",
+  "same-storage-handoff",
+] as const;
+export type MovementKind = (typeof MOVEMENT_KINDS)[number];
+
+export const SOURCE_PARTICIPATION_STATES = ["participating-source", "attested-source-death"] as const;
+export type SourceParticipation = (typeof SOURCE_PARTICIPATION_STATES)[number];
+
+export const MOVEMENT_STATES = [
+  "planned",
+  "initiated",
+  "prefetching",
+  "quiescing",
+  "final-copying",
+  "handoff-closing",
+  "verifying",
+  "switching",
+  "completed",
+  "aborting",
+  "aborted",
+  "blocked",
+  "failed",
+] as const;
+export type MovementState = (typeof MOVEMENT_STATES)[number];
+
+export const REDISTRIBUTION_PLAN_STATES = ["planned", "executing", "completed", "aborted", "failed"] as const;
+export type RedistributionPlanState = (typeof REDISTRIBUTION_PLAN_STATES)[number];
+
+export const SHARD_MOVEMENT_BATCH_STATES = [
+  "planned",
+  "executing",
+  "completing",
+  "committed",
+  "aborting",
+  "aborted",
+  "failed",
+] as const;
+export type ShardMovementBatchState = (typeof SHARD_MOVEMENT_BATCH_STATES)[number];
+
+export const SCHEMA_UNIT_SCOPES = [
+  "sqlite-database",
+  "sqlite-physical-shard",
+  "postgres-query-shared",
+  "postgres-schema",
+] as const;
+export type SchemaUnitScope = (typeof SCHEMA_UNIT_SCOPES)[number];
+
+export const SCHEMA_UNIT_STATES = [
+  "pending",
+  "claimed",
+  "reconciling",
+  "verifying",
+  "current",
+  "failed-retryable",
+  "failed-final",
+  "blocked",
+] as const;
+export type SchemaUnitState = (typeof SCHEMA_UNIT_STATES)[number];
+
+export const ATTESTATION_KINDS = [
+  "operator-approved",
+  "orchestrator-deleted",
+  "storage-detached",
+  "instance-terminated",
+  "heartbeat-timeout-suspect",
+] as const;
+export type AttestationKind = (typeof ATTESTATION_KINDS)[number];
+
+export const AUDIT_OUTCOMES = ["success", "failure", "denied"] as const;
+export type AuditOutcome = (typeof AUDIT_OUTCOMES)[number];
+
+export const AUDIT_PRIVACY_CLASSES = ["public-operational", "control-plane-confidential", "privileged"] as const;
+export type AuditPrivacyClass = (typeof AUDIT_PRIVACY_CLASSES)[number];
+
+/** Durations are signed int64 milliseconds in the TypeScript binding. */
+export type DurationMilliseconds = bigint;
+
+export interface TenantRecord {
+  readonly tenantId?: TenantId;
+  readonly tenantKey: TenantKey;
+  readonly isolation: IsolationMode;
+  readonly state: TenantLifecycleState;
+  readonly namespaceId?: string;
+  readonly databaseId?: DatabaseId;
+  readonly shardId?: VirtualShardId;
+  readonly physicalShardIndex?: PhysicalShardIndex;
+  readonly schemaName?: string;
+  readonly schemaUnitId?: string;
+  readonly retentionClass?: string;
+  readonly retentionUntil?: UtcTimestamp;
+  readonly legalHoldId?: string;
+  readonly lifecycleGeneration: bigint;
+  readonly createdAt: UtcTimestamp;
+  readonly updatedAt: UtcTimestamp;
+  readonly recordVersion: bigint;
+}
+
+export interface LifecycleOperationRecord {
+  readonly operationId: string;
+  readonly idempotencyKey: string;
+  readonly tenantKey: TenantKey;
+  readonly tenantIdHash?: string;
+  readonly kind: LifecycleOperationKind;
+  readonly state: LifecycleOperationState;
+  readonly priorTenantState?: TenantLifecycleState;
+  readonly targetTenantState?: TenantLifecycleState;
+  readonly artifactIds?: readonly string[];
+  readonly checkpoint?: JsonObject;
+  readonly errorCode?: string;
+  readonly actorRef: string;
+  readonly reason: string;
+  readonly approvalRef?: string;
+  readonly createdAt: UtcTimestamp;
+  readonly updatedAt: UtcTimestamp;
+  readonly completedAt?: UtcTimestamp;
+  readonly recordVersion: bigint;
+}
+
+export interface RetentionPolicy {
+  readonly retentionClass: string;
+  readonly movementArtifactRetention: DurationMilliseconds;
+  readonly quarantineRetention: DurationMilliseconds;
+  readonly backupRetention: DurationMilliseconds;
+  readonly archiveRetention: DurationMilliseconds;
+  readonly exportRetention: DurationMilliseconds;
+  readonly downloadGrantTtl: DurationMilliseconds;
+  readonly privacyTombstoneRetention: DurationMilliseconds;
+  readonly requireExplicitProductionReview: boolean;
+  readonly recordVersion: bigint;
+}
+
+export interface LegalHold {
+  readonly legalHoldId: string;
+  readonly tenantKey?: TenantKey;
+  readonly scope: string;
+  readonly authorityRef: string;
+  readonly reason: string;
+  readonly createdAt: UtcTimestamp;
+  readonly expiresAt: UtcTimestamp;
+  readonly state: LegalHoldState;
+  readonly recordVersion: bigint;
+}
+
+export interface ArtifactLocator {
+  readonly kind: string;
+  readonly uri: string;
+  readonly objectVersion?: string;
+  readonly metadata?: JsonObject;
+}
+
+export interface ArtifactRecord {
+  readonly artifactId: string;
+  readonly tenantKey?: TenantKey;
+  readonly databaseId?: DatabaseId;
+  readonly purpose: ArtifactPurpose;
+  readonly state: ArtifactRecordState;
+  readonly locator: ArtifactLocator;
+  readonly manifestSha256: string;
+  readonly retentionClass: string;
+  readonly retainUntil?: UtcTimestamp;
+  readonly legalHoldId?: string;
+  readonly createdAt: UtcTimestamp;
+  readonly validatedAt?: UtcTimestamp;
+  readonly purgedAt?: UtcTimestamp;
+  readonly recordVersion: bigint;
+}
+
+export interface ArtifactEncryption {
+  readonly algorithm: "AES-256-GCM";
+  readonly keyId: string;
+  readonly wrappedDataKey: string;
+  readonly nonce: string;
+  readonly aadProfile: "tdba1-v1";
+}
+
+export interface TableArtifactEntry {
+  readonly table: string;
+  readonly tenantKeyColumn?: string;
+  readonly exportOrder: number;
+  readonly eraseOrder: number;
+  readonly rowCount: bigint;
+  readonly byteLength: bigint;
+  readonly checksumSha256: string;
+  readonly foreignKeys: readonly JsonObject[];
+  readonly includeInArtifact: boolean;
+  readonly exclusionReason?: string;
+}
+
+export interface SharedDependencyEntry {
+  readonly kind: "extension" | "type" | "function" | "sequence" | "shared-reference-table";
+  readonly name: string;
+  readonly ownership: "shared" | "tenant" | "internal";
+  readonly version?: string;
+  readonly requiredForRestore: boolean;
+  readonly metadata?: JsonObject;
+}
+
+export interface TenantArtifactManifestHeader {
+  readonly formatVersion: 1;
+  readonly envelope: "tdba1";
+  readonly artifactId: string;
+  readonly purpose: ArtifactPurpose;
+  readonly artifactKind: ArtifactKind;
+  readonly engine: ArtifactEngine;
+  readonly isolation: IsolationMode;
+  readonly tenantKey?: TenantKey;
+  readonly databaseId?: DatabaseId;
+  readonly schemaName?: string;
+  readonly shardId?: VirtualShardId;
+  readonly sourceInstanceId?: InstanceId;
+  readonly sourceOwnerEpoch?: bigint;
+  readonly movementId?: string;
+  readonly writeFenceId?: string;
+  readonly writeFenceSequence?: bigint;
+  readonly backupSequence?: bigint;
+  readonly coverage: ArtifactCoverage;
+  readonly schemaUnitId?: string;
+  readonly targetSchemaVersion?: bigint;
+  readonly appliedSchemaVersion?: bigint;
+  readonly schemaFingerprint?: SchemaFingerprint;
+  readonly sqliteApplicationId?: number;
+  readonly tenantDbMetadataVersion?: bigint;
+  readonly tableManifest?: readonly TableArtifactEntry[];
+  readonly sharedDependencyManifest?: readonly SharedDependencyEntry[];
+  readonly payloadMediaType: string;
+  readonly compression: ArtifactCompression;
+  readonly encryption?: ArtifactEncryption;
+  readonly payloadByteLength: bigint;
+  readonly payloadSha256?: string;
+  readonly createdAt: UtcTimestamp;
+}
+
+export interface TenantArtifactManifest extends TenantArtifactManifestHeader {
+  readonly storedByteLength: bigint;
+  readonly storedSha256: string;
+}
+
+export interface DownloadGrant {
+  readonly grantId: string;
+  readonly exportId: string;
+  readonly tenantKey: TenantKey;
+  readonly state: DownloadGrantState;
+  readonly requesterRef: string;
+  readonly delivery: DownloadGrantDelivery;
+  readonly expiresAt: UtcTimestamp;
+  readonly maxDownloads?: number;
+  readonly downloadCount: number;
+  readonly createdAt: UtcTimestamp;
+  readonly lastDownloadedAt?: UtcTimestamp;
+  readonly revokedAt?: UtcTimestamp;
+  readonly recordVersion: bigint;
+}
+
+export interface TenantDataInventoryTable {
+  readonly table: string;
+  readonly tenantKeyColumn: string;
+  readonly ownership: InventoryOwnership;
+  readonly includeInTenantExport: boolean;
+  readonly exportOrder: number;
+  readonly eraseOrder: number;
+  readonly foreignKeys: readonly JsonObject[];
+  readonly piiColumns?: readonly string[];
+  readonly exclusionReason?: string;
+}
+
+export interface TenantDataInventory {
+  readonly inventoryVersion: string;
+  readonly tables: readonly TenantDataInventoryTable[];
+  readonly externalObjectRefs?: readonly JsonObject[];
+}
+
+export interface LegalException {
+  readonly type: string;
+  readonly authorityRef: string;
+  readonly expiresAt: UtcTimestamp;
+}
+
+export interface CopyPropagationEntry {
+  readonly state: CopyPropagationState;
+  readonly evidenceRef?: string;
+  readonly retentionExceptionExpiresAt?: UtcTimestamp;
+  readonly updatedAt?: UtcTimestamp;
+}
+
+export type CopyPropagation = Partial<Record<CopyClass, CopyPropagationEntry>>;
+
+export interface ErasureRecord {
+  readonly erasureId: string;
+  readonly tenantKey?: TenantKey;
+  readonly dataSubjectRef?: string;
+  readonly scope: ErasureScope;
+  readonly state: ErasureState;
+  readonly legalException?: LegalException;
+  readonly requestedAt: UtcTimestamp;
+  readonly dueAt: UtcTimestamp;
+  readonly copyPropagation: CopyPropagation;
+  readonly suppressionRequiredUntil: UtcTimestamp;
+  readonly evidenceHash?: string;
+  readonly completedAt?: UtcTimestamp;
+  readonly recordVersion: bigint;
+}
+
+export interface PlacementNamespace {
+  readonly namespaceId: string;
+  readonly virtualShardCount: number;
+  readonly queryPhysicalShardGroupSize: number;
+  readonly hashAlgorithm: "sha256-first8be-mod-v";
+  readonly hashVersion: 1;
+  readonly state: PlacementNamespaceState;
+  readonly createdAt: UtcTimestamp;
+  readonly recordVersion: bigint;
+}
+
+export interface PhysicalShardRecord {
+  readonly namespaceId: string;
+  readonly physicalShardIndex: PhysicalShardIndex;
+  readonly databaseId: DatabaseId;
+  readonly firstShardId: VirtualShardId;
+  readonly shardCount: number;
+  readonly state: PhysicalShardState;
+  readonly schemaUnitId: string;
+  readonly createdAt: UtcTimestamp;
+  readonly updatedAt: UtcTimestamp;
+  readonly recordVersion: bigint;
+}
+
+export interface InstanceRecord {
+  readonly instanceId: InstanceId;
+  readonly incarnationId: IncarnationId;
+  readonly state: InstanceState;
+  readonly storageAffinity: string;
+  readonly capacityWeight?: number;
+  readonly endpoint?: string;
+  readonly startedAt: UtcTimestamp;
+  readonly lastHeartbeatAt?: UtcTimestamp;
+  readonly metadata?: JsonObject;
+  readonly recordVersion: bigint;
+}
+
+export interface ShardAssignment {
+  readonly namespaceId: string;
+  readonly shardId: VirtualShardId;
+  readonly ownerInstanceId: InstanceId;
+  readonly state: ShardAssignmentState;
+  readonly generation: bigint;
+  readonly targetInstanceId?: InstanceId;
+  readonly activeBatchId?: string;
+  readonly updatedAt: UtcTimestamp;
+  readonly recordVersion: bigint;
+}
+
+export interface PlacementRecord {
+  readonly databaseId: DatabaseId;
+  readonly tenantKey?: TenantKey;
+  readonly shardId: VirtualShardId;
+  readonly physicalShardIndex?: PhysicalShardIndex;
+  readonly ownerInstanceId: InstanceId;
+  readonly ownerEpoch: bigint;
+  readonly state: PlacementState;
+  readonly dataReadiness: DataReadiness;
+  readonly targetInstanceId?: InstanceId;
+  readonly activeMovementId?: string;
+  readonly activationBarrierBatchId?: string;
+  readonly writeFenceId?: string;
+  readonly writeFenceSequence?: bigint;
+  readonly schemaFreezeId?: string;
+  readonly storageUri: string;
+  readonly schemaFingerprint?: SchemaFingerprint;
+  readonly recordVersion: bigint;
+  readonly updatedAt: UtcTimestamp;
+}
+
+export interface MovementRecord {
+  readonly movementId: string;
+  readonly idempotencyKey: string;
+  readonly databaseId: DatabaseId;
+  readonly shardId: VirtualShardId;
+  readonly batchId?: string;
+  readonly kind: MovementKind;
+  readonly sourceInstanceId: InstanceId;
+  readonly targetInstanceId: InstanceId;
+  readonly sourceOwnerEpoch: bigint;
+  readonly sourceParticipation: SourceParticipation;
+  readonly state: MovementState;
+  readonly schemaFreezeId?: string;
+  readonly writeFenceId?: string;
+  readonly prefetchArtifactId?: string;
+  readonly finalArtifactId?: string;
+  readonly bytesCopied?: bigint;
+  readonly errorCode?: string;
+  readonly evidence?: JsonObject;
+  readonly createdAt: UtcTimestamp;
+  readonly updatedAt: UtcTimestamp;
+  readonly recordVersion: bigint;
+}
+
+export interface RedistributionPlan {
+  readonly planId: string;
+  readonly namespaceId: string;
+  readonly state: RedistributionPlanState;
+  readonly membershipSnapshot: JsonObject;
+  readonly batchIds: readonly string[];
+  readonly reason: string;
+  readonly createdAt: UtcTimestamp;
+  readonly updatedAt: UtcTimestamp;
+  readonly recordVersion: bigint;
+}
+
+export interface ShardMovementBatchItem {
+  readonly databaseId: DatabaseId;
+  readonly movementId?: string;
+  readonly state: string;
+  readonly directProvisioned: boolean;
+}
+
+export interface ShardMovementBatch {
+  readonly batchId: string;
+  readonly planId: string;
+  readonly firstShardId: VirtualShardId;
+  readonly shardCount: number;
+  readonly sourceInstanceId: InstanceId;
+  readonly targetInstanceId: InstanceId;
+  readonly assignmentGeneration: bigint;
+  readonly state: ShardMovementBatchState;
+  readonly items: readonly ShardMovementBatchItem[];
+  readonly createdAt: UtcTimestamp;
+  readonly updatedAt: UtcTimestamp;
+  readonly recordVersion: bigint;
+}
+
+export interface SchemaUnitRecord {
+  readonly schemaUnitId: string;
+  readonly engine: ArtifactEngine;
+  readonly scope: SchemaUnitScope;
+  readonly databaseId?: DatabaseId;
+  readonly tenantKey?: TenantKey;
+  readonly schemaName?: string;
+  readonly targetSchemaVersion: bigint;
+  readonly appliedSchemaVersion?: bigint;
+  readonly minimumToleratedSchemaVersion: bigint;
+  readonly schemaFingerprint?: SchemaFingerprint;
+  readonly state: SchemaUnitState;
+  readonly claimedBy?: string;
+  readonly claimToken?: string;
+  readonly claimExpiresAt?: UtcTimestamp;
+  readonly attempts: number;
+  readonly lastError?: string;
+  readonly updatedAt: UtcTimestamp;
+  readonly recordVersion: bigint;
+}
+
+export interface AttestationEvidence {
+  readonly kind: AttestationKind;
+  readonly authorityRef: string;
+  readonly proofRef?: string;
+  readonly createdAt: UtcTimestamp;
+  readonly expiresAt?: UtcTimestamp;
+  readonly reversible: boolean;
+}
+
+export interface AuditEvent {
+  readonly eventId: string;
+  readonly eventType: string;
+  readonly actorRef: string;
+  readonly tenantKey?: TenantKey;
+  readonly operationId?: string;
+  readonly artifactId?: string;
+  readonly outcome: AuditOutcome;
+  readonly reason?: string;
+  readonly evidenceHash?: string;
+  readonly createdAt: UtcTimestamp;
+  readonly privacyClass: AuditPrivacyClass;
+}
+
+export type RecordValidationReason =
+  | "invalid-document"
+  | "unknown-field"
+  | "missing-field"
+  | "invalid-field-type"
+  | "invalid-field-value";
+
+export class RecordValidationError extends Error {
+  readonly kind = "invalid-record";
+  readonly reason: RecordValidationReason;
+  readonly recordType: string;
+  readonly fieldPath: string | undefined;
+
+  constructor(recordType: string, reason: RecordValidationReason, message: string, fieldPath?: string) {
+    super(fieldPath === undefined ? `${recordType}: ${message}` : `${recordType}.${fieldPath}: ${message}`);
+    this.name = "RecordValidationError";
+    this.reason = reason;
+    this.recordType = recordType;
+    this.fieldPath = fieldPath;
+  }
+}
+
+type FieldSpec =
+  | { readonly type: "string"; readonly minLength?: number }
+  | { readonly type: "boolean" }
+  | { readonly type: "integer"; readonly min?: number; readonly max?: number }
+  | { readonly type: "number" }
+  | { readonly type: "bigint" }
+  | { readonly type: "timestamp" }
+  | { readonly type: "enum"; readonly values: readonly string[] }
+  | { readonly type: "object" }
+  | { readonly type: "array" }
+  | { readonly type: "json" }
+  | { readonly type: "tenantId" }
+  | { readonly type: "tenantKey" }
+  | { readonly type: "databaseId" }
+  | { readonly type: "uuidv7" }
+  | { readonly type: "schemaFingerprint" };
+
+type RecordFields = { readonly [fieldName: string]: FieldSpec };
+
+export interface RecordCodec<T> {
+  readonly recordType: string;
+  readonly fields: readonly string[];
+  readonly requiredFields: readonly string[];
+  serialize(record: T): JsonObject;
+  deserialize(document: unknown): T;
+}
+
+const INT64_MIN = -(1n << 63n);
+const INT64_MAX = (1n << 63n) - 1n;
+const INT64_DECIMAL_PATTERN = /^(?:0|-?[1-9]\d*)$/;
+
+function isObjectDocument(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function validateInt64Range(value: bigint, recordType: string, field: string): bigint {
+  if (value < INT64_MIN || value > INT64_MAX) {
+    throw new RecordValidationError(recordType, "invalid-field-value", "signed int64 value is out of range", field);
+  }
+  return value;
+}
+
+function ensureCanonicalJsonValue(value: unknown, recordType: string, field: string): JsonValue {
+  try {
+    canonicalJson(value as JsonValue);
+  } catch (error) {
+    throw new RecordValidationError(
+      recordType,
+      "invalid-field-value",
+      error instanceof Error ? error.message : "value is not canonicalizable JSON",
+      field,
+    );
+  }
+  return value as JsonValue;
+}
+
+function deserializeField(spec: FieldSpec, value: unknown, recordType: string, field: string): unknown {
+  switch (spec.type) {
+    case "string":
+      if (typeof value !== "string" || value.length < (spec.minLength ?? 0)) {
+        throw new RecordValidationError(recordType, "invalid-field-type", "expected string", field);
+      }
+      return value;
+    case "boolean":
+      if (typeof value !== "boolean") {
+        throw new RecordValidationError(recordType, "invalid-field-type", "expected boolean", field);
+      }
+      return value;
+    case "integer":
+      if (!Number.isSafeInteger(value)) {
+        throw new RecordValidationError(recordType, "invalid-field-type", "expected safe integer", field);
+      }
+      if ((spec.min !== undefined && (value as number) < spec.min) || (spec.max !== undefined && (value as number) > spec.max)) {
+        throw new RecordValidationError(recordType, "invalid-field-value", `integer outside [${spec.min ?? "-infinity"},${spec.max ?? "infinity"}]`, field);
+      }
+      return value;
+    case "number":
+      if (typeof value !== "number" || !Number.isFinite(value) || Object.is(value, -0)) {
+        throw new RecordValidationError(recordType, "invalid-field-type", "expected finite non-negative-zero number", field);
+      }
+      return value;
+    case "bigint": {
+      if (typeof value !== "string" || !INT64_DECIMAL_PATTERN.test(value)) {
+        throw new RecordValidationError(recordType, "invalid-field-type", "expected canonical decimal string for signed int64", field);
+      }
+      return validateInt64Range(BigInt(value), recordType, field);
+    }
+    case "timestamp":
+      try {
+        return parseUtcTimestamp(value);
+      } catch (error) {
+        throw new RecordValidationError(recordType, "invalid-field-value", error instanceof Error ? error.message : "invalid timestamp", field);
+      }
+    case "enum":
+      if (typeof value !== "string" || !spec.values.includes(value)) {
+        throw new RecordValidationError(recordType, "invalid-field-value", `expected one of ${spec.values.join(", ")}`, field);
+      }
+      return value;
+    case "object":
+      if (!isObjectDocument(value)) {
+        throw new RecordValidationError(recordType, "invalid-field-type", "expected object", field);
+      }
+      return ensureCanonicalJsonValue(value, recordType, field);
+    case "array":
+      if (!Array.isArray(value)) {
+        throw new RecordValidationError(recordType, "invalid-field-type", "expected array", field);
+      }
+      return ensureCanonicalJsonValue(value, recordType, field);
+    case "json":
+      return ensureCanonicalJsonValue(value, recordType, field);
+    case "tenantId":
+      try {
+        return parseTenantId(value);
+      } catch (error) {
+        throw new RecordValidationError(recordType, "invalid-field-value", error instanceof Error ? error.message : "invalid TenantId", field);
+      }
+    case "tenantKey":
+      try {
+        return parseTenantKey(value);
+      } catch (error) {
+        throw new RecordValidationError(recordType, "invalid-field-value", error instanceof Error ? error.message : "invalid TenantKey", field);
+      }
+    case "databaseId":
+      try {
+        return parseDatabaseId(value);
+      } catch (error) {
+        throw new RecordValidationError(recordType, "invalid-field-value", error instanceof Error ? error.message : "invalid DatabaseId", field);
+      }
+    case "uuidv7":
+      try {
+        return parseUuidV7(value, field);
+      } catch (error) {
+        throw new RecordValidationError(recordType, "invalid-field-value", error instanceof Error ? error.message : "invalid UUIDv7", field);
+      }
+    case "schemaFingerprint":
+      try {
+        return parseSchemaFingerprint(value);
+      } catch (error) {
+        throw new RecordValidationError(recordType, "invalid-field-value", error instanceof Error ? error.message : "invalid SchemaFingerprint", field);
+      }
+  }
+}
+
+function serializeField(spec: FieldSpec, value: unknown, recordType: string, field: string): JsonValue {
+  switch (spec.type) {
+    case "bigint":
+      if (typeof value !== "bigint") {
+        throw new RecordValidationError(recordType, "invalid-field-type", "internal value must be bigint for signed int64 field", field);
+      }
+      return validateInt64Range(value, recordType, field).toString();
+    case "integer":
+    case "number":
+    case "boolean":
+    case "string":
+    case "enum":
+    case "tenantId":
+    case "tenantKey":
+    case "databaseId":
+    case "uuidv7":
+    case "schemaFingerprint":
+    case "timestamp": {
+      const deserialized = deserializeField(spec, value, recordType, field);
+      return deserialized as JsonValue;
+    }
+    case "object":
+    case "array":
+    case "json":
+      return ensureCanonicalJsonValue(value, recordType, field);
+  }
+}
+
+function createRecordCodec<T>(recordType: string, fields: RecordFields, requiredFields: readonly string[]): RecordCodec<T> {
+  const fieldNames = Object.keys(fields);
+  for (const required of requiredFields) {
+    if (!(required in fields)) {
+      throw new Error(`record codec ${recordType} declares unknown required field ${required}`);
+    }
+  }
+  return {
+    recordType,
+    fields: fieldNames,
+    requiredFields,
+    serialize(record: T): JsonObject {
+      if (!isObjectDocument(record)) {
+        throw new RecordValidationError(recordType, "invalid-document", "record must be an object");
+      }
+      const result: Record<string, JsonValue> = {};
+      for (const key of Object.keys(record)) {
+        if (!(key in fields)) {
+          throw new RecordValidationError(recordType, "unknown-field", `unknown field ${JSON.stringify(key)}`, key);
+        }
+      }
+      for (const required of requiredFields) {
+        if ((record as Record<string, unknown>)[required] === undefined) {
+          throw new RecordValidationError(recordType, "missing-field", `required field ${required} is missing`, required);
+        }
+      }
+      for (const [field, spec] of Object.entries(fields)) {
+        const value = (record as Record<string, unknown>)[field];
+        if (value !== undefined) {
+          result[field] = serializeField(spec, value, recordType, field);
+        }
+      }
+      return result;
+    },
+    deserialize(document: unknown): T {
+      if (!isObjectDocument(document)) {
+        throw new RecordValidationError(recordType, "invalid-document", "wire document must be an object");
+      }
+      for (const key of Object.keys(document)) {
+        if (!(key in fields)) {
+          throw new RecordValidationError(recordType, "unknown-field", `unknown field ${JSON.stringify(key)}`, key);
+        }
+      }
+      for (const required of requiredFields) {
+        if (!(required in document) || document[required] === undefined) {
+          throw new RecordValidationError(recordType, "missing-field", `required field ${required} is missing`, required);
+        }
+      }
+      const result: Record<string, unknown> = {};
+      for (const [field, spec] of Object.entries(fields)) {
+        const value = document[field];
+        if (value !== undefined) {
+          result[field] = deserializeField(spec, value, recordType, field);
+        }
+      }
+      return result as T;
+    },
+  };
+}
+
+function enumSpec(values: readonly string[]): FieldSpec {
+  return { type: "enum", values };
+}
+
+const stringField: FieldSpec = { type: "string", minLength: 1 };
+const optionalStringField: FieldSpec = { type: "string" };
+const booleanField: FieldSpec = { type: "boolean" };
+const bigintField: FieldSpec = { type: "bigint" };
+const timestampField: FieldSpec = { type: "timestamp" };
+const objectField: FieldSpec = { type: "object" };
+const arrayField: FieldSpec = { type: "array" };
+const integerField: FieldSpec = { type: "integer", min: 0 };
+const tenantIdField: FieldSpec = { type: "tenantId" };
+const tenantKeyField: FieldSpec = { type: "tenantKey" };
+const databaseIdField: FieldSpec = { type: "databaseId" };
+const uuidV7Field: FieldSpec = { type: "uuidv7" };
+const schemaFingerprintField: FieldSpec = { type: "schemaFingerprint" };
+
+export const tenantRecordCodec = createRecordCodec<TenantRecord>(
+  "TenantRecord",
+  {
+    tenantId: tenantIdField,
+    tenantKey: tenantKeyField,
+    isolation: enumSpec(ISOLATION_MODES),
+    state: enumSpec(TENANT_LIFECYCLE_STATES),
+    namespaceId: stringField,
+    databaseId: databaseIdField,
+    shardId: { type: "integer", min: 0, max: 4095 },
+    physicalShardIndex: integerField,
+    schemaName: stringField,
+    schemaUnitId: stringField,
+    retentionClass: stringField,
+    retentionUntil: timestampField,
+    legalHoldId: stringField,
+    lifecycleGeneration: bigintField,
+    createdAt: timestampField,
+    updatedAt: timestampField,
+    recordVersion: bigintField,
+  },
+  ["tenantKey", "isolation", "state", "lifecycleGeneration", "createdAt", "updatedAt", "recordVersion"],
+);
+
+export const lifecycleOperationRecordCodec = createRecordCodec<LifecycleOperationRecord>(
+  "LifecycleOperationRecord",
+  {
+    operationId: uuidV7Field,
+    idempotencyKey: stringField,
+    tenantKey: tenantKeyField,
+    tenantIdHash: stringField,
+    kind: enumSpec(LIFECYCLE_OPERATION_KINDS),
+    state: enumSpec(LIFECYCLE_OPERATION_STATES),
+    priorTenantState: enumSpec(TENANT_LIFECYCLE_STATES),
+    targetTenantState: enumSpec(TENANT_LIFECYCLE_STATES),
+    artifactIds: arrayField,
+    checkpoint: objectField,
+    errorCode: stringField,
+    actorRef: stringField,
+    reason: optionalStringField,
+    approvalRef: stringField,
+    createdAt: timestampField,
+    updatedAt: timestampField,
+    completedAt: timestampField,
+    recordVersion: bigintField,
+  },
+  ["operationId", "idempotencyKey", "tenantKey", "kind", "state", "actorRef", "reason", "createdAt", "updatedAt", "recordVersion"],
+);
+
+export const retentionPolicyCodec = createRecordCodec<RetentionPolicy>(
+  "RetentionPolicy",
+  {
+    retentionClass: stringField,
+    movementArtifactRetention: bigintField,
+    quarantineRetention: bigintField,
+    backupRetention: bigintField,
+    archiveRetention: bigintField,
+    exportRetention: bigintField,
+    downloadGrantTtl: bigintField,
+    privacyTombstoneRetention: bigintField,
+    requireExplicitProductionReview: booleanField,
+    recordVersion: bigintField,
+  },
+  [
+    "retentionClass",
+    "movementArtifactRetention",
+    "quarantineRetention",
+    "backupRetention",
+    "archiveRetention",
+    "exportRetention",
+    "downloadGrantTtl",
+    "privacyTombstoneRetention",
+    "requireExplicitProductionReview",
+    "recordVersion",
+  ],
+);
+
+export const legalHoldCodec = createRecordCodec<LegalHold>(
+  "LegalHold",
+  {
+    legalHoldId: stringField,
+    tenantKey: tenantKeyField,
+    scope: stringField,
+    authorityRef: stringField,
+    reason: optionalStringField,
+    createdAt: timestampField,
+    expiresAt: timestampField,
+    state: enumSpec(LEGAL_HOLD_STATES),
+    recordVersion: bigintField,
+  },
+  ["legalHoldId", "scope", "authorityRef", "reason", "createdAt", "expiresAt", "state", "recordVersion"],
+);
+
+export const artifactRecordCodec = createRecordCodec<ArtifactRecord>(
+  "ArtifactRecord",
+  {
+    artifactId: uuidV7Field,
+    tenantKey: tenantKeyField,
+    databaseId: databaseIdField,
+    purpose: enumSpec(ARTIFACT_PURPOSES),
+    state: enumSpec(ARTIFACT_RECORD_STATES),
+    locator: objectField,
+    manifestSha256: schemaFingerprintField,
+    retentionClass: stringField,
+    retainUntil: timestampField,
+    legalHoldId: stringField,
+    createdAt: timestampField,
+    validatedAt: timestampField,
+    purgedAt: timestampField,
+    recordVersion: bigintField,
+  },
+  ["artifactId", "purpose", "state", "locator", "manifestSha256", "retentionClass", "createdAt", "recordVersion"],
+);
+
+const tenantArtifactManifestHeaderFields = {
+  formatVersion: { type: "integer", min: 1, max: 1 } as FieldSpec,
+  envelope: enumSpec(["tdba1"]),
+  artifactId: uuidV7Field,
+  purpose: enumSpec(ARTIFACT_PURPOSES),
+  artifactKind: enumSpec(ARTIFACT_KINDS),
+  engine: enumSpec(ARTIFACT_ENGINES),
+  isolation: enumSpec(ISOLATION_MODES),
+  tenantKey: tenantKeyField,
+  databaseId: databaseIdField,
+  schemaName: stringField,
+  shardId: { type: "integer", min: 0, max: 4095 } as FieldSpec,
+  sourceInstanceId: stringField,
+  sourceOwnerEpoch: bigintField,
+  movementId: uuidV7Field,
+  writeFenceId: uuidV7Field,
+  writeFenceSequence: bigintField,
+  backupSequence: bigintField,
+  coverage: enumSpec(ARTIFACT_COVERAGES),
+  schemaUnitId: stringField,
+  targetSchemaVersion: bigintField,
+  appliedSchemaVersion: bigintField,
+  schemaFingerprint: schemaFingerprintField,
+  sqliteApplicationId: { type: "integer", min: -2147483648, max: 2147483647 } as FieldSpec,
+  tenantDbMetadataVersion: bigintField,
+  tableManifest: arrayField,
+  sharedDependencyManifest: arrayField,
+  payloadMediaType: stringField,
+  compression: enumSpec(ARTIFACT_COMPRESSIONS),
+  encryption: objectField,
+  payloadByteLength: bigintField,
+  payloadSha256: schemaFingerprintField,
+  createdAt: timestampField,
+};
+
+const tenantArtifactManifestRequiredFields = [
+  "formatVersion",
+  "envelope",
+  "artifactId",
+  "purpose",
+  "artifactKind",
+  "engine",
+  "isolation",
+  "coverage",
+  "payloadMediaType",
+  "compression",
+  "payloadByteLength",
+  "createdAt",
+] as const;
+
+export const tenantArtifactManifestHeaderCodec = createRecordCodec<TenantArtifactManifestHeader>(
+  "TenantArtifactManifestHeader",
+  tenantArtifactManifestHeaderFields,
+  tenantArtifactManifestRequiredFields,
+);
+
+export const tenantArtifactManifestCodec = createRecordCodec<TenantArtifactManifest>(
+  "TenantArtifactManifest",
+  {
+    ...tenantArtifactManifestHeaderFields,
+    storedByteLength: bigintField,
+    storedSha256: schemaFingerprintField,
+  },
+  [...tenantArtifactManifestRequiredFields, "storedByteLength", "storedSha256"],
+);
+
+export const downloadGrantCodec = createRecordCodec<DownloadGrant>(
+  "DownloadGrant",
+  {
+    grantId: uuidV7Field,
+    exportId: uuidV7Field,
+    tenantKey: tenantKeyField,
+    state: enumSpec(DOWNLOAD_GRANT_STATES),
+    requesterRef: stringField,
+    delivery: enumSpec(DOWNLOAD_GRANT_DELIVERIES),
+    expiresAt: timestampField,
+    maxDownloads: { type: "integer", min: 1 } as FieldSpec,
+    downloadCount: integerField,
+    createdAt: timestampField,
+    lastDownloadedAt: timestampField,
+    revokedAt: timestampField,
+    recordVersion: bigintField,
+  },
+  ["grantId", "exportId", "tenantKey", "state", "requesterRef", "delivery", "expiresAt", "downloadCount", "createdAt", "recordVersion"],
+);
+
+export const tenantDataInventoryCodec = createRecordCodec<TenantDataInventory>(
+  "TenantDataInventory",
+  {
+    inventoryVersion: stringField,
+    tables: arrayField,
+    externalObjectRefs: arrayField,
+  },
+  ["inventoryVersion", "tables"],
+);
+
+export const erasureRecordCodec = createRecordCodec<ErasureRecord>(
+  "ErasureRecord",
+  {
+    erasureId: uuidV7Field,
+    tenantKey: tenantKeyField,
+    dataSubjectRef: stringField,
+    scope: enumSpec(ERASURE_SCOPES),
+    state: enumSpec(ERASURE_STATES),
+    legalException: objectField,
+    requestedAt: timestampField,
+    dueAt: timestampField,
+    copyPropagation: objectField,
+    suppressionRequiredUntil: timestampField,
+    evidenceHash: schemaFingerprintField,
+    completedAt: timestampField,
+    recordVersion: bigintField,
+  },
+  ["erasureId", "scope", "state", "requestedAt", "dueAt", "copyPropagation", "suppressionRequiredUntil", "recordVersion"],
+);
+
+export const placementNamespaceCodec = createRecordCodec<PlacementNamespace>(
+  "PlacementNamespace",
+  {
+    namespaceId: stringField,
+    virtualShardCount: { type: "integer", min: 256, max: 4096 } as FieldSpec,
+    queryPhysicalShardGroupSize: { type: "integer", min: 1, max: 64 } as FieldSpec,
+    hashAlgorithm: enumSpec(["sha256-first8be-mod-v"]),
+    hashVersion: { type: "integer", min: 1, max: 1 } as FieldSpec,
+    state: enumSpec(PLACEMENT_NAMESPACE_STATES),
+    createdAt: timestampField,
+    recordVersion: bigintField,
+  },
+  ["namespaceId", "virtualShardCount", "queryPhysicalShardGroupSize", "hashAlgorithm", "hashVersion", "state", "createdAt", "recordVersion"],
+);
+
+export const physicalShardRecordCodec = createRecordCodec<PhysicalShardRecord>(
+  "PhysicalShardRecord",
+  {
+    namespaceId: stringField,
+    physicalShardIndex: integerField,
+    databaseId: databaseIdField,
+    firstShardId: { type: "integer", min: 0, max: 4095 } as FieldSpec,
+    shardCount: { type: "integer", min: 1 } as FieldSpec,
+    state: enumSpec(PHYSICAL_SHARD_STATES),
+    schemaUnitId: stringField,
+    createdAt: timestampField,
+    updatedAt: timestampField,
+    recordVersion: bigintField,
+  },
+  ["namespaceId", "physicalShardIndex", "databaseId", "firstShardId", "shardCount", "state", "schemaUnitId", "createdAt", "updatedAt", "recordVersion"],
+);
+
+export const instanceRecordCodec = createRecordCodec<InstanceRecord>(
+  "InstanceRecord",
+  {
+    instanceId: stringField,
+    incarnationId: stringField,
+    state: enumSpec(INSTANCE_STATES),
+    storageAffinity: stringField,
+    capacityWeight: { type: "number" } as FieldSpec,
+    endpoint: stringField,
+    startedAt: timestampField,
+    lastHeartbeatAt: timestampField,
+    metadata: objectField,
+    recordVersion: bigintField,
+  },
+  ["instanceId", "incarnationId", "state", "storageAffinity", "startedAt", "recordVersion"],
+);
+
+export const shardAssignmentCodec = createRecordCodec<ShardAssignment>(
+  "ShardAssignment",
+  {
+    namespaceId: stringField,
+    shardId: { type: "integer", min: 0, max: 4095 } as FieldSpec,
+    ownerInstanceId: stringField,
+    state: enumSpec(SHARD_ASSIGNMENT_STATES),
+    generation: bigintField,
+    targetInstanceId: stringField,
+    activeBatchId: uuidV7Field,
+    updatedAt: timestampField,
+    recordVersion: bigintField,
+  },
+  ["namespaceId", "shardId", "ownerInstanceId", "state", "generation", "updatedAt", "recordVersion"],
+);
+
+export const placementRecordCodec = createRecordCodec<PlacementRecord>(
+  "PlacementRecord",
+  {
+    databaseId: databaseIdField,
+    tenantKey: tenantKeyField,
+    shardId: { type: "integer", min: 0, max: 4095 } as FieldSpec,
+    physicalShardIndex: integerField,
+    ownerInstanceId: stringField,
+    ownerEpoch: bigintField,
+    state: enumSpec(PLACEMENT_STATES),
+    dataReadiness: enumSpec(DATA_READINESS_STATES),
+    targetInstanceId: stringField,
+    activeMovementId: uuidV7Field,
+    activationBarrierBatchId: uuidV7Field,
+    writeFenceId: uuidV7Field,
+    writeFenceSequence: bigintField,
+    schemaFreezeId: uuidV7Field,
+    storageUri: stringField,
+    schemaFingerprint: schemaFingerprintField,
+    recordVersion: bigintField,
+    updatedAt: timestampField,
+  },
+  ["databaseId", "shardId", "ownerInstanceId", "ownerEpoch", "state", "dataReadiness", "storageUri", "recordVersion", "updatedAt"],
+);
+
+export const movementRecordCodec = createRecordCodec<MovementRecord>(
+  "MovementRecord",
+  {
+    movementId: uuidV7Field,
+    idempotencyKey: stringField,
+    databaseId: databaseIdField,
+    shardId: { type: "integer", min: 0, max: 4095 } as FieldSpec,
+    batchId: uuidV7Field,
+    kind: enumSpec(MOVEMENT_KINDS),
+    sourceInstanceId: stringField,
+    targetInstanceId: stringField,
+    sourceOwnerEpoch: bigintField,
+    sourceParticipation: enumSpec(SOURCE_PARTICIPATION_STATES),
+    state: enumSpec(MOVEMENT_STATES),
+    schemaFreezeId: uuidV7Field,
+    writeFenceId: uuidV7Field,
+    prefetchArtifactId: uuidV7Field,
+    finalArtifactId: uuidV7Field,
+    bytesCopied: bigintField,
+    errorCode: stringField,
+    evidence: objectField,
+    createdAt: timestampField,
+    updatedAt: timestampField,
+    recordVersion: bigintField,
+  },
+  [
+    "movementId",
+    "idempotencyKey",
+    "databaseId",
+    "shardId",
+    "kind",
+    "sourceInstanceId",
+    "targetInstanceId",
+    "sourceOwnerEpoch",
+    "sourceParticipation",
+    "state",
+    "createdAt",
+    "updatedAt",
+    "recordVersion",
+  ],
+);
+
+export const redistributionPlanCodec = createRecordCodec<RedistributionPlan>(
+  "RedistributionPlan",
+  {
+    planId: uuidV7Field,
+    namespaceId: stringField,
+    state: enumSpec(REDISTRIBUTION_PLAN_STATES),
+    membershipSnapshot: objectField,
+    batchIds: arrayField,
+    reason: optionalStringField,
+    createdAt: timestampField,
+    updatedAt: timestampField,
+    recordVersion: bigintField,
+  },
+  ["planId", "namespaceId", "state", "membershipSnapshot", "batchIds", "reason", "createdAt", "updatedAt", "recordVersion"],
+);
+
+export const shardMovementBatchCodec = createRecordCodec<ShardMovementBatch>(
+  "ShardMovementBatch",
+  {
+    batchId: uuidV7Field,
+    planId: uuidV7Field,
+    firstShardId: { type: "integer", min: 0, max: 4095 } as FieldSpec,
+    shardCount: { type: "integer", min: 1, max: 64 } as FieldSpec,
+    sourceInstanceId: stringField,
+    targetInstanceId: stringField,
+    assignmentGeneration: bigintField,
+    state: enumSpec(SHARD_MOVEMENT_BATCH_STATES),
+    items: arrayField,
+    createdAt: timestampField,
+    updatedAt: timestampField,
+    recordVersion: bigintField,
+  },
+  [
+    "batchId",
+    "planId",
+    "firstShardId",
+    "shardCount",
+    "sourceInstanceId",
+    "targetInstanceId",
+    "assignmentGeneration",
+    "state",
+    "items",
+    "createdAt",
+    "updatedAt",
+    "recordVersion",
+  ],
+);
+
+export const schemaUnitRecordCodec = createRecordCodec<SchemaUnitRecord>(
+  "SchemaUnitRecord",
+  {
+    schemaUnitId: stringField,
+    engine: enumSpec(ARTIFACT_ENGINES),
+    scope: enumSpec(SCHEMA_UNIT_SCOPES),
+    databaseId: databaseIdField,
+    tenantKey: tenantKeyField,
+    schemaName: stringField,
+    targetSchemaVersion: bigintField,
+    appliedSchemaVersion: bigintField,
+    minimumToleratedSchemaVersion: bigintField,
+    schemaFingerprint: schemaFingerprintField,
+    state: enumSpec(SCHEMA_UNIT_STATES),
+    claimedBy: stringField,
+    claimToken: stringField,
+    claimExpiresAt: timestampField,
+    attempts: integerField,
+    lastError: stringField,
+    updatedAt: timestampField,
+    recordVersion: bigintField,
+  },
+  ["schemaUnitId", "engine", "scope", "targetSchemaVersion", "minimumToleratedSchemaVersion", "state", "attempts", "updatedAt", "recordVersion"],
+);
+
+export const attestationEvidenceCodec = createRecordCodec<AttestationEvidence>(
+  "AttestationEvidence",
+  {
+    kind: enumSpec(ATTESTATION_KINDS),
+    authorityRef: stringField,
+    proofRef: stringField,
+    createdAt: timestampField,
+    expiresAt: timestampField,
+    reversible: booleanField,
+  },
+  ["kind", "authorityRef", "createdAt", "reversible"],
+);
+
+export const auditEventCodec = createRecordCodec<AuditEvent>(
+  "AuditEvent",
+  {
+    eventId: uuidV7Field,
+    eventType: stringField,
+    actorRef: stringField,
+    tenantKey: tenantKeyField,
+    operationId: uuidV7Field,
+    artifactId: uuidV7Field,
+    outcome: enumSpec(AUDIT_OUTCOMES),
+    reason: optionalStringField,
+    evidenceHash: schemaFingerprintField,
+    createdAt: timestampField,
+    privacyClass: enumSpec(AUDIT_PRIVACY_CLASSES),
+  },
+  ["eventId", "eventType", "actorRef", "outcome", "createdAt", "privacyClass"],
+);
+
+export const recordCodecs = {
+  TenantRecord: tenantRecordCodec,
+  LifecycleOperationRecord: lifecycleOperationRecordCodec,
+  RetentionPolicy: retentionPolicyCodec,
+  LegalHold: legalHoldCodec,
+  ArtifactRecord: artifactRecordCodec,
+  TenantArtifactManifestHeader: tenantArtifactManifestHeaderCodec,
+  TenantArtifactManifest: tenantArtifactManifestCodec,
+  DownloadGrant: downloadGrantCodec,
+  TenantDataInventory: tenantDataInventoryCodec,
+  ErasureRecord: erasureRecordCodec,
+  PlacementNamespace: placementNamespaceCodec,
+  PhysicalShardRecord: physicalShardRecordCodec,
+  InstanceRecord: instanceRecordCodec,
+  ShardAssignment: shardAssignmentCodec,
+  PlacementRecord: placementRecordCodec,
+  MovementRecord: movementRecordCodec,
+  RedistributionPlan: redistributionPlanCodec,
+  ShardMovementBatch: shardMovementBatchCodec,
+  SchemaUnitRecord: schemaUnitRecordCodec,
+  AttestationEvidence: attestationEvidenceCodec,
+  AuditEvent: auditEventCodec,
+} as const;
+
+export type RecordCodecName = keyof typeof recordCodecs;
+
+export function serializeControlPlaneRecord<T>(codec: RecordCodec<T>, record: T): string {
+  return canonicalJson(codec.serialize(record));
+}
+
+export function deserializeControlPlaneRecord<T>(codec: RecordCodec<T>, canonicalDocument: string): T {
+  return codec.deserialize(parseCanonicalJson(canonicalDocument));
+}

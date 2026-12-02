@@ -1,0 +1,4398 @@
+[
+  {
+    "id": "TDB-CORE0-ERR-001",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "TENANT_NOT_FOUND",
+          "op": "tenant-db.test.wire",
+          "backend": "sqlite",
+          "isolation": "sqlite-database",
+          "retryable": true,
+          "message": "safe diagnostic 0",
+          "details": {
+            "sequence": 0,
+            "errorClass": "phase0"
+          },
+          "cause": {
+            "code": "DATABASE_BUSY",
+            "op": "tenant-db.test.cause",
+            "retryable": true,
+            "message": "safe nested cause"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "TENANT_NOT_FOUND",
+          "op": "tenant-db.test.wire",
+          "backend": "sqlite",
+          "isolation": "sqlite-database",
+          "retryable": true,
+          "message": "safe diagnostic 0",
+          "details": {
+            "sequence": 0,
+            "errorClass": "phase0"
+          },
+          "cause": {
+            "code": "DATABASE_BUSY",
+            "op": "tenant-db.test.cause",
+            "retryable": true,
+            "message": "safe nested cause"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_NOT_FOUND",
+              "op": "tenant-db.test.wire",
+              "backend": "sqlite",
+              "isolation": "sqlite-database",
+              "retryable": true,
+              "message": "safe diagnostic 0",
+              "details": {
+                "sequence": 0,
+                "errorClass": "phase0"
+              },
+              "cause": {
+                "code": "DATABASE_BUSY",
+                "op": "tenant-db.test.cause",
+                "retryable": true,
+                "message": "safe nested cause"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_NOT_FOUND",
+              "op": "tenant-db.test.wire",
+              "backend": "sqlite",
+              "isolation": "sqlite-database",
+              "retryable": true,
+              "message": "safe diagnostic 0",
+              "details": {
+                "sequence": 0,
+                "errorClass": "phase0"
+              },
+              "cause": {
+                "code": "DATABASE_BUSY",
+                "op": "tenant-db.test.cause",
+                "retryable": true,
+                "message": "safe nested cause"
+              }
+            },
+            "code": "TENANT_NOT_FOUND",
+            "retryable": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-002",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "TENANT_CONTEXT_MISSING",
+          "op": "tenant-db.test.wire",
+          "backend": "postgres",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 1",
+          "details": {
+            "sequence": 1,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "TENANT_CONTEXT_MISSING",
+          "op": "tenant-db.test.wire",
+          "backend": "postgres",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 1",
+          "details": {
+            "sequence": 1,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_CONTEXT_MISSING",
+              "op": "tenant-db.test.wire",
+              "backend": "postgres",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 1",
+              "details": {
+                "sequence": 1,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_CONTEXT_MISSING",
+              "op": "tenant-db.test.wire",
+              "backend": "postgres",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 1",
+              "details": {
+                "sequence": 1,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "TENANT_CONTEXT_MISSING",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-003",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "TENANT_UNAUTHORIZED",
+          "op": "tenant-db.test.wire",
+          "backend": "registry",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 2",
+          "details": {
+            "sequence": 2,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "TENANT_UNAUTHORIZED",
+          "op": "tenant-db.test.wire",
+          "backend": "registry",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 2",
+          "details": {
+            "sequence": 2,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_UNAUTHORIZED",
+              "op": "tenant-db.test.wire",
+              "backend": "registry",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 2",
+              "details": {
+                "sequence": 2,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_UNAUTHORIZED",
+              "op": "tenant-db.test.wire",
+              "backend": "registry",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 2",
+              "details": {
+                "sequence": 2,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "TENANT_UNAUTHORIZED",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-004",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "TENANT_PROVISIONING",
+          "op": "tenant-db.test.wire",
+          "backend": "transport",
+          "isolation": "postgres-query",
+          "retryable": true,
+          "message": "safe diagnostic 3",
+          "details": {
+            "sequence": 3,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "TENANT_PROVISIONING",
+          "op": "tenant-db.test.wire",
+          "backend": "transport",
+          "isolation": "postgres-query",
+          "retryable": true,
+          "message": "safe diagnostic 3",
+          "details": {
+            "sequence": 3,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_PROVISIONING",
+              "op": "tenant-db.test.wire",
+              "backend": "transport",
+              "isolation": "postgres-query",
+              "retryable": true,
+              "message": "safe diagnostic 3",
+              "details": {
+                "sequence": 3,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_PROVISIONING",
+              "op": "tenant-db.test.wire",
+              "backend": "transport",
+              "isolation": "postgres-query",
+              "retryable": true,
+              "message": "safe diagnostic 3",
+              "details": {
+                "sequence": 3,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "TENANT_PROVISIONING",
+            "retryable": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-005",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "TENANT_SUSPENDED",
+          "op": "tenant-db.test.wire",
+          "backend": "replication",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 4",
+          "details": {
+            "sequence": 4,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "TENANT_SUSPENDED",
+          "op": "tenant-db.test.wire",
+          "backend": "replication",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 4",
+          "details": {
+            "sequence": 4,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_SUSPENDED",
+              "op": "tenant-db.test.wire",
+              "backend": "replication",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 4",
+              "details": {
+                "sequence": 4,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_SUSPENDED",
+              "op": "tenant-db.test.wire",
+              "backend": "replication",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 4",
+              "details": {
+                "sequence": 4,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "TENANT_SUSPENDED",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-006",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "TENANT_ARCHIVED",
+          "op": "tenant-db.test.wire",
+          "backend": "sqlite",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 5",
+          "details": {
+            "sequence": 5,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "TENANT_ARCHIVED",
+          "op": "tenant-db.test.wire",
+          "backend": "sqlite",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 5",
+          "details": {
+            "sequence": 5,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_ARCHIVED",
+              "op": "tenant-db.test.wire",
+              "backend": "sqlite",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 5",
+              "details": {
+                "sequence": 5,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_ARCHIVED",
+              "op": "tenant-db.test.wire",
+              "backend": "sqlite",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 5",
+              "details": {
+                "sequence": 5,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "TENANT_ARCHIVED",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-007",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "TENANT_RESTORING",
+          "op": "tenant-db.test.wire",
+          "backend": "postgres",
+          "isolation": "sqlite-database",
+          "retryable": true,
+          "message": "safe diagnostic 6",
+          "details": {
+            "sequence": 6,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "TENANT_RESTORING",
+          "op": "tenant-db.test.wire",
+          "backend": "postgres",
+          "isolation": "sqlite-database",
+          "retryable": true,
+          "message": "safe diagnostic 6",
+          "details": {
+            "sequence": 6,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_RESTORING",
+              "op": "tenant-db.test.wire",
+              "backend": "postgres",
+              "isolation": "sqlite-database",
+              "retryable": true,
+              "message": "safe diagnostic 6",
+              "details": {
+                "sequence": 6,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_RESTORING",
+              "op": "tenant-db.test.wire",
+              "backend": "postgres",
+              "isolation": "sqlite-database",
+              "retryable": true,
+              "message": "safe diagnostic 6",
+              "details": {
+                "sequence": 6,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "TENANT_RESTORING",
+            "retryable": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-008",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "TENANT_DELETING",
+          "op": "tenant-db.test.wire",
+          "backend": "registry",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 7",
+          "details": {
+            "sequence": 7,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "TENANT_DELETING",
+          "op": "tenant-db.test.wire",
+          "backend": "registry",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 7",
+          "details": {
+            "sequence": 7,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_DELETING",
+              "op": "tenant-db.test.wire",
+              "backend": "registry",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 7",
+              "details": {
+                "sequence": 7,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_DELETING",
+              "op": "tenant-db.test.wire",
+              "backend": "registry",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 7",
+              "details": {
+                "sequence": 7,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "TENANT_DELETING",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-009",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "TENANT_DELETED",
+          "op": "tenant-db.test.wire",
+          "backend": "transport",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 8",
+          "details": {
+            "sequence": 8,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "TENANT_DELETED",
+          "op": "tenant-db.test.wire",
+          "backend": "transport",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 8",
+          "details": {
+            "sequence": 8,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_DELETED",
+              "op": "tenant-db.test.wire",
+              "backend": "transport",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 8",
+              "details": {
+                "sequence": 8,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_DELETED",
+              "op": "tenant-db.test.wire",
+              "backend": "transport",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 8",
+              "details": {
+                "sequence": 8,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "TENANT_DELETED",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-010",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "TENANT_ERASING",
+          "op": "tenant-db.test.wire",
+          "backend": "replication",
+          "isolation": "postgres-query",
+          "retryable": true,
+          "message": "safe diagnostic 9",
+          "details": {
+            "sequence": 9,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "TENANT_ERASING",
+          "op": "tenant-db.test.wire",
+          "backend": "replication",
+          "isolation": "postgres-query",
+          "retryable": true,
+          "message": "safe diagnostic 9",
+          "details": {
+            "sequence": 9,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_ERASING",
+              "op": "tenant-db.test.wire",
+              "backend": "replication",
+              "isolation": "postgres-query",
+              "retryable": true,
+              "message": "safe diagnostic 9",
+              "details": {
+                "sequence": 9,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_ERASING",
+              "op": "tenant-db.test.wire",
+              "backend": "replication",
+              "isolation": "postgres-query",
+              "retryable": true,
+              "message": "safe diagnostic 9",
+              "details": {
+                "sequence": 9,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "TENANT_ERASING",
+            "retryable": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-011",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "TENANT_ERASED",
+          "op": "tenant-db.test.wire",
+          "backend": "sqlite",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 10",
+          "details": {
+            "sequence": 10,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "TENANT_ERASED",
+          "op": "tenant-db.test.wire",
+          "backend": "sqlite",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 10",
+          "details": {
+            "sequence": 10,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_ERASED",
+              "op": "tenant-db.test.wire",
+              "backend": "sqlite",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 10",
+              "details": {
+                "sequence": 10,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_ERASED",
+              "op": "tenant-db.test.wire",
+              "backend": "sqlite",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 10",
+              "details": {
+                "sequence": 10,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "TENANT_ERASED",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-012",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "TENANT_STATE_CONFLICT",
+          "op": "tenant-db.test.wire",
+          "backend": "postgres",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 11",
+          "details": {
+            "sequence": 11,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "TENANT_STATE_CONFLICT",
+          "op": "tenant-db.test.wire",
+          "backend": "postgres",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 11",
+          "details": {
+            "sequence": 11,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_STATE_CONFLICT",
+              "op": "tenant-db.test.wire",
+              "backend": "postgres",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 11",
+              "details": {
+                "sequence": 11,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TENANT_STATE_CONFLICT",
+              "op": "tenant-db.test.wire",
+              "backend": "postgres",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 11",
+              "details": {
+                "sequence": 11,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "TENANT_STATE_CONFLICT",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-013",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "PROVISIONING_FAILED",
+          "op": "tenant-db.test.wire",
+          "backend": "registry",
+          "isolation": "sqlite-database",
+          "retryable": true,
+          "message": "safe diagnostic 12",
+          "details": {
+            "sequence": 12,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "PROVISIONING_FAILED",
+          "op": "tenant-db.test.wire",
+          "backend": "registry",
+          "isolation": "sqlite-database",
+          "retryable": true,
+          "message": "safe diagnostic 12",
+          "details": {
+            "sequence": 12,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "PROVISIONING_FAILED",
+              "op": "tenant-db.test.wire",
+              "backend": "registry",
+              "isolation": "sqlite-database",
+              "retryable": true,
+              "message": "safe diagnostic 12",
+              "details": {
+                "sequence": 12,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "PROVISIONING_FAILED",
+              "op": "tenant-db.test.wire",
+              "backend": "registry",
+              "isolation": "sqlite-database",
+              "retryable": true,
+              "message": "safe diagnostic 12",
+              "details": {
+                "sequence": 12,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "PROVISIONING_FAILED",
+            "retryable": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-014",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "PROVISIONING_BLOCKED",
+          "op": "tenant-db.test.wire",
+          "backend": "transport",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 13",
+          "details": {
+            "sequence": 13,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "PROVISIONING_BLOCKED",
+          "op": "tenant-db.test.wire",
+          "backend": "transport",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 13",
+          "details": {
+            "sequence": 13,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "PROVISIONING_BLOCKED",
+              "op": "tenant-db.test.wire",
+              "backend": "transport",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 13",
+              "details": {
+                "sequence": 13,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "PROVISIONING_BLOCKED",
+              "op": "tenant-db.test.wire",
+              "backend": "transport",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 13",
+              "details": {
+                "sequence": 13,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "PROVISIONING_BLOCKED",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-015",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "LIFECYCLE_OPERATION_CONFLICT",
+          "op": "tenant-db.test.wire",
+          "backend": "replication",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 14",
+          "details": {
+            "sequence": 14,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "LIFECYCLE_OPERATION_CONFLICT",
+          "op": "tenant-db.test.wire",
+          "backend": "replication",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 14",
+          "details": {
+            "sequence": 14,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "LIFECYCLE_OPERATION_CONFLICT",
+              "op": "tenant-db.test.wire",
+              "backend": "replication",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 14",
+              "details": {
+                "sequence": 14,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "LIFECYCLE_OPERATION_CONFLICT",
+              "op": "tenant-db.test.wire",
+              "backend": "replication",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 14",
+              "details": {
+                "sequence": 14,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "LIFECYCLE_OPERATION_CONFLICT",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-016",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "EXPORT_NOT_FOUND",
+          "op": "tenant-db.test.wire",
+          "backend": "sqlite",
+          "isolation": "postgres-query",
+          "retryable": true,
+          "message": "safe diagnostic 15",
+          "details": {
+            "sequence": 15,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "EXPORT_NOT_FOUND",
+          "op": "tenant-db.test.wire",
+          "backend": "sqlite",
+          "isolation": "postgres-query",
+          "retryable": true,
+          "message": "safe diagnostic 15",
+          "details": {
+            "sequence": 15,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "EXPORT_NOT_FOUND",
+              "op": "tenant-db.test.wire",
+              "backend": "sqlite",
+              "isolation": "postgres-query",
+              "retryable": true,
+              "message": "safe diagnostic 15",
+              "details": {
+                "sequence": 15,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "EXPORT_NOT_FOUND",
+              "op": "tenant-db.test.wire",
+              "backend": "sqlite",
+              "isolation": "postgres-query",
+              "retryable": true,
+              "message": "safe diagnostic 15",
+              "details": {
+                "sequence": 15,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "EXPORT_NOT_FOUND",
+            "retryable": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-017",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "DOWNLOAD_GRANT_EXPIRED",
+          "op": "tenant-db.test.wire",
+          "backend": "postgres",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 16",
+          "details": {
+            "sequence": 16,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "DOWNLOAD_GRANT_EXPIRED",
+          "op": "tenant-db.test.wire",
+          "backend": "postgres",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 16",
+          "details": {
+            "sequence": 16,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "DOWNLOAD_GRANT_EXPIRED",
+              "op": "tenant-db.test.wire",
+              "backend": "postgres",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 16",
+              "details": {
+                "sequence": 16,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "DOWNLOAD_GRANT_EXPIRED",
+              "op": "tenant-db.test.wire",
+              "backend": "postgres",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 16",
+              "details": {
+                "sequence": 16,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "DOWNLOAD_GRANT_EXPIRED",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-018",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "ARCHIVE_NOT_FOUND",
+          "op": "tenant-db.test.wire",
+          "backend": "registry",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 17",
+          "details": {
+            "sequence": 17,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "ARCHIVE_NOT_FOUND",
+          "op": "tenant-db.test.wire",
+          "backend": "registry",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 17",
+          "details": {
+            "sequence": 17,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "ARCHIVE_NOT_FOUND",
+              "op": "tenant-db.test.wire",
+              "backend": "registry",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 17",
+              "details": {
+                "sequence": 17,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "ARCHIVE_NOT_FOUND",
+              "op": "tenant-db.test.wire",
+              "backend": "registry",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 17",
+              "details": {
+                "sequence": 17,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "ARCHIVE_NOT_FOUND",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-019",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "RESTORE_AFTER_ERASURE",
+          "op": "tenant-db.test.wire",
+          "backend": "transport",
+          "isolation": "sqlite-database",
+          "retryable": true,
+          "message": "safe diagnostic 18",
+          "details": {
+            "sequence": 18,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "RESTORE_AFTER_ERASURE",
+          "op": "tenant-db.test.wire",
+          "backend": "transport",
+          "isolation": "sqlite-database",
+          "retryable": true,
+          "message": "safe diagnostic 18",
+          "details": {
+            "sequence": 18,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "RESTORE_AFTER_ERASURE",
+              "op": "tenant-db.test.wire",
+              "backend": "transport",
+              "isolation": "sqlite-database",
+              "retryable": true,
+              "message": "safe diagnostic 18",
+              "details": {
+                "sequence": 18,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "RESTORE_AFTER_ERASURE",
+              "op": "tenant-db.test.wire",
+              "backend": "transport",
+              "isolation": "sqlite-database",
+              "retryable": true,
+              "message": "safe diagnostic 18",
+              "details": {
+                "sequence": 18,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "RESTORE_AFTER_ERASURE",
+            "retryable": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-020",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "LEGAL_HOLD_ACTIVE",
+          "op": "tenant-db.test.wire",
+          "backend": "replication",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 19",
+          "details": {
+            "sequence": 19,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "LEGAL_HOLD_ACTIVE",
+          "op": "tenant-db.test.wire",
+          "backend": "replication",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 19",
+          "details": {
+            "sequence": 19,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "LEGAL_HOLD_ACTIVE",
+              "op": "tenant-db.test.wire",
+              "backend": "replication",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 19",
+              "details": {
+                "sequence": 19,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "LEGAL_HOLD_ACTIVE",
+              "op": "tenant-db.test.wire",
+              "backend": "replication",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 19",
+              "details": {
+                "sequence": 19,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "LEGAL_HOLD_ACTIVE",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-021",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "RETENTION_NOT_EXPIRED",
+          "op": "tenant-db.test.wire",
+          "backend": "sqlite",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 20",
+          "details": {
+            "sequence": 20,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "RETENTION_NOT_EXPIRED",
+          "op": "tenant-db.test.wire",
+          "backend": "sqlite",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 20",
+          "details": {
+            "sequence": 20,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "RETENTION_NOT_EXPIRED",
+              "op": "tenant-db.test.wire",
+              "backend": "sqlite",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 20",
+              "details": {
+                "sequence": 20,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "RETENTION_NOT_EXPIRED",
+              "op": "tenant-db.test.wire",
+              "backend": "sqlite",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 20",
+              "details": {
+                "sequence": 20,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "RETENTION_NOT_EXPIRED",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-022",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "PRIVACY_INVENTORY_MISSING",
+          "op": "tenant-db.test.wire",
+          "backend": "postgres",
+          "isolation": "postgres-query",
+          "retryable": true,
+          "message": "safe diagnostic 21",
+          "details": {
+            "sequence": 21,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "PRIVACY_INVENTORY_MISSING",
+          "op": "tenant-db.test.wire",
+          "backend": "postgres",
+          "isolation": "postgres-query",
+          "retryable": true,
+          "message": "safe diagnostic 21",
+          "details": {
+            "sequence": 21,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "PRIVACY_INVENTORY_MISSING",
+              "op": "tenant-db.test.wire",
+              "backend": "postgres",
+              "isolation": "postgres-query",
+              "retryable": true,
+              "message": "safe diagnostic 21",
+              "details": {
+                "sequence": 21,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "PRIVACY_INVENTORY_MISSING",
+              "op": "tenant-db.test.wire",
+              "backend": "postgres",
+              "isolation": "postgres-query",
+              "retryable": true,
+              "message": "safe diagnostic 21",
+              "details": {
+                "sequence": 21,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "PRIVACY_INVENTORY_MISSING",
+            "retryable": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-023",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "HANDLE_EXHAUSTED",
+          "op": "tenant-db.test.wire",
+          "backend": "registry",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 22",
+          "details": {
+            "sequence": 22,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "HANDLE_EXHAUSTED",
+          "op": "tenant-db.test.wire",
+          "backend": "registry",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 22",
+          "details": {
+            "sequence": 22,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "HANDLE_EXHAUSTED",
+              "op": "tenant-db.test.wire",
+              "backend": "registry",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 22",
+              "details": {
+                "sequence": 22,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "HANDLE_EXHAUSTED",
+              "op": "tenant-db.test.wire",
+              "backend": "registry",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 22",
+              "details": {
+                "sequence": 22,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "HANDLE_EXHAUSTED",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-024",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "DATABASE_BUSY",
+          "op": "tenant-db.test.wire",
+          "backend": "transport",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 23",
+          "details": {
+            "sequence": 23,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "DATABASE_BUSY",
+          "op": "tenant-db.test.wire",
+          "backend": "transport",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 23",
+          "details": {
+            "sequence": 23,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "DATABASE_BUSY",
+              "op": "tenant-db.test.wire",
+              "backend": "transport",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 23",
+              "details": {
+                "sequence": 23,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "DATABASE_BUSY",
+              "op": "tenant-db.test.wire",
+              "backend": "transport",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 23",
+              "details": {
+                "sequence": 23,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "DATABASE_BUSY",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-025",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "DATABASE_CLOSED",
+          "op": "tenant-db.test.wire",
+          "backend": "replication",
+          "isolation": "sqlite-database",
+          "retryable": true,
+          "message": "safe diagnostic 24",
+          "details": {
+            "sequence": 24,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "DATABASE_CLOSED",
+          "op": "tenant-db.test.wire",
+          "backend": "replication",
+          "isolation": "sqlite-database",
+          "retryable": true,
+          "message": "safe diagnostic 24",
+          "details": {
+            "sequence": 24,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "DATABASE_CLOSED",
+              "op": "tenant-db.test.wire",
+              "backend": "replication",
+              "isolation": "sqlite-database",
+              "retryable": true,
+              "message": "safe diagnostic 24",
+              "details": {
+                "sequence": 24,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "DATABASE_CLOSED",
+              "op": "tenant-db.test.wire",
+              "backend": "replication",
+              "isolation": "sqlite-database",
+              "retryable": true,
+              "message": "safe diagnostic 24",
+              "details": {
+                "sequence": 24,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "DATABASE_CLOSED",
+            "retryable": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-026",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "DATABASE_CORRUPT",
+          "op": "tenant-db.test.wire",
+          "backend": "sqlite",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 25",
+          "details": {
+            "sequence": 25,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "DATABASE_CORRUPT",
+          "op": "tenant-db.test.wire",
+          "backend": "sqlite",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 25",
+          "details": {
+            "sequence": 25,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "DATABASE_CORRUPT",
+              "op": "tenant-db.test.wire",
+              "backend": "sqlite",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 25",
+              "details": {
+                "sequence": 25,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "DATABASE_CORRUPT",
+              "op": "tenant-db.test.wire",
+              "backend": "sqlite",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 25",
+              "details": {
+                "sequence": 25,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "DATABASE_CORRUPT",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-027",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "OWNER_NOT_FOUND",
+          "op": "tenant-db.test.wire",
+          "backend": "postgres",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 26",
+          "details": {
+            "sequence": 26,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "OWNER_NOT_FOUND",
+          "op": "tenant-db.test.wire",
+          "backend": "postgres",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 26",
+          "details": {
+            "sequence": 26,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "OWNER_NOT_FOUND",
+              "op": "tenant-db.test.wire",
+              "backend": "postgres",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 26",
+              "details": {
+                "sequence": 26,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "OWNER_NOT_FOUND",
+              "op": "tenant-db.test.wire",
+              "backend": "postgres",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 26",
+              "details": {
+                "sequence": 26,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "OWNER_NOT_FOUND",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-028",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "OWNER_FENCED",
+          "op": "tenant-db.test.wire",
+          "backend": "registry",
+          "isolation": "postgres-query",
+          "retryable": true,
+          "message": "safe diagnostic 27",
+          "details": {
+            "sequence": 27,
+            "errorClass": "phase0"
+          },
+          "ownerEpoch": "9223372036854775807",
+          "recordVersion": "-9223372036854775808"
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "OWNER_FENCED",
+          "op": "tenant-db.test.wire",
+          "backend": "registry",
+          "isolation": "postgres-query",
+          "retryable": true,
+          "message": "safe diagnostic 27",
+          "details": {
+            "sequence": 27,
+            "errorClass": "phase0"
+          },
+          "ownerEpoch": "9223372036854775807",
+          "recordVersion": "-9223372036854775808"
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "OWNER_FENCED",
+              "op": "tenant-db.test.wire",
+              "backend": "registry",
+              "isolation": "postgres-query",
+              "retryable": true,
+              "message": "safe diagnostic 27",
+              "details": {
+                "sequence": 27,
+                "errorClass": "phase0"
+              },
+              "ownerEpoch": "9223372036854775807",
+              "recordVersion": "-9223372036854775808"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "OWNER_FENCED",
+              "op": "tenant-db.test.wire",
+              "backend": "registry",
+              "isolation": "postgres-query",
+              "retryable": true,
+              "message": "safe diagnostic 27",
+              "details": {
+                "sequence": 27,
+                "errorClass": "phase0"
+              },
+              "ownerEpoch": "9223372036854775807",
+              "recordVersion": "-9223372036854775808"
+            },
+            "code": "OWNER_FENCED",
+            "retryable": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-029",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "STALE_EPOCH",
+          "op": "tenant-db.test.wire",
+          "backend": "transport",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 28",
+          "details": {
+            "sequence": 28,
+            "errorClass": "phase0"
+          },
+          "ownerEpoch": "9223372036854775807",
+          "recordVersion": "-9223372036854775808"
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "STALE_EPOCH",
+          "op": "tenant-db.test.wire",
+          "backend": "transport",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 28",
+          "details": {
+            "sequence": 28,
+            "errorClass": "phase0"
+          },
+          "ownerEpoch": "9223372036854775807",
+          "recordVersion": "-9223372036854775808"
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "STALE_EPOCH",
+              "op": "tenant-db.test.wire",
+              "backend": "transport",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 28",
+              "details": {
+                "sequence": 28,
+                "errorClass": "phase0"
+              },
+              "ownerEpoch": "9223372036854775807",
+              "recordVersion": "-9223372036854775808"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "STALE_EPOCH",
+              "op": "tenant-db.test.wire",
+              "backend": "transport",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 28",
+              "details": {
+                "sequence": 28,
+                "errorClass": "phase0"
+              },
+              "ownerEpoch": "9223372036854775807",
+              "recordVersion": "-9223372036854775808"
+            },
+            "code": "STALE_EPOCH",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-030",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "OWNER_MOVED",
+          "op": "tenant-db.test.wire",
+          "backend": "replication",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 29",
+          "details": {
+            "sequence": 29,
+            "errorClass": "phase0"
+          },
+          "ownerEpoch": "9223372036854775807",
+          "recordVersion": "-9223372036854775808"
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "OWNER_MOVED",
+          "op": "tenant-db.test.wire",
+          "backend": "replication",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 29",
+          "details": {
+            "sequence": 29,
+            "errorClass": "phase0"
+          },
+          "ownerEpoch": "9223372036854775807",
+          "recordVersion": "-9223372036854775808"
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "OWNER_MOVED",
+              "op": "tenant-db.test.wire",
+              "backend": "replication",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 29",
+              "details": {
+                "sequence": 29,
+                "errorClass": "phase0"
+              },
+              "ownerEpoch": "9223372036854775807",
+              "recordVersion": "-9223372036854775808"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "OWNER_MOVED",
+              "op": "tenant-db.test.wire",
+              "backend": "replication",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 29",
+              "details": {
+                "sequence": 29,
+                "errorClass": "phase0"
+              },
+              "ownerEpoch": "9223372036854775807",
+              "recordVersion": "-9223372036854775808"
+            },
+            "code": "OWNER_MOVED",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-031",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "MIGRATION_FAILED",
+          "op": "tenant-db.test.wire",
+          "backend": "sqlite",
+          "isolation": "sqlite-database",
+          "retryable": true,
+          "message": "safe diagnostic 30",
+          "details": {
+            "sequence": 30,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "MIGRATION_FAILED",
+          "op": "tenant-db.test.wire",
+          "backend": "sqlite",
+          "isolation": "sqlite-database",
+          "retryable": true,
+          "message": "safe diagnostic 30",
+          "details": {
+            "sequence": 30,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "MIGRATION_FAILED",
+              "op": "tenant-db.test.wire",
+              "backend": "sqlite",
+              "isolation": "sqlite-database",
+              "retryable": true,
+              "message": "safe diagnostic 30",
+              "details": {
+                "sequence": 30,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "MIGRATION_FAILED",
+              "op": "tenant-db.test.wire",
+              "backend": "sqlite",
+              "isolation": "sqlite-database",
+              "retryable": true,
+              "message": "safe diagnostic 30",
+              "details": {
+                "sequence": 30,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "MIGRATION_FAILED",
+            "retryable": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-032",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "SCHEMA_FROZEN",
+          "op": "tenant-db.test.wire",
+          "backend": "postgres",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 31",
+          "details": {
+            "sequence": 31,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "SCHEMA_FROZEN",
+          "op": "tenant-db.test.wire",
+          "backend": "postgres",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 31",
+          "details": {
+            "sequence": 31,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "SCHEMA_FROZEN",
+              "op": "tenant-db.test.wire",
+              "backend": "postgres",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 31",
+              "details": {
+                "sequence": 31,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "SCHEMA_FROZEN",
+              "op": "tenant-db.test.wire",
+              "backend": "postgres",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 31",
+              "details": {
+                "sequence": 31,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "SCHEMA_FROZEN",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-033",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "RESOURCE_EXHAUSTED",
+          "op": "tenant-db.test.wire",
+          "backend": "registry",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 32",
+          "details": {
+            "sequence": 32,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "RESOURCE_EXHAUSTED",
+          "op": "tenant-db.test.wire",
+          "backend": "registry",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 32",
+          "details": {
+            "sequence": 32,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "RESOURCE_EXHAUSTED",
+              "op": "tenant-db.test.wire",
+              "backend": "registry",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 32",
+              "details": {
+                "sequence": 32,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "RESOURCE_EXHAUSTED",
+              "op": "tenant-db.test.wire",
+              "backend": "registry",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 32",
+              "details": {
+                "sequence": 32,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "RESOURCE_EXHAUSTED",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-034",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "BACKUP_FAILED",
+          "op": "tenant-db.test.wire",
+          "backend": "transport",
+          "isolation": "postgres-query",
+          "retryable": true,
+          "message": "safe diagnostic 33",
+          "details": {
+            "sequence": 33,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "BACKUP_FAILED",
+          "op": "tenant-db.test.wire",
+          "backend": "transport",
+          "isolation": "postgres-query",
+          "retryable": true,
+          "message": "safe diagnostic 33",
+          "details": {
+            "sequence": 33,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "BACKUP_FAILED",
+              "op": "tenant-db.test.wire",
+              "backend": "transport",
+              "isolation": "postgres-query",
+              "retryable": true,
+              "message": "safe diagnostic 33",
+              "details": {
+                "sequence": 33,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "BACKUP_FAILED",
+              "op": "tenant-db.test.wire",
+              "backend": "transport",
+              "isolation": "postgres-query",
+              "retryable": true,
+              "message": "safe diagnostic 33",
+              "details": {
+                "sequence": 33,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "BACKUP_FAILED",
+            "retryable": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-035",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "RESTORE_FAILED",
+          "op": "tenant-db.test.wire",
+          "backend": "replication",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 34",
+          "details": {
+            "sequence": 34,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "RESTORE_FAILED",
+          "op": "tenant-db.test.wire",
+          "backend": "replication",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 34",
+          "details": {
+            "sequence": 34,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "RESTORE_FAILED",
+              "op": "tenant-db.test.wire",
+              "backend": "replication",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 34",
+              "details": {
+                "sequence": 34,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "RESTORE_FAILED",
+              "op": "tenant-db.test.wire",
+              "backend": "replication",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 34",
+              "details": {
+                "sequence": 34,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "RESTORE_FAILED",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-036",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "REGISTRY_UNAVAILABLE",
+          "op": "tenant-db.test.wire",
+          "backend": "sqlite",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 35",
+          "details": {
+            "sequence": 35,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "REGISTRY_UNAVAILABLE",
+          "op": "tenant-db.test.wire",
+          "backend": "sqlite",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 35",
+          "details": {
+            "sequence": 35,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "REGISTRY_UNAVAILABLE",
+              "op": "tenant-db.test.wire",
+              "backend": "sqlite",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 35",
+              "details": {
+                "sequence": 35,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "REGISTRY_UNAVAILABLE",
+              "op": "tenant-db.test.wire",
+              "backend": "sqlite",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 35",
+              "details": {
+                "sequence": 35,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "REGISTRY_UNAVAILABLE",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-037",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "REGISTRY_CONFLICT",
+          "op": "tenant-db.test.wire",
+          "backend": "postgres",
+          "isolation": "sqlite-database",
+          "retryable": true,
+          "message": "safe diagnostic 36",
+          "details": {
+            "sequence": 36,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "REGISTRY_CONFLICT",
+          "op": "tenant-db.test.wire",
+          "backend": "postgres",
+          "isolation": "sqlite-database",
+          "retryable": true,
+          "message": "safe diagnostic 36",
+          "details": {
+            "sequence": 36,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "REGISTRY_CONFLICT",
+              "op": "tenant-db.test.wire",
+              "backend": "postgres",
+              "isolation": "sqlite-database",
+              "retryable": true,
+              "message": "safe diagnostic 36",
+              "details": {
+                "sequence": 36,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "REGISTRY_CONFLICT",
+              "op": "tenant-db.test.wire",
+              "backend": "postgres",
+              "isolation": "sqlite-database",
+              "retryable": true,
+              "message": "safe diagnostic 36",
+              "details": {
+                "sequence": 36,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "REGISTRY_CONFLICT",
+            "retryable": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-038",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "MOVEMENT_BLOCKED",
+          "op": "tenant-db.test.wire",
+          "backend": "registry",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 37",
+          "details": {
+            "sequence": 37,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "MOVEMENT_BLOCKED",
+          "op": "tenant-db.test.wire",
+          "backend": "registry",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 37",
+          "details": {
+            "sequence": 37,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "MOVEMENT_BLOCKED",
+              "op": "tenant-db.test.wire",
+              "backend": "registry",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 37",
+              "details": {
+                "sequence": 37,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "MOVEMENT_BLOCKED",
+              "op": "tenant-db.test.wire",
+              "backend": "registry",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 37",
+              "details": {
+                "sequence": 37,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "MOVEMENT_BLOCKED",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-039",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "TRANSFER_FAILED",
+          "op": "tenant-db.test.wire",
+          "backend": "transport",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 38",
+          "details": {
+            "sequence": 38,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "TRANSFER_FAILED",
+          "op": "tenant-db.test.wire",
+          "backend": "transport",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 38",
+          "details": {
+            "sequence": 38,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TRANSFER_FAILED",
+              "op": "tenant-db.test.wire",
+              "backend": "transport",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 38",
+              "details": {
+                "sequence": 38,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "TRANSFER_FAILED",
+              "op": "tenant-db.test.wire",
+              "backend": "transport",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 38",
+              "details": {
+                "sequence": 38,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "TRANSFER_FAILED",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-040",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "ARTIFACT_NOT_FOUND",
+          "op": "tenant-db.test.wire",
+          "backend": "replication",
+          "isolation": "postgres-query",
+          "retryable": true,
+          "message": "safe diagnostic 39",
+          "details": {
+            "sequence": 39,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "ARTIFACT_NOT_FOUND",
+          "op": "tenant-db.test.wire",
+          "backend": "replication",
+          "isolation": "postgres-query",
+          "retryable": true,
+          "message": "safe diagnostic 39",
+          "details": {
+            "sequence": 39,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "ARTIFACT_NOT_FOUND",
+              "op": "tenant-db.test.wire",
+              "backend": "replication",
+              "isolation": "postgres-query",
+              "retryable": true,
+              "message": "safe diagnostic 39",
+              "details": {
+                "sequence": 39,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "ARTIFACT_NOT_FOUND",
+              "op": "tenant-db.test.wire",
+              "backend": "replication",
+              "isolation": "postgres-query",
+              "retryable": true,
+              "message": "safe diagnostic 39",
+              "details": {
+                "sequence": 39,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "ARTIFACT_NOT_FOUND",
+            "retryable": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-041",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "ARTIFACT_CORRUPT",
+          "op": "tenant-db.test.wire",
+          "backend": "sqlite",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 40",
+          "details": {
+            "sequence": 40,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "ARTIFACT_CORRUPT",
+          "op": "tenant-db.test.wire",
+          "backend": "sqlite",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 40",
+          "details": {
+            "sequence": 40,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "ARTIFACT_CORRUPT",
+              "op": "tenant-db.test.wire",
+              "backend": "sqlite",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 40",
+              "details": {
+                "sequence": 40,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "ARTIFACT_CORRUPT",
+              "op": "tenant-db.test.wire",
+              "backend": "sqlite",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 40",
+              "details": {
+                "sequence": 40,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "ARTIFACT_CORRUPT",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-042",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "ARTIFACT_FORMAT_UNSUPPORTED",
+          "op": "tenant-db.test.wire",
+          "backend": "postgres",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 41",
+          "details": {
+            "sequence": 41,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "ARTIFACT_FORMAT_UNSUPPORTED",
+          "op": "tenant-db.test.wire",
+          "backend": "postgres",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 41",
+          "details": {
+            "sequence": 41,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "ARTIFACT_FORMAT_UNSUPPORTED",
+              "op": "tenant-db.test.wire",
+              "backend": "postgres",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 41",
+              "details": {
+                "sequence": 41,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "ARTIFACT_FORMAT_UNSUPPORTED",
+              "op": "tenant-db.test.wire",
+              "backend": "postgres",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 41",
+              "details": {
+                "sequence": 41,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "ARTIFACT_FORMAT_UNSUPPORTED",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-043",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "ARTIFACT_ACCESS_DENIED",
+          "op": "tenant-db.test.wire",
+          "backend": "registry",
+          "isolation": "sqlite-database",
+          "retryable": true,
+          "message": "safe diagnostic 42",
+          "details": {
+            "sequence": 42,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "ARTIFACT_ACCESS_DENIED",
+          "op": "tenant-db.test.wire",
+          "backend": "registry",
+          "isolation": "sqlite-database",
+          "retryable": true,
+          "message": "safe diagnostic 42",
+          "details": {
+            "sequence": 42,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "ARTIFACT_ACCESS_DENIED",
+              "op": "tenant-db.test.wire",
+              "backend": "registry",
+              "isolation": "sqlite-database",
+              "retryable": true,
+              "message": "safe diagnostic 42",
+              "details": {
+                "sequence": 42,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "ARTIFACT_ACCESS_DENIED",
+              "op": "tenant-db.test.wire",
+              "backend": "registry",
+              "isolation": "sqlite-database",
+              "retryable": true,
+              "message": "safe diagnostic 42",
+              "details": {
+                "sequence": 42,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "ARTIFACT_ACCESS_DENIED",
+            "retryable": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-044",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "STORAGE_FENCE_UNAVAILABLE",
+          "op": "tenant-db.test.wire",
+          "backend": "transport",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 43",
+          "details": {
+            "sequence": 43,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "STORAGE_FENCE_UNAVAILABLE",
+          "op": "tenant-db.test.wire",
+          "backend": "transport",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 43",
+          "details": {
+            "sequence": 43,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "STORAGE_FENCE_UNAVAILABLE",
+              "op": "tenant-db.test.wire",
+              "backend": "transport",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 43",
+              "details": {
+                "sequence": 43,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "STORAGE_FENCE_UNAVAILABLE",
+              "op": "tenant-db.test.wire",
+              "backend": "transport",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 43",
+              "details": {
+                "sequence": 43,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "STORAGE_FENCE_UNAVAILABLE",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-045",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "REPLICATION_UNAVAILABLE",
+          "op": "tenant-db.test.wire",
+          "backend": "replication",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 44",
+          "details": {
+            "sequence": 44,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "REPLICATION_UNAVAILABLE",
+          "op": "tenant-db.test.wire",
+          "backend": "replication",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 44",
+          "details": {
+            "sequence": 44,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "REPLICATION_UNAVAILABLE",
+              "op": "tenant-db.test.wire",
+              "backend": "replication",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 44",
+              "details": {
+                "sequence": 44,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "REPLICATION_UNAVAILABLE",
+              "op": "tenant-db.test.wire",
+              "backend": "replication",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 44",
+              "details": {
+                "sequence": 44,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "REPLICATION_UNAVAILABLE",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-046",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "REPLICATION_BARRIER_FAILED",
+          "op": "tenant-db.test.wire",
+          "backend": "sqlite",
+          "isolation": "postgres-query",
+          "retryable": true,
+          "message": "safe diagnostic 45",
+          "details": {
+            "sequence": 45,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "REPLICATION_BARRIER_FAILED",
+          "op": "tenant-db.test.wire",
+          "backend": "sqlite",
+          "isolation": "postgres-query",
+          "retryable": true,
+          "message": "safe diagnostic 45",
+          "details": {
+            "sequence": 45,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "REPLICATION_BARRIER_FAILED",
+              "op": "tenant-db.test.wire",
+              "backend": "sqlite",
+              "isolation": "postgres-query",
+              "retryable": true,
+              "message": "safe diagnostic 45",
+              "details": {
+                "sequence": 45,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "REPLICATION_BARRIER_FAILED",
+              "op": "tenant-db.test.wire",
+              "backend": "sqlite",
+              "isolation": "postgres-query",
+              "retryable": true,
+              "message": "safe diagnostic 45",
+              "details": {
+                "sequence": 45,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "REPLICATION_BARRIER_FAILED",
+            "retryable": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-047",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "CANCELLED",
+          "op": "tenant-db.test.wire",
+          "backend": "postgres",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 46",
+          "details": {
+            "sequence": 46,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "CANCELLED",
+          "op": "tenant-db.test.wire",
+          "backend": "postgres",
+          "isolation": "sqlite-database",
+          "retryable": false,
+          "message": "safe diagnostic 46",
+          "details": {
+            "sequence": 46,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "CANCELLED",
+              "op": "tenant-db.test.wire",
+              "backend": "postgres",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 46",
+              "details": {
+                "sequence": 46,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "CANCELLED",
+              "op": "tenant-db.test.wire",
+              "backend": "postgres",
+              "isolation": "sqlite-database",
+              "retryable": false,
+              "message": "safe diagnostic 46",
+              "details": {
+                "sequence": 46,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "CANCELLED",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-048",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-serialization",
+    "operations": [
+      {
+        "op": "serialize-error",
+        "error": {
+          "code": "DEADLINE_EXCEEDED",
+          "op": "tenant-db.test.wire",
+          "backend": "registry",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 47",
+          "details": {
+            "sequence": 47,
+            "errorClass": "phase0"
+          }
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "DEADLINE_EXCEEDED",
+          "op": "tenant-db.test.wire",
+          "backend": "registry",
+          "isolation": "postgres-query",
+          "retryable": false,
+          "message": "safe diagnostic 47",
+          "details": {
+            "sequence": 47,
+            "errorClass": "phase0"
+          }
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "DEADLINE_EXCEEDED",
+              "op": "tenant-db.test.wire",
+              "backend": "registry",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 47",
+              "details": {
+                "sequence": 47,
+                "errorClass": "phase0"
+              }
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "code": "DEADLINE_EXCEEDED",
+              "op": "tenant-db.test.wire",
+              "backend": "registry",
+              "isolation": "postgres-query",
+              "retryable": false,
+              "message": "safe diagnostic 47",
+              "details": {
+                "sequence": 47,
+                "errorClass": "phase0"
+              }
+            },
+            "code": "DEADLINE_EXCEEDED",
+            "retryable": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-ERR-049",
+    "specRef": "SPEC.md §7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "typed-error-wire-rejection",
+    "operations": [
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "NOT_A_STABLE_CODE",
+          "op": "x",
+          "retryable": false,
+          "message": "x"
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "DATABASE_BUSY",
+          "op": "x",
+          "retryable": false,
+          "message": "x",
+          "unexpected": true
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "OWNER_MOVED",
+          "op": "x",
+          "retryable": false,
+          "message": "x",
+          "ownerEpoch": "01"
+        }
+      },
+      {
+        "op": "deserialize-error",
+        "error": {
+          "code": "OWNER_MOVED",
+          "op": "x",
+          "retryable": false,
+          "message": "x",
+          "ownerEpoch": "-0"
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-error-wire"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-error-wire"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-error-wire"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-error-wire"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-CANCEL-001",
+    "specRef": "SPEC.md §7.1",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "pre-start-cancellation",
+    "operations": [
+      {
+        "op": "simulate-prestart",
+        "signalAborted": true
+      },
+      {
+        "op": "simulate-prestart",
+        "signalAborted": false
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "outcome": "error",
+            "code": "CANCELLED",
+            "sideEffectCount": 0
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "outcome": "completed",
+            "sideEffectCount": 1
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-CANCEL-002",
+    "specRef": "SPEC.md §§7.1,7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "deadline-enforcement",
+    "operations": [
+      {
+        "op": "simulate-prestart",
+        "signalAborted": false,
+        "deadlineMs": 0
+      },
+      {
+        "op": "simulate-prestart",
+        "signalAborted": true,
+        "deadlineMs": 0
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "outcome": "error",
+            "code": "DEADLINE_EXCEEDED",
+            "sideEffectCount": 0
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "outcome": "error",
+            "code": "CANCELLED",
+            "sideEffectCount": 0
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-CANCEL-003",
+    "specRef": "SPEC.md §§7.1,7.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "deterministic-deadline-clock",
+    "operations": [
+      {
+        "op": "deadline-check",
+        "startMs": 1000,
+        "deadlineMs": 25,
+        "advanceMs": 24
+      },
+      {
+        "op": "deadline-check",
+        "startMs": 1000,
+        "deadlineMs": 25,
+        "advanceMs": 25
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "before": "ok",
+            "advanceMs": 24,
+            "after": "ok"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "before": "ok",
+            "advanceMs": 25,
+            "after": "DEADLINE_EXCEEDED"
+          }
+        }
+      ]
+    }
+  }
+]

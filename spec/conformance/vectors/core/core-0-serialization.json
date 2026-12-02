@@ -1,0 +1,722 @@
+[
+  {
+    "id": "TDB-CORE0-SER-001",
+    "specRef": "SPEC.md §2.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "canonical-serialization",
+    "operations": [
+      {
+        "op": "canonicalize-json",
+        "input": {
+          "z": 1,
+          "a": {
+            "b": 2,
+            "a": 1
+          },
+          "unicode": "π🙂",
+          "control": "\n",
+          "": 1,
+          "𐀀": 2
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "json": "{\"a\":{\"a\":1,\"b\":2},\"control\":\"\\n\",\"unicode\":\"π🙂\",\"z\":1,\"\":1,\"𐀀\":2}"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-SER-002",
+    "specRef": "SPEC.md §2.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "canonical-serialization",
+    "operations": [
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-database",
+          "state": "active",
+          "namespaceId": "default",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "shardId": 713,
+          "lifecycleGeneration": "9223372036854775807",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "-9223372036854775808"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-database",
+          "state": "active",
+          "namespaceId": "default",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "shardId": 713,
+          "lifecycleGeneration": "01",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-database",
+          "state": "active",
+          "namespaceId": "default",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "shardId": 713,
+          "lifecycleGeneration": "9223372036854775808",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-database",
+          "state": "active",
+          "namespaceId": "default",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "shardId": 713,
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "-9223372036854775809"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-database",
+          "state": "active",
+          "namespaceId": "default",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "shardId": 713,
+          "lifecycleGeneration": "-0",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "createdAt": "2026-01-02T03:04:05.006Z",
+              "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+              "isolation": "sqlite-database",
+              "lifecycleGeneration": "9223372036854775807",
+              "namespaceId": "default",
+              "recordVersion": "-9223372036854775808",
+              "shardId": 713,
+              "state": "active",
+              "tenantId": "tenant-alpha",
+              "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+              "updatedAt": "2026-01-02T03:04:05.006Z"
+            },
+            "canonical": "{\"createdAt\":\"2026-01-02T03:04:05.006Z\",\"databaseId\":\"dbt-0123456789abcdef0123456789abcdef\",\"isolation\":\"sqlite-database\",\"lifecycleGeneration\":\"9223372036854775807\",\"namespaceId\":\"default\",\"recordVersion\":\"-9223372036854775808\",\"shardId\":713,\"state\":\"active\",\"tenantId\":\"tenant-alpha\",\"tenantKey\":\"019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b\",\"updatedAt\":\"2026-01-02T03:04:05.006Z\"}"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-type"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-type"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-SER-003",
+    "specRef": "SPEC.md §2.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "timestamp-validation",
+    "operations": [
+      {
+        "op": "validate-timestamp",
+        "input": "2024-02-29T23:59:59.999Z"
+      },
+      {
+        "op": "validate-timestamp",
+        "input": "0001-01-01T00:00:00.000Z"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "valid": true,
+            "timestamp": "2024-02-29T23:59:59.999Z"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "valid": true,
+            "timestamp": "0001-01-01T00:00:00.000Z"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-SER-004",
+    "specRef": "SPEC.md §2.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "timestamp-validation",
+    "operations": [
+      {
+        "op": "validate-timestamp",
+        "input": "2024-02-30T00:00:00.000Z"
+      },
+      {
+        "op": "validate-timestamp",
+        "input": "2024-01-01T00:00:00Z"
+      },
+      {
+        "op": "validate-timestamp",
+        "input": "2024-01-01T00:00:00.00Z"
+      },
+      {
+        "op": "validate-timestamp",
+        "input": "2024-01-01T00:00:00.000+00:00"
+      },
+      {
+        "op": "validate-timestamp",
+        "input": "2024-01-01 00:00:00.000Z"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-timestamp"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-timestamp"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-timestamp"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-timestamp"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-timestamp"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-SER-005",
+    "specRef": "SPEC.md §§2.1,5.8",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "virtual-shard-hashing",
+    "operations": [
+      {
+        "op": "hash-virtual-shard",
+        "inputKind": "TenantId",
+        "input": "tenant-alpha",
+        "virtualShardCount": 1024
+      },
+      {
+        "op": "hash-virtual-shard",
+        "inputKind": "TenantId",
+        "input": "tenant-beta",
+        "virtualShardCount": 1024
+      },
+      {
+        "op": "hash-virtual-shard",
+        "inputKind": "TenantId",
+        "input": "tenant-alpha",
+        "virtualShardCount": 256
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "shardId": 713
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "shardId": 250
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "shardId": 201
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-SER-006",
+    "specRef": "SPEC.md §§2.1,5.8",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "identifier-canonical-hashing",
+    "operations": [
+      {
+        "op": "hash-virtual-shard",
+        "inputKind": "TenantKey",
+        "input": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+        "virtualShardCount": 1024
+      },
+      {
+        "op": "hash-virtual-shard",
+        "inputKind": "DatabaseId",
+        "input": "dbt-0123456789abcdef0123456789abcdef",
+        "virtualShardCount": 1024
+      },
+      {
+        "op": "hash-virtual-shard",
+        "inputKind": "SchemaFingerprint",
+        "input": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "virtualShardCount": 1024
+      },
+      {
+        "op": "hash-virtual-shard",
+        "inputKind": "VirtualShardId",
+        "input": 123,
+        "virtualShardCount": 1024
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "shardId": 262
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "shardId": 1010
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "shardId": 1002
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "shardId": 925
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-SER-007",
+    "specRef": "SPEC.md §5.8",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "physical-shard-derivation",
+    "operations": [
+      {
+        "op": "derive-physical-shard",
+        "shardId": 77,
+        "queryPhysicalShardGroupSize": 16
+      },
+      {
+        "op": "derive-physical-shard",
+        "shardId": 64,
+        "queryPhysicalShardGroupSize": 16
+      },
+      {
+        "op": "derive-physical-shard",
+        "shardId": 79,
+        "queryPhysicalShardGroupSize": 16
+      },
+      {
+        "op": "derive-physical-shard",
+        "shardId": 80,
+        "queryPhysicalShardGroupSize": 16
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "physicalShardIndex": 4,
+            "databaseId": "sq-4",
+            "firstShardId": 64
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "physicalShardIndex": 4,
+            "databaseId": "sq-4",
+            "firstShardId": 64
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "physicalShardIndex": 4,
+            "databaseId": "sq-4",
+            "firstShardId": 64
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "physicalShardIndex": 5,
+            "databaseId": "sq-5",
+            "firstShardId": 80
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-SER-008",
+    "specRef": "SPEC.md §2.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "canonical-json-rejection",
+    "operations": [
+      {
+        "op": "parse-canonical-json",
+        "text": "{\"a\":1,\"a\":2}"
+      },
+      {
+        "op": "parse-canonical-json",
+        "text": "{\"outer\":{\"x\":1,\"x\":2}}"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "error",
+          "error": {
+            "kind": "duplicate-key"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "duplicate-key"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-SER-009",
+    "specRef": "SPEC.md §2.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "unknown-field-rejection",
+    "operations": [
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-database",
+          "state": "active",
+          "namespaceId": "default",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "shardId": 713,
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1",
+          "unexpectedControlPlaneField": true
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-database",
+          "state": "active",
+          "namespaceId": "default",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "shardId": 713,
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1",
+          "tenantid": "tenant-alpha"
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "error",
+          "error": {
+            "kind": "unknown-field"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "unknown-field"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-SER-010",
+    "specRef": "SPEC.md §§2.2,5.1",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "record-round-trip",
+    "operations": [
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-database",
+          "state": "active",
+          "namespaceId": "default",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "shardId": 713,
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "createdAt": "2026-01-02T03:04:05.006Z",
+              "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+              "isolation": "sqlite-database",
+              "lifecycleGeneration": "1",
+              "namespaceId": "default",
+              "recordVersion": "1",
+              "shardId": 713,
+              "state": "active",
+              "tenantId": "tenant-alpha",
+              "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+              "updatedAt": "2026-01-02T03:04:05.006Z"
+            },
+            "canonical": "{\"createdAt\":\"2026-01-02T03:04:05.006Z\",\"databaseId\":\"dbt-0123456789abcdef0123456789abcdef\",\"isolation\":\"sqlite-database\",\"lifecycleGeneration\":\"1\",\"namespaceId\":\"default\",\"recordVersion\":\"1\",\"shardId\":713,\"state\":\"active\",\"tenantId\":\"tenant-alpha\",\"tenantKey\":\"019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b\",\"updatedAt\":\"2026-01-02T03:04:05.006Z\"}"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-SER-011",
+    "specRef": "SPEC.md §2.2",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "canonical-json-rejection",
+    "operations": [
+      {
+        "op": "parse-canonical-json",
+        "text": "{ \"a\":1}"
+      },
+      {
+        "op": "parse-canonical-json",
+        "text": "{\"z\":1,\"a\":2}"
+      },
+      {
+        "op": "parse-canonical-json",
+        "text": "01"
+      },
+      {
+        "op": "parse-canonical-json",
+        "text": "\"\\ud800\""
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "error",
+          "error": {
+            "kind": "non-canonical-json"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "non-canonical-json"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-json"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-unicode"
+          }
+        }
+      ]
+    }
+  }
+]

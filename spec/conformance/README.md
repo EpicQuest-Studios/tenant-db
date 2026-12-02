@@ -1,0 +1,127 @@
+# tenant-db shared conformance vectors
+
+`spec/conformance` is the language-neutral executable contract shared by the TypeScript and Go implementations. The files are data, not implementation snapshots: once a stable vector ID is published, its meaning may be tightened only when the specification itself is tightened; it must never be silently reused for different behavior.
+
+## File layout
+
+```text
+spec/conformance/
+  README.md
+  vector-schema.json
+  traceability.md
+  vectors/
+    core/       # backend-neutral core-0 vectors
+    sqlite/     # later SQLite engine phases
+    postgres/   # later PostgreSQL engine phases
+    ownership/  # later ownership/fencing phases
+    movement/   # later movement/redistribution phases
+    lifecycle/  # later lifecycle/archive/export phases
+    privacy/    # later privacy/erasure phases
+```
+
+A `.json` file may contain either one vector object or an array of vector objects. Arrays are used only to keep closely related vectors in one file; every vector still has its own stable `id` and independent applicability matrix. `vector-schema.json` is a JSON Schema 2020-12 document for that file shape.
+
+## Vector shape
+
+Every vector has exactly these top-level fields:
+
+| Field | Meaning |
+|---|---|
+| `id` | Stable test ID such as `TDB-CORE0-SER-001` |
+| `specRef` | Normative reference, for example `SPEC.md §7.2` |
+| `phase` | Phase/capability gate; currently `core-0` for the shared skeleton |
+| `capability` | Fine-grained capability name used for reporting and selection |
+| `mode` | `not-applicable`, one isolation mode, or `all` |
+| `backend` | `backend-neutral`, `sqlite`, `postgres`, `registry`, `transport`, `replication`, or `all` |
+| `deploymentProfile` | `profile-neutral`, one SPEC.md §13 profile, or `all` |
+| `languages` | Languages required to execute the vector (`typescript`, `go`, or both) |
+| `setup` | Deterministic language-neutral fixture state |
+| `operations` | Ordered operation objects. Every object has an `op` discriminator; remaining fields are operation-specific |
+| `expected` | `results`, aligned by index with `operations` |
+
+Expected results use one of two forms:
+
+```json
+{"status":"ok","value":{}}
+{"status":"error","error":{"code":"ARTIFACT_CORRUPT"}}
+```
+
+Typed runtime failures assert stable SPEC.md error codes in `error.code`. Local validation failures that are not specification runtime errors assert stable harness `error.kind` strings such as `duplicate-key`, `unknown-field`, `invalid-timestamp`, or `invalid-error-wire`. Messages are intentionally not part of cross-language equality because wording is not normative.
+
+## Applicability matrix
+
+File location is organizational only. Runners must select vectors using the explicit matrix fields:
+
+1. `phase` decides when the vector becomes mandatory.
+2. `capability` identifies the feature being certified.
+3. `mode` selects the tenant isolation mode (`sqlite-query`, `sqlite-database`, `postgres-query`, `postgres-schema`) or declares mode neutrality.
+4. `backend` selects the implementation backend/port domain.
+5. `deploymentProfile` selects the deployment topology.
+6. `languages` states which language bindings must pass the vector.
+
+A runner may skip a vector only when the matrix does not select that runner or when a backend explicitly does not implement a vector's declared optional capability. Skips must be counted and machine-reported. Silent absence is a conformance failure.
+
+## Operation vocabulary
+
+The core-0 TypeScript TCK implements these language-neutral operations:
+
+| Operation | Purpose |
+|---|---|
+| `canonicalize-json` | Serialize a JSON value in canonical control-plane form |
+| `parse-canonical-json` | Parse and require canonical form, duplicate-key rejection, and UTF-8 validity |
+| `validate-record` | Validate/round-trip a named version-1 control-plane record codec |
+| `validate-timestamp` | Validate exact UTC `YYYY-MM-DDTHH:MM:SS.sssZ` shape and calendar correctness |
+| `hash-virtual-shard` | Apply `sha256-first8be-mod-v` to canonical UTF-8 identifier input |
+| `derive-physical-shard` | Derive SQLite QUERY `physicalShardIndex`, `sq-N` database ID, and first shard |
+| `serialize-error` / `deserialize-error` | Validate typed-error wire shape and typed reconstruction |
+| `simulate-prestart` | Prove pre-start cancellation/deadline behavior and zero side effects |
+| `deadline-check` | Exercise operation-enforced deadline boundaries using a fake clock |
+| `encode-tdba1` / `decode-tdba1` | Exercise canonical artifact-header framing, digests, compression/encryption, and rejection behavior |
+| `validate-tdbtar1` | Validate the deterministic POSIX ustar `tdbtar1` table-bundle profile |
+
+`TenantId` is the only normative input for tenant placement hashing (SPEC.md §5.8). `hash-virtual-shard` also accepts other canonical identifier strings in core-0 so both languages prove they use identical UTF-8 byte input, big-endian digest interpretation, and modulus arithmetic for identifier-related hash vectors; those additional cases do not redefine placement authority.
+
+## Deterministic concurrency and time
+
+Concurrency vectors must use deterministic barriers/gates and failure injection. They must not use sleeps, random scheduling, wall-clock timeouts, or hidden mutation shared between cases. Time-dependent behavior uses a fake clock with explicit advancement. Failure injection is ordered and count-based, so replaying the same vector produces exactly the same failure sequence.
+
+The TypeScript harness exposes `DeterministicBarrier`, `DeterministicGate`, `FakeClock`, and `FailureInjector` through `@epicquest-studios/tenant-db/testing`. The Go harness is required to provide the same semantics with language-idiomatic types.
+
+## Artifact goldens
+
+Artifact vectors store exact lowercase hexadecimal envelope bytes. The fixed nonce/key material in vectors is test-only input needed for deterministic golden bytes; production encryption always uses fresh random data keys and nonces. The vector bytes assert:
+
+- magic `TDBA1\n`;
+- unsigned big-endian uint32 header length;
+- canonical header JSON;
+- correct compression/encryption ordering;
+- exact AES-GCM AAD (magic || length || canonical header);
+- trailing 16-byte GCM authentication tag;
+- payload length/digest validation;
+- rejection of malformed, truncated, tampered, circular, unsupported, or over-limit artifacts.
+
+`tdbtar1` vectors store complete small archives as base64 so mutation cases are exact bytes rather than descriptions subject to implementation drift.
+
+## Machine-readable outcomes
+
+Runners produce a report shaped like:
+
+```json
+{
+  "reportVersion": 1,
+  "phase": "core-0",
+  "status": "pass",
+  "vectorCount": 72,
+  "passed": 72,
+  "failed": 0,
+  "skipped": 0,
+  "outcomes": [],
+  "skippedOutcomes": []
+}
+```
+
+Outcome comparison is canonical structural equality, not object key ordering. Reports must include vector IDs and operation indexes for failures so a TypeScript/Go diff can be investigated without log scraping.
+
+## Traceability
+
+`traceability.md` maps specification sections to stable core-0 IDs. Every future vector PR must update that matrix in the same commit as the vector.
