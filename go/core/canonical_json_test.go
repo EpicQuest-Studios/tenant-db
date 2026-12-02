@@ -78,6 +78,17 @@ func TestCanonicalJSONRejectsDuplicateKeys(t *testing.T) {
 	}
 }
 
+func TestCanonicalJSONRejectsLoneUnicodeSurrogates(t *testing.T) {
+	for _, input := range []string{`"\ud800"`, `"\udc00"`, `"\ud800x"`, `"\ud800\ud800"`} {
+		if _, err := CanonicalizeJSON([]byte(input)); err == nil || !strings.Contains(strings.ToLower(err.Error()), "surrogate") {
+			t.Fatalf("%s: expected lone-surrogate rejection, got %v", input, err)
+		}
+	}
+	if _, err := CanonicalizeJSON([]byte(`"\ud83d\ude42"`)); err != nil {
+		t.Fatalf("valid surrogate pair rejected: %v", err)
+	}
+}
+
 func TestCanonicalJSONRejectsUnknownMissingAndNullFields(t *testing.T) {
 	base := `"when":"2026-01-02T03:04:05.000Z","delay":"0","shard":0,"zed":"0"`
 	for name, input := range map[string]string{
@@ -95,7 +106,7 @@ func TestCanonicalJSONRejectsUnknownMissingAndNullFields(t *testing.T) {
 
 func TestCanonicalJSONRejectsMalformedInt64AndPrecisionLoss(t *testing.T) {
 	valid := `"when":"2026-01-02T03:04:05.000Z","delay":"0","shard":0"`
-	for _, zed := range []string{`0`, `01`, `"+1"`, `"1.0"`} {
+	for _, zed := range []string{`0`, `01`, `"+1"`, `"1.0"`, `"-0"`} {
 		input := []byte(`{"alpha":"x",` + valid + `,"zed":` + zed + `}`)
 		var out canonicalFixture
 		if err := UnmarshalCanonical(input, &out); err == nil {

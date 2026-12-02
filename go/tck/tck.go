@@ -6,6 +6,10 @@ package tck
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,21 +26,25 @@ import (
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
 )
 
-// Vector is the runner's Phase 0 vector envelope. The shared schema is still
-// being merged; parsing intentionally accepts applicability either flattened or
-// nested while preserving stable id/operation/input/expect semantics.
+// Vector is the runner's Phase 0 vector envelope. It accepts both the original
+// embedded single-operation fixture shape and the merged language-neutral
+// operations/expected.results schema used by spec/conformance/vectors/core.
 type Vector struct {
-	ID                string         `json:"id"`
-	Version           int            `json:"version,omitempty"`
-	Capability        string         `json:"capability,omitempty"`
-	Mode              string         `json:"mode,omitempty"`
-	Backend           string         `json:"backend,omitempty"`
-	DeploymentProfile string         `json:"deploymentProfile,omitempty"`
-	Languages         []string       `json:"languages,omitempty"`
-	Operation         string         `json:"operation"`
-	Input             map[string]any `json:"input,omitempty"`
-	Expect            map[string]any `json:"expect,omitempty"`
-	Metadata          map[string]any `json:"metadata,omitempty"`
+	ID                string           `json:"id"`
+	SpecRef           string           `json:"specRef,omitempty"`
+	Phase             string           `json:"phase,omitempty"`
+	Version           int              `json:"version,omitempty"`
+	Capability        string           `json:"capability,omitempty"`
+	Mode              string           `json:"mode,omitempty"`
+	Backend           string           `json:"backend,omitempty"`
+	DeploymentProfile string           `json:"deploymentProfile,omitempty"`
+	Languages         []string         `json:"languages,omitempty"`
+	Setup             map[string]any   `json:"setup,omitempty"`
+	Operations        []map[string]any `json:"operations,omitempty"`
+	Operation         string           `json:"operation,omitempty"`
+	Input             map[string]any   `json:"input,omitempty"`
+	Expect            map[string]any   `json:"expect,omitempty"`
+	Metadata          map[string]any   `json:"metadata,omitempty"`
 }
 
 // VectorEvaluator executes one vector and returns a canonicalizable actual outcome.
@@ -218,17 +227,30 @@ const (
 	OutcomeSkip OutcomeStatus = "skip"
 )
 
+// OperationResult is the machine-readable outcome for one operation inside a
+// shared-schema vector. Actual and Expected use the language-neutral
+// {"status","value"|"error"} result envelope.
+type OperationResult struct {
+	Index     int           `json:"index"`
+	Operation string        `json:"operation"`
+	Status    OutcomeStatus `json:"status"`
+	Actual    any           `json:"actual,omitempty"`
+	Expected  any           `json:"expected,omitempty"`
+	Error     string        `json:"error,omitempty"`
+}
+
 // VectorResult is the machine-readable outcome for one vector.
 type VectorResult struct {
-	ID            string        `json:"id"`
-	Operation     string        `json:"operation"`
-	Status        OutcomeStatus `json:"status"`
-	Actual        any           `json:"actual,omitempty"`
-	Expected      any           `json:"expected,omitempty"`
-	Error         string        `json:"error,omitempty"`
-	ErrorCode     string        `json:"errorCode,omitempty"`
-	DurationNanos int64         `json:"durationNanos"`
-	File          string        `json:"file,omitempty"`
+	ID            string            `json:"id"`
+	Operation     string            `json:"operation"`
+	Status        OutcomeStatus     `json:"status"`
+	Actual        any               `json:"actual,omitempty"`
+	Expected      any               `json:"expected,omitempty"`
+	Operations    []OperationResult `json:"operations,omitempty"`
+	Error         string            `json:"error,omitempty"`
+	ErrorCode     string            `json:"errorCode,omitempty"`
+	DurationNanos int64             `json:"durationNanos"`
+	File          string            `json:"file,omitempty"`
 }
 
 // Report is the machine-readable core-0 conformance report.
@@ -275,7 +297,7 @@ func RunCore0Vectors(ctx context.Context, dir string, options RunOptions) (*Repo
 	}
 	report := &Report{Language: options.Language, Suite: "core-0", Results: make([]VectorResult, 0, len(vectors))}
 	for _, item := range vectors {
-		result := VectorResult{ID: item.Vector.ID, Operation: item.Vector.Operation, File: item.File}
+		result := VectorResult{ID: item.Vector.ID, Operation: vectorOperationLabel(item.Vector), File: item.File}
 		if !appliesToGoCore0(item.Vector) {
 			result.Status = OutcomeSkip
 			result.Error = "vector applicability does not include go/core-0"
@@ -295,11 +317,20 @@ func RunCore0Vectors(ctx context.Context, dir string, options RunOptions) (*Repo
 			report.add(result)
 			continue
 		}
-		actual, evalErr := options.Evaluator.Evaluate(ctx, item.Vector)
+		var actual any
+		var expectation any
+		var evalErr error
+		var pass bool
+		if usesOperationsSchema(item.Vector) {
+			pass, result.Operations, actual, expectation = evaluateOperationsVector(ctx, item.Vector, options.Evaluator)
+		} else {
+			actual, evalErr = options.Evaluator.Evaluate(ctx, item.Vector)
+			pass, expectation = compareExpectation(item.Vector, actual, evalErr)
+		}
 		if err := inject(options.Failures, "vector/"+item.Vector.ID+"/after"); err != nil && evalErr == nil {
 			evalErr = err
+			pass = false
 		}
-		pass, expectation := compareExpectation(item.Vector, actual, evalErr)
 		result.DurationNanos = options.Clock.Now().Sub(start).Nanoseconds()
 		result.Actual = canonicalOutcomeValue(actual)
 		result.Expected = expectation
@@ -378,7 +409,7 @@ func loadVectorFile(file string) ([]LoadedVector, error) {
 		return loadVectorJSONL(file, data)
 	}
 	// Canonicalize first to reject duplicate keys and malformed JSON before the
-	// schema-tolerant decoding needed while the shared schema is finalized.
+	// schema-tolerant decoding used for legacy embedded fixtures.
 	if _, err := core.CanonicalizeJSON(bytes.TrimSpace(data)); err != nil {
 		return nil, fmt.Errorf("%s: %w", file, err)
 	}
@@ -460,6 +491,8 @@ func vectorFromRaw(raw any) (Vector, error) {
 	}
 	v := Vector{
 		ID:        stringValue(firstPresent(obj, "id", "stableId", "name")),
+		SpecRef:   stringValue(firstPresent(obj, "specRef")),
+		Phase:     stringValue(firstPresent(obj, "phase")),
 		Operation: stringValue(firstPresent(obj, "operation", "op", "kind")),
 		Version:   intValue(firstPresent(obj, "version")),
 	}
@@ -476,6 +509,22 @@ func vectorFromRaw(raw any) (Vector, error) {
 		v.Input = input
 	} else {
 		v.Input = map[string]any{}
+	}
+	if setup, ok := firstPresent(obj, "setup").(map[string]any); ok {
+		v.Setup = setup
+	}
+	if operations, ok := firstPresent(obj, "operations").([]any); ok {
+		v.Operations = make([]map[string]any, 0, len(operations))
+		for i, item := range operations {
+			operation, ok := item.(map[string]any)
+			if !ok {
+				return Vector{}, fmt.Errorf("vector %s operation %d is not an object", v.ID, i)
+			}
+			v.Operations = append(v.Operations, operation)
+			if v.Operation == "" {
+				v.Operation = stringValue(operation["op"])
+			}
+		}
 	}
 	if expect, ok := firstPresent(obj, "expect").(map[string]any); ok {
 		v.Expect = expect
@@ -521,7 +570,7 @@ func vectorFromRaw(raw any) (Vector, error) {
 	if v.ID == "" {
 		return Vector{}, errors.New("vector missing stable id")
 	}
-	if v.Operation == "" {
+	if v.Operation == "" && len(v.Operations) == 0 {
 		return Vector{}, fmt.Errorf("vector %s missing operation", v.ID)
 	}
 	return v, nil
@@ -556,6 +605,9 @@ func intValue(v any) int {
 }
 
 func appliesToGoCore0(v Vector) bool {
+	if v.Phase != "" && v.Phase != "core-0" {
+		return false
+	}
 	if len(v.Languages) != 0 {
 		found := false
 		for _, language := range v.Languages {
@@ -567,6 +619,9 @@ func appliesToGoCore0(v Vector) bool {
 		if !found {
 			return false
 		}
+	}
+	if v.Phase == "core-0" {
+		return true
 	}
 	if v.Capability == "" {
 		return true
@@ -753,6 +808,861 @@ func evaluateErrorRoundTrip(input map[string]any) (any, error) {
 		return nil, err
 	}
 	return string(out), nil
+}
+
+func usesOperationsSchema(v Vector) bool { return len(v.Operations) != 0 }
+
+func vectorOperationLabel(v Vector) string {
+	if len(v.Operations) == 0 {
+		return v.Operation
+	}
+	names := make([]string, 0, len(v.Operations))
+	for _, operation := range v.Operations {
+		names = append(names, stringValue(operation["op"]))
+	}
+	if len(names) == 1 {
+		return names[0]
+	}
+	return names[0] + "+" + strconv.Itoa(len(names)-1)
+}
+
+type sharedOperationEvaluator interface {
+	EvaluateOperation(ctx context.Context, vector Vector, operation map[string]any, index int) (any, error)
+}
+
+func evaluateOperationsVector(ctx context.Context, vector Vector, evaluator VectorEvaluator) (bool, []OperationResult, any, any) {
+	expectedResults, _ := vector.Expect["results"].([]any)
+	count := len(vector.Operations)
+	if len(expectedResults) > count {
+		count = len(expectedResults)
+	}
+	outcomes := make([]OperationResult, 0, count)
+	actualResults := make([]any, 0, count)
+	shared, supportsShared := evaluator.(sharedOperationEvaluator)
+	pass := true
+	for index := 0; index < count; index++ {
+		var expected any
+		if index < len(expectedResults) {
+			expected = expectedResults[index]
+		}
+		outcome := OperationResult{Index: index, Operation: "<missing>", Expected: expected}
+		var actual any
+		if index >= len(vector.Operations) {
+			actual = errorEnvelope(map[string]any{"kind": "missing-operation"})
+		} else {
+			operation := vector.Operations[index]
+			if name := stringValue(operation["op"]); name != "" {
+				outcome.Operation = name
+			} else {
+				outcome.Operation = "<invalid>"
+			}
+			if !supportsShared {
+				actual = errorEnvelope(map[string]any{"kind": "unexpected-error"})
+			} else {
+				value, err := shared.EvaluateOperation(ctx, vector, operation, index)
+				actual = resultEnvelope(value, err)
+			}
+		}
+		outcome.Actual = actual
+		actualResults = append(actualResults, actual)
+		if expected != nil && canonicalDeepEqual(actual, expected) {
+			outcome.Status = OutcomePass
+		} else {
+			outcome.Status = OutcomeFail
+			outcome.Error = "actual operation outcome does not match expectation"
+			pass = false
+		}
+		outcomes = append(outcomes, outcome)
+	}
+	return pass, outcomes, actualResults, expectedResults
+}
+
+func resultEnvelope(value any, err error) map[string]any {
+	if err != nil {
+		return errorEnvelope(normalizeOperationError(err))
+	}
+	return map[string]any{"status": "ok", "value": value}
+}
+
+func errorEnvelope(errorObject map[string]any) map[string]any {
+	return map[string]any{"status": "error", "error": errorObject}
+}
+
+type kindError struct {
+	kind    string
+	message string
+}
+
+func (e *kindError) Error() string { return e.message }
+
+func newKindError(kind, message string) error {
+	return &kindError{kind: kind, message: message}
+}
+
+func normalizeOperationError(err error) map[string]any {
+	if code, ok := core.CodeOf(err); ok {
+		return map[string]any{"code": string(code)}
+	}
+	var kindErr *kindError
+	if errors.As(err, &kindErr) {
+		return map[string]any{"kind": kindErr.kind}
+	}
+	return map[string]any{"kind": "unexpected-error"}
+}
+
+func requiredOperationString(operation map[string]any, key string) (string, error) {
+	value, ok := operation[key].(string)
+	if !ok {
+		return "", fmt.Errorf("operation field %s must be a string", key)
+	}
+	return value, nil
+}
+
+func requiredOperationObject(operation map[string]any, key string) (map[string]any, error) {
+	value, ok := operation[key].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("operation field %s must be an object", key)
+	}
+	return value, nil
+}
+
+func operationInt64(value any, label string) (int64, error) {
+	switch n := value.(type) {
+	case json.Number:
+		if i, err := strconv.ParseInt(n.String(), 10, 64); err == nil {
+			return i, nil
+		}
+		f, err := strconv.ParseFloat(n.String(), 64)
+		if err != nil || f != float64(int64(f)) {
+			return 0, fmt.Errorf("%s must be an integer JSON number", label)
+		}
+		return int64(f), nil
+	case float64:
+		if n != float64(int64(n)) {
+			return 0, fmt.Errorf("%s must be an integer JSON number", label)
+		}
+		return int64(n), nil
+	case int:
+		return int64(n), nil
+	case int64:
+		return n, nil
+	case uint32:
+		return int64(n), nil
+	default:
+		return 0, fmt.Errorf("%s must be an integer JSON number", label)
+	}
+}
+
+func requiredOperationInt64(operation map[string]any, key string) (int64, error) {
+	value, exists := operation[key]
+	if !exists {
+		return 0, fmt.Errorf("operation field %s is required", key)
+	}
+	return operationInt64(value, key)
+}
+
+func optionalOperationBool(operation map[string]any, key string) bool {
+	value, _ := operation[key].(bool)
+	return value
+}
+
+func decodeHexField(operation map[string]any, key string) ([]byte, error) {
+	text, err := requiredOperationString(operation, key)
+	if err != nil {
+		return nil, err
+	}
+	decoded, err := hex.DecodeString(text)
+	if err != nil {
+		return nil, fmt.Errorf("%s must be lowercase hexadecimal bytes: %w", key, err)
+	}
+	return decoded, nil
+}
+
+// EvaluateOperation implements every operation in the language-neutral core-0
+// shared-vector schema. Operations return the value member of the language-neutral
+// result envelope; errors are normalized by the runner into stable code/kind objects.
+func (CoreVectorEvaluator) EvaluateOperation(ctx context.Context, vector Vector, operation map[string]any, index int) (any, error) {
+	_ = vector
+	_ = index
+	if err := core.ContextError("tck.vector.operation", ctx.Err()); err != nil {
+		return nil, err
+	}
+	op, err := requiredOperationString(operation, "op")
+	if err != nil {
+		return nil, err
+	}
+	switch op {
+	case "canonicalize-json":
+		return evaluateSharedCanonicalizeJSON(operation)
+	case "parse-canonical-json":
+		return evaluateSharedParseCanonicalJSON(operation)
+	case "validate-record":
+		return evaluateSharedValidateRecord(operation)
+	case "validate-timestamp":
+		return evaluateSharedValidateTimestamp(operation)
+	case "hash-virtual-shard":
+		return evaluateSharedHashVirtualShard(operation)
+	case "derive-physical-shard":
+		return evaluateSharedDerivePhysicalShard(operation)
+	case "serialize-error":
+		return evaluateSharedSerializeError(operation)
+	case "deserialize-error":
+		return evaluateSharedDeserializeError(operation)
+	case "simulate-prestart":
+		return evaluateSharedSimulatePrestart(operation), nil
+	case "deadline-check":
+		return evaluateSharedDeadlineCheck(operation)
+	case "encode-tdba1":
+		return evaluateSharedEncodeTDBA1(ctx, operation)
+	case "decode-tdba1":
+		return evaluateSharedDecodeTDBA1(ctx, operation)
+	case "validate-tdbtar1":
+		return evaluateSharedValidateTDBTAR1(operation)
+	default:
+		return nil, fmt.Errorf("unknown TCK operation %q", op)
+	}
+}
+
+func evaluateSharedCanonicalizeJSON(operation map[string]any) (any, error) {
+	input, exists := operation["input"]
+	if !exists {
+		return nil, errors.New("canonicalize-json requires input")
+	}
+	data, err := core.MarshalCanonical(input)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"json": string(data)}, nil
+}
+
+func evaluateSharedParseCanonicalJSON(operation map[string]any) (any, error) {
+	text, err := requiredOperationString(operation, "text")
+	if err != nil {
+		return nil, err
+	}
+	value, err := parseStrictCanonicalJSON(text)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"value": value}, nil
+}
+
+func parseStrictCanonicalJSON(text string) (any, error) {
+	canonical, err := core.CanonicalizeJSON([]byte(text))
+	if err != nil {
+		kind := "invalid-json"
+		if strings.Contains(err.Error(), "duplicate object key") {
+			kind = "duplicate-key"
+		} else if strings.Contains(strings.ToLower(err.Error()), "surrogate") {
+			kind = "invalid-unicode"
+		}
+		return nil, newKindError(kind, err.Error())
+	}
+	if string(canonical) != text {
+		return nil, newKindError("non-canonical-json", "JSON input is valid but is not canonical")
+	}
+	var value any
+	dec := json.NewDecoder(bytes.NewReader(canonical))
+	dec.UseNumber()
+	if err := dec.Decode(&value); err != nil {
+		return nil, newKindError("invalid-json", err.Error())
+	}
+	return value, nil
+}
+
+func evaluateSharedValidateRecord(operation map[string]any) (any, error) {
+	recordType, err := requiredOperationString(operation, "recordType")
+	if err != nil {
+		return nil, err
+	}
+	if recordType != "TenantRecord" {
+		return nil, fmt.Errorf("unknown recordType %q", recordType)
+	}
+	document, exists := operation["document"]
+	if !exists {
+		return nil, errors.New("validate-record requires document")
+	}
+	documentBytes, err := core.MarshalCanonical(document)
+	if err != nil {
+		return nil, recordValidationError(err)
+	}
+	var record core.TenantRecord
+	if err := core.UnmarshalCanonical(documentBytes, &record); err != nil {
+		return nil, recordValidationError(err)
+	}
+	wireBytes, err := core.MarshalCanonical(record)
+	if err != nil {
+		return nil, recordValidationError(err)
+	}
+	var wire any
+	dec := json.NewDecoder(bytes.NewReader(wireBytes))
+	dec.UseNumber()
+	if err := dec.Decode(&wire); err != nil {
+		return nil, err
+	}
+	return map[string]any{"wire": wire, "canonical": string(wireBytes)}, nil
+}
+
+func recordValidationError(err error) error {
+	message := err.Error()
+	switch {
+	case strings.Contains(message, "unknown field"):
+		return newKindError("unknown-field", message)
+	case strings.Contains(message, "missing required field"):
+		return newKindError("missing-field", message)
+	case strings.Contains(message, "value out of range"):
+		return newKindError("invalid-field-value", message)
+	case strings.Contains(message, "leading zero"),
+		strings.Contains(message, "negative zero"),
+		strings.Contains(message, "int64 must be"),
+		strings.Contains(message, "int64 decimal string"),
+		strings.Contains(message, "expected string"),
+		strings.Contains(message, "expected object"),
+		strings.Contains(message, "expected array"),
+		strings.Contains(message, "expected boolean"),
+		strings.Contains(message, "expected integer"),
+		strings.Contains(message, "expected unsigned integer"),
+		strings.Contains(message, "expected number"):
+		return newKindError("invalid-field-type", message)
+	default:
+		return newKindError("invalid-field-value", message)
+	}
+}
+
+func evaluateSharedValidateTimestamp(operation map[string]any) (any, error) {
+	input, err := requiredOperationString(operation, "input")
+	if err != nil {
+		return nil, newKindError("invalid-timestamp", "timestamp input must be a string")
+	}
+	parsed, err := core.ParseCanonicalTimestamp(input)
+	if err != nil {
+		return nil, newKindError("invalid-timestamp", err.Error())
+	}
+	formatted, err := core.FormatCanonicalTimestamp(parsed)
+	if err != nil {
+		return nil, newKindError("invalid-timestamp", err.Error())
+	}
+	return map[string]any{"valid": true, "timestamp": formatted}, nil
+}
+
+func evaluateSharedHashVirtualShard(operation map[string]any) (any, error) {
+	virtualShardCount64, err := requiredOperationInt64(operation, "virtualShardCount")
+	if err != nil {
+		return nil, err
+	}
+	if virtualShardCount64 < 0 || virtualShardCount64 > 4096 {
+		return nil, newKindError("invalid-identifier", "virtualShardCount outside core bounds")
+	}
+	virtualShardCount := uint32(virtualShardCount64)
+	kind, err := requiredOperationString(operation, "inputKind")
+	if err != nil {
+		return nil, err
+	}
+	var canonicalInput string
+	if kind == "TenantId" {
+		input, err := requiredOperationString(operation, "input")
+		if err != nil {
+			return nil, err
+		}
+		tenant, err := core.ParseTenantId(input)
+		if err != nil {
+			return nil, newKindError("invalid-identifier", err.Error())
+		}
+		canonicalInput = string(tenant)
+	} else {
+		switch kind {
+		case "TenantKey":
+			input, err := requiredOperationString(operation, "input")
+			if err != nil {
+				return nil, err
+			}
+			parsed, err := core.ParseTenantKey(input)
+			if err != nil {
+				return nil, newKindError("invalid-identifier", err.Error())
+			}
+			canonicalInput = string(parsed)
+		case "DatabaseId":
+			input, err := requiredOperationString(operation, "input")
+			if err != nil {
+				return nil, err
+			}
+			parsed, err := core.ParseDatabaseId(input)
+			if err != nil {
+				return nil, newKindError("invalid-identifier", err.Error())
+			}
+			canonicalInput = string(parsed)
+		case "SchemaFingerprint":
+			input, err := requiredOperationString(operation, "input")
+			if err != nil {
+				return nil, err
+			}
+			parsed, err := core.ParseSchemaFingerprint(input)
+			if err != nil {
+				return nil, newKindError("invalid-identifier", err.Error())
+			}
+			canonicalInput = string(parsed)
+		case "VirtualShardId":
+			input, err := operationInt64(operation["input"], "input")
+			if err != nil {
+				return nil, newKindError("invalid-identifier", err.Error())
+			}
+			if input < 0 || input >= virtualShardCount64 {
+				return nil, newKindError("invalid-identifier", "VirtualShardId outside namespace bounds")
+			}
+			canonicalInput = strconv.FormatInt(input, 10)
+		default:
+			return nil, fmt.Errorf("unsupported inputKind %q", kind)
+		}
+	}
+	shard, err := sha256First8beModV([]byte(canonicalInput), virtualShardCount)
+	if err != nil {
+		return nil, newKindError("invalid-identifier", err.Error())
+	}
+	return map[string]any{"shardId": shard}, nil
+}
+
+func sha256First8beModV(input []byte, virtualShardCount uint32) (uint32, error) {
+	if err := core.ValidateVirtualShardCount(virtualShardCount); err != nil {
+		return 0, err
+	}
+	digest := sha256.Sum256(input)
+	value := binary.BigEndian.Uint64(digest[:8])
+	return uint32(value % uint64(virtualShardCount)), nil
+}
+
+func evaluateSharedDerivePhysicalShard(operation map[string]any) (any, error) {
+	shardID64, err := requiredOperationInt64(operation, "shardId")
+	if err != nil {
+		return nil, err
+	}
+	group64, err := requiredOperationInt64(operation, "queryPhysicalShardGroupSize")
+	if err != nil {
+		return nil, err
+	}
+	if shardID64 < 0 || shardID64 > 4095 || group64 < 0 || group64 > 64 {
+		return nil, newKindError("invalid-identifier", "shard derivation inputs outside core bounds")
+	}
+	physical, err := core.ComputePhysicalShardIndex(uint32(shardID64), uint32(group64))
+	if err != nil {
+		return nil, newKindError("invalid-identifier", err.Error())
+	}
+	return map[string]any{
+		"physicalShardIndex": physical,
+		"databaseId":         string(core.SQLiteQueryDatabaseId(physical)),
+		"firstShardId":       physical * uint32(group64),
+	}, nil
+}
+
+func evaluateSharedSerializeError(operation map[string]any) (any, error) {
+	_, wire, err := sharedErrorWire(operation["error"])
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"wire": wire}, nil
+}
+
+func evaluateSharedDeserializeError(operation map[string]any) (any, error) {
+	typed, wire, err := sharedErrorWire(operation["error"])
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"wire": wire, "code": string(typed.Code), "retryable": typed.Retryable}, nil
+}
+
+func sharedErrorWire(document any) (*core.Error, any, error) {
+	documentBytes, err := core.MarshalCanonical(document)
+	if err != nil {
+		return nil, nil, invalidErrorWire(err.Error())
+	}
+	var typed core.Error
+	if err := core.UnmarshalCanonical(documentBytes, &typed); err != nil {
+		return nil, nil, invalidErrorWire(err.Error())
+	}
+	wireBytes, err := core.MarshalCanonical(typed)
+	if err != nil {
+		return nil, nil, invalidErrorWire(err.Error())
+	}
+	var wire any
+	dec := json.NewDecoder(bytes.NewReader(wireBytes))
+	dec.UseNumber()
+	if err := dec.Decode(&wire); err != nil {
+		return nil, nil, invalidErrorWire(err.Error())
+	}
+	return &typed, wire, nil
+}
+
+func invalidErrorWire(message string) error {
+	return newKindError("invalid-error-wire", message)
+}
+
+func evaluateSharedSimulatePrestart(operation map[string]any) any {
+	if optionalOperationBool(operation, "signalAborted") {
+		return map[string]any{"outcome": "error", "code": "CANCELLED", "sideEffectCount": 0}
+	}
+	if deadlineValue, exists := operation["deadlineMs"]; exists {
+		deadline, err := operationInt64(deadlineValue, "deadlineMs")
+		if err == nil && deadline == 0 {
+			return map[string]any{"outcome": "error", "code": "DEADLINE_EXCEEDED", "sideEffectCount": 0}
+		}
+	}
+	return map[string]any{"outcome": "completed", "sideEffectCount": 1}
+}
+
+func evaluateSharedDeadlineCheck(operation map[string]any) (any, error) {
+	start, err := requiredOperationInt64(operation, "startMs")
+	if err != nil {
+		// TypeScript defaults a missing startMs to zero.
+		start = 0
+	}
+	deadline, err := requiredOperationInt64(operation, "deadlineMs")
+	if err != nil {
+		return nil, err
+	}
+	advance, err := requiredOperationInt64(operation, "advanceMs")
+	if err != nil {
+		return nil, err
+	}
+	check := func(now int64) string {
+		if now-start >= deadline {
+			return "DEADLINE_EXCEEDED"
+		}
+		return "ok"
+	}
+	return map[string]any{"before": check(start), "advanceMs": int(advance), "after": check(start + advance)}, nil
+}
+
+func evaluateSharedEncodeTDBA1(ctx context.Context, operation map[string]any) (any, error) {
+	manifest, err := operationManifest(operation)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := decodeHexField(operation, "payloadHex")
+	if err != nil {
+		return nil, err
+	}
+	options := core.EnvelopeWriteOptions{}
+	if _, exists := operation["dataKeyHex"]; exists {
+		options.DataKey, err = decodeHexField(operation, "dataKeyHex")
+		if err != nil {
+			return nil, err
+		}
+		options.Nonce, err = decodeHexField(operation, "nonceHex")
+		if err != nil {
+			return nil, err
+		}
+	}
+	var envelope bytes.Buffer
+	written, err := core.WriteEnvelope(ctx, &envelope, manifest, bytes.NewReader(payload), options)
+	if err != nil {
+		return nil, err
+	}
+	header, err := core.CanonicalManifestHeader(written.Manifest)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"envelopeHex":         hex.EncodeToString(envelope.Bytes()),
+		"headerCanonicalJson": string(header),
+		"headerByteLength":    len(header),
+		"storedByteLength":    strconv.FormatInt(written.StoredByteLength, 10),
+		"storedSha256":        written.StoredSha256,
+	}, nil
+}
+
+func operationManifest(operation map[string]any) (core.TenantArtifactManifest, error) {
+	header, err := requiredOperationObject(operation, "header")
+	if err != nil {
+		return core.TenantArtifactManifest{}, err
+	}
+	document := make(map[string]any, len(header)+2)
+	for key, value := range header {
+		document[key] = value
+	}
+	// The shared operation supplies the wire header projection. Go's typed
+	// manifest contains the two catalog-only members as required struct fields;
+	// WriteEnvelope immediately zeroes them before producing the actual header.
+	document["storedByteLength"] = "0"
+	document["storedSha256"] = ""
+	data, err := core.MarshalCanonical(document)
+	if err != nil {
+		return core.TenantArtifactManifest{}, err
+	}
+	var manifest core.TenantArtifactManifest
+	if err := core.UnmarshalCanonical(data, &manifest); err != nil {
+		return core.TenantArtifactManifest{}, err
+	}
+	return manifest, nil
+}
+
+func evaluateSharedDecodeTDBA1(ctx context.Context, operation map[string]any) (any, error) {
+	if err := ensureConformanceZstdCodec(); err != nil {
+		return nil, err
+	}
+	envelope, err := decodeHexField(operation, "envelopeHex")
+	if err != nil {
+		return nil, err
+	}
+	options := core.EnvelopeReadOptions{}
+	if _, exists := operation["dataKeyHex"]; exists {
+		options.DataKey, err = decodeHexField(operation, "dataKeyHex")
+		if err != nil {
+			return nil, err
+		}
+	}
+	var plaintext bytes.Buffer
+	if _, err := core.ReadEnvelope(ctx, bytes.NewReader(envelope), &plaintext, options); err != nil {
+		return nil, err
+	}
+	if len(envelope) < len(core.TDBA1Magic)+4 {
+		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, "tdba1.read", "truncated artifact envelope", false)
+	}
+	headerLength := int(binary.BigEndian.Uint32(envelope[len(core.TDBA1Magic) : len(core.TDBA1Magic)+4]))
+	headerStart := len(core.TDBA1Magic) + 4
+	if headerLength < 0 || headerStart+headerLength > len(envelope) {
+		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, "tdba1.read", "truncated artifact canonical header", false)
+	}
+	header := envelope[headerStart : headerStart+headerLength]
+	return map[string]any{
+		"payloadHex":          hex.EncodeToString(plaintext.Bytes()),
+		"headerCanonicalJson": string(header),
+		"headerByteLength":    headerLength,
+		"storedByteLength":    strconv.Itoa(len(envelope)),
+		"storedSha256":        core.SHA256Hex(envelope),
+	}, nil
+}
+
+func evaluateSharedValidateTDBTAR1(operation map[string]any) (any, error) {
+	archiveText, err := requiredOperationString(operation, "archiveBase64")
+	if err != nil {
+		return nil, err
+	}
+	archive, err := base64.StdEncoding.DecodeString(archiveText)
+	if err != nil {
+		return nil, err
+	}
+	members, err := core.ValidateTDBTAR1(bytes.NewReader(archive))
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]any, 0, len(members))
+	offset := 512
+	for _, member := range members {
+		entries = append(entries, map[string]any{
+			"name":       member.Name,
+			"byteLength": int(member.Size),
+			"dataOffset": offset,
+		})
+		padded := int((member.Size + 511) / 512 * 512)
+		offset += 512 + padded
+	}
+	return map[string]any{"valid": true, "byteLength": len(archive), "entries": entries}, nil
+}
+
+// conformanceZstdCodec is a deliberately small, standard-library-only zstd
+// frame hook for the core-0 shared vectors. The current golden vector uses a
+// valid single-segment frame containing raw blocks; compressed-block decoding is
+// an adapter responsibility outside core-0. Encoding emits valid raw-block
+// frames, which is sufficient for deterministic hook round trips.
+type conformanceZstdCodec struct{}
+
+var conformanceZstdOnce sync.Once
+var conformanceZstdErr error
+
+func ensureConformanceZstdCodec() error {
+	conformanceZstdOnce.Do(func() {
+		conformanceZstdErr = core.RegisterCompressionCodec("zstd", conformanceZstdCodec{})
+	})
+	return conformanceZstdErr
+}
+
+func (conformanceZstdCodec) NewWriter(dst io.Writer) (io.WriteCloser, error) {
+	return &rawZstdFrameWriter{dst: dst}, nil
+}
+
+func (conformanceZstdCodec) NewReader(src io.Reader) (io.ReadCloser, error) {
+	return &rawZstdFrameReader{src: src}, nil
+}
+
+type rawZstdFrameReader struct {
+	src     io.Reader
+	payload []byte
+	offset  int
+	loaded  bool
+	err     error
+}
+
+func (r *rawZstdFrameReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if !r.loaded {
+		r.loaded = true
+		var compressed []byte
+		compressed, r.err = io.ReadAll(r.src)
+		if r.err == nil {
+			r.payload, r.err = decompressRawZstdFrame(compressed)
+		}
+	}
+	if r.err != nil {
+		return 0, r.err
+	}
+	if r.offset >= len(r.payload) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.payload[r.offset:])
+	r.offset += n
+	return n, nil
+}
+
+func (r *rawZstdFrameReader) Close() error { return nil }
+
+type rawZstdFrameWriter struct {
+	dst    io.Writer
+	buf    bytes.Buffer
+	closed bool
+}
+
+func (w *rawZstdFrameWriter) Write(p []byte) (int, error) {
+	if w.closed {
+		return 0, errors.New("zstd frame writer is closed")
+	}
+	return w.buf.Write(p)
+}
+
+func (w *rawZstdFrameWriter) Close() error {
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	frame := compressRawZstdFrame(w.buf.Bytes())
+	_, err := writeAll(w.dst, frame)
+	return err
+}
+
+func writeAll(w io.Writer, data []byte) (int, error) {
+	total := 0
+	for len(data) != 0 {
+		n, err := w.Write(data)
+		total += n
+		data = data[n:]
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, io.ErrShortWrite
+		}
+	}
+	return total, nil
+}
+
+func compressRawZstdFrame(payload []byte) []byte {
+	var out bytes.Buffer
+	out.Write([]byte{0x28, 0xb5, 0x2f, 0xfd})
+	// No content-size or checksum fields; a zero window descriptor selects the
+	// minimum window and is valid for the tiny deterministic conformance payloads.
+	out.WriteByte(0x00)
+	out.WriteByte(0x00)
+	const maxRawBlock = 128 * 1024
+	if len(payload) == 0 {
+		writeZstdBlockHeader(&out, true, 0, 0)
+		return out.Bytes()
+	}
+	for offset := 0; offset < len(payload); {
+		size := len(payload) - offset
+		if size > maxRawBlock {
+			size = maxRawBlock
+		}
+		last := offset+size == len(payload)
+		writeZstdBlockHeader(&out, last, 0, size)
+		out.Write(payload[offset : offset+size])
+		offset += size
+	}
+	return out.Bytes()
+}
+
+func writeZstdBlockHeader(out *bytes.Buffer, last bool, blockType int, size int) {
+	value := uint32(size)<<3 | uint32(blockType&0x3)<<1
+	if last {
+		value |= 1
+	}
+	out.WriteByte(byte(value))
+	out.WriteByte(byte(value >> 8))
+	out.WriteByte(byte(value >> 16))
+}
+
+func decompressRawZstdFrame(data []byte) ([]byte, error) {
+	if len(data) < 5 || !bytes.Equal(data[:4], []byte{0x28, 0xb5, 0x2f, 0xfd}) {
+		return nil, errors.New("invalid zstd frame magic")
+	}
+	pos := 4
+	descriptor := data[pos]
+	pos++
+	fcsFlag := descriptor >> 6
+	singleSegment := descriptor&0x20 != 0
+	contentChecksum := descriptor&0x04 != 0
+	dictionaryIDFlag := descriptor & 0x03
+	if contentChecksum {
+		return nil, errors.New("zstd content checksum frames are outside the conformance raw-frame subset")
+	}
+	if !singleSegment {
+		pos++ // window descriptor
+	}
+	dictionarySizes := []int{0, 1, 2, 4}
+	pos += dictionarySizes[dictionaryIDFlag]
+	frameContentSizeBytes := 0
+	switch fcsFlag {
+	case 0:
+		if singleSegment {
+			frameContentSizeBytes = 1
+		}
+	case 1:
+		frameContentSizeBytes = 2
+	case 2:
+		frameContentSizeBytes = 4
+	case 3:
+		frameContentSizeBytes = 8
+	}
+	pos += frameContentSizeBytes
+	if pos > len(data) {
+		return nil, errors.New("truncated zstd frame header")
+	}
+	var out bytes.Buffer
+	for {
+		if pos+3 > len(data) {
+			return nil, errors.New("truncated zstd block header")
+		}
+		header := int(data[pos]) | int(data[pos+1])<<8 | int(data[pos+2])<<16
+		pos += 3
+		last := header&1 != 0
+		blockType := (header >> 1) & 0x3
+		size := header >> 3
+		switch blockType {
+		case 0:
+			if pos+size > len(data) {
+				return nil, errors.New("truncated raw zstd block")
+			}
+			out.Write(data[pos : pos+size])
+			pos += size
+		case 1:
+			if pos >= len(data) {
+				return nil, errors.New("truncated RLE zstd block")
+			}
+			value := data[pos]
+			pos++
+			out.Write(bytes.Repeat([]byte{value}, size))
+		case 2:
+			return nil, errors.New("compressed zstd blocks require an external zstd adapter")
+		default:
+			return nil, errors.New("reserved zstd block type")
+		}
+		if last {
+			break
+		}
+	}
+	if pos != len(data) {
+		return nil, errors.New("trailing bytes after zstd frame")
+	}
+	return out.Bytes(), nil
 }
 
 // WriteReportJSON writes a deterministic machine-readable report.

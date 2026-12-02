@@ -439,8 +439,15 @@ func (m TenantArtifactManifest) Validate() error {
 			return fmt.Errorf("storedSha256: %w", err)
 		}
 	}
-	if m.Encryption != nil && m.PayloadSha256 != nil {
-		return fmt.Errorf("payloadSha256 must be omitted from cleartext headers for encrypted artifacts")
+	if m.Encryption != nil {
+		if m.PayloadSha256 != nil {
+			return fmt.Errorf("payloadSha256 must be omitted from cleartext headers for encrypted artifacts")
+		}
+		if m.PayloadByteLength > MaxTDBA1GCMEncryptedPayloadBytes {
+			return fmt.Errorf("encrypted payloadByteLength exceeds the 32 GiB tdba1 v1 limit")
+		}
+	} else if m.PayloadSha256 == nil {
+		return fmt.Errorf("unencrypted artifact headers must include payloadSha256")
 	}
 	return nil
 }

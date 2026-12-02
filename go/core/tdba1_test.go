@@ -312,8 +312,8 @@ func TestEnvelopeRejectsFormatViolations(t *testing.T) {
 	bad.Write(lenbuf[:])
 	bad.Write(newHeader)
 	bad.Write(envelope.Bytes()[prefixLen+headerLen:])
-	if _, err := ReadEnvelope(context.Background(), bytes.NewReader(bad.Bytes()), io.Discard, EnvelopeReadOptions{}); !errors.Is(err, ErrArtifactFormatUnsupported) {
-		t.Fatalf("stored header key: expected format error, got %v", err)
+	if _, err := ReadEnvelope(context.Background(), bytes.NewReader(bad.Bytes()), io.Discard, EnvelopeReadOptions{}); !errors.Is(err, ErrArtifactCorrupt) {
+		t.Fatalf("stored header key: expected schema-corruption error, got %v", err)
 	}
 }
 

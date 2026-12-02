@@ -124,13 +124,13 @@ Internal causes are ordinary Go causes: constructors such as `WrapError` install
 
 `json.Marshal` on `core.Error` emits canonical JSON with sorted keys and decimal-string int64 metadata. `json.Unmarshal` rejects unknown fields and unknown codes and reconstructs typed causes by code where present.
 
-The optional wire member `cause` is an array of binding-defined objects:
+The optional wire member `cause` is a nested typed-error object when the direct cause is itself a `*core.Error`:
 
 ```json
-{"type":"tenantdb.Error","message":"newer epoch exists","code":"STALE_EPOCH","op":"ownership.cas"}
+{"code":"STALE_EPOCH","op":"ownership.cas","retryable":true,"message":"newer epoch exists"}
 ```
 
-Untyped causes carry only `type` and privacy-safe `message`. Cause serialization is evidence/debug metadata; stable machine handling keys on top-level `code` and structured details.
+Arbitrary untyped Go/application causes remain internal to `errors.Is`/`errors.As` traversal and are not wire-serialized, because unrestricted messages and object graphs can leak SQL, bind values, tenant data, or secrets. Decoding also accepts the original Phase 0 Go array-chain representation for compatibility with already-persisted payloads. Stable machine handling keys on top-level `code` and structured details.
 
 ---
 

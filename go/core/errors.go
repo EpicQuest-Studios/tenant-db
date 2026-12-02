@@ -152,7 +152,25 @@ func (e *Error) Is(target error) bool {
 }
 
 // Validate validates the wire shape's bounded fields.
-func (e Error) Validate() error { return e.Code.Validate() }
+func (e Error) Validate() error {
+	if err := e.Code.Validate(); err != nil {
+		return err
+	}
+	if e.Op == "" {
+		return fmt.Errorf("op must be a non-empty string")
+	}
+	if e.Backend != nil {
+		if err := e.Backend.Validate(); err != nil {
+			return err
+		}
+	}
+	if e.Isolation != nil {
+		if err := e.Isolation.Validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // NewError constructs a typed error without a cause.
 func NewError(code ErrorCode, op, message string, retryable bool) *Error {
@@ -316,16 +334,16 @@ func (e *serializedCauseError) Error() string { return e.Message }
 func (e *serializedCauseError) Unwrap() error { return e.cause }
 
 type errorWire struct {
-	Code          ErrorCode         `json:"code"`
-	Op            string            `json:"op"`
-	Backend       *ErrorBackend     `json:"backend,omitempty"`
-	Isolation     *IsolationMode    `json:"isolation,omitempty"`
-	Retryable     bool              `json:"retryable"`
-	Message       string            `json:"message"`
-	Details       JSONObject        `json:"details,omitempty"`
-	OwnerEpoch    *int64            `json:"ownerEpoch,omitempty"`
-	RecordVersion *int64            `json:"recordVersion,omitempty"`
-	Cause         []SerializedCause `json:"cause,omitempty"`
+	Code          ErrorCode      `json:"code"`
+	Op            string         `json:"op"`
+	Backend       *ErrorBackend  `json:"backend,omitempty"`
+	Isolation     *IsolationMode `json:"isolation,omitempty"`
+	Retryable     bool           `json:"retryable"`
+	Message       string         `json:"message"`
+	Details       JSONObject     `json:"details,omitempty"`
+	OwnerEpoch    *int64         `json:"ownerEpoch,omitempty"`
+	RecordVersion *int64         `json:"recordVersion,omitempty"`
+	Cause         any            `json:"cause,omitempty"`
 }
 
 func (e Error) canonicalWire() any {
@@ -333,8 +351,11 @@ func (e Error) canonicalWire() any {
 		Code: e.Code, Op: e.Op, Backend: e.Backend, Isolation: e.Isolation, Retryable: e.Retryable,
 		Message: e.Message, Details: e.Details, OwnerEpoch: e.OwnerEpoch, RecordVersion: e.RecordVersion,
 	}
-	if e.Cause != nil {
-		wire.Cause = serializeCauseChain(e.Cause)
+	// Only typed tenant-db causes are privacy-safe wire data. Arbitrary Go
+	// causes remain internal to errors.Is/errors.As traversal, matching the
+	// cross-language wire contract.
+	if typed, ok := e.Cause.(*Error); ok && typed != nil {
+		wire.Cause = typed.canonicalWire()
 	}
 	return wire
 }
@@ -345,35 +366,6 @@ func (e Error) MarshalJSON() ([]byte, error) { return MarshalCanonical(e) }
 // UnmarshalJSON parses canonical wire JSON and reconstructs the typed error by code.
 func (e *Error) UnmarshalJSON(data []byte) error {
 	return UnmarshalCanonical(data, e)
-}
-
-func serializeCauseChain(cause error) []SerializedCause {
-	chain := make([]SerializedCause, 0, 4)
-	seen := make(map[error]bool)
-	for current := cause; current != nil && len(chain) < 32; current = errors.Unwrap(current) {
-		// Error implementations are user-controlled and may be non-comparable
-		// (for example a value receiver containing a slice). Only comparable
-		// errors can participate in map-based cycle detection; the hard chain
-		// bound above still prevents unbounded serialization.
-		if currentType := reflect.TypeOf(current); currentType != nil && currentType.Comparable() {
-			if seen[current] {
-				chain = append(chain, SerializedCause{Type: "cycle", Message: "cause cycle detected"})
-				break
-			}
-			seen[current] = true
-		}
-		entry := SerializedCause{Type: fmt.Sprintf("%T", current), Message: current.Error()}
-		if typed, ok := current.(*Error); ok {
-			entry.Type = "tenantdb.Error"
-			entry.Code = typed.Code
-			entry.Op = typed.Op
-			entry.Message = typed.Message
-		} else if serialized, ok := current.(*serializedCauseError); ok {
-			entry = serialized.SerializedCause
-		}
-		chain = append(chain, entry)
-	}
-	return chain
 }
 
 func deserializeCauseChain(chain []SerializedCause) error {
@@ -395,10 +387,31 @@ func (e *Error) decodeCanonicalJSON(root any) error {
 	if err := decodeCanonicalValue(root, reflect.ValueOf(&wire).Elem(), "$"); err != nil {
 		return err
 	}
+	var cause error
+	switch encodedCause := wire.Cause.(type) {
+	case nil:
+	case map[string]any:
+		nested := new(Error)
+		if err := nested.decodeCanonicalJSON(encodedCause); err != nil {
+			return fmt.Errorf("$.cause: %w", err)
+		}
+		cause = nested
+	case []any:
+		// Accept the original Go binding's array chain for compatibility with
+		// already-persisted Phase 0 payloads. New serialization always uses the
+		// cross-language nested typed-cause object.
+		var chain []SerializedCause
+		if err := decodeCanonicalValue(encodedCause, reflect.ValueOf(&chain).Elem(), "$.cause"); err != nil {
+			return err
+		}
+		cause = deserializeCauseChain(chain)
+	default:
+		return fmt.Errorf("$.cause: expected typed-error object")
+	}
 	*e = Error{
 		Code: wire.Code, Op: wire.Op, Backend: wire.Backend, Isolation: wire.Isolation, Retryable: wire.Retryable,
 		Message: wire.Message, Details: wire.Details, OwnerEpoch: wire.OwnerEpoch, RecordVersion: wire.RecordVersion,
-		Cause: deserializeCauseChain(wire.Cause),
+		Cause: cause,
 	}
 	return e.Validate()
 }

@@ -125,6 +125,9 @@ func parseJSONValueTree(data []byte) (any, error) {
 	if !utf8.Valid(data) {
 		return nil, errors.New("canonical json: input is not valid UTF-8")
 	}
+	if err := validateJSONUnicodeEscapes(data); err != nil {
+		return nil, err
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 	tok, err := dec.Token()
@@ -143,6 +146,79 @@ func parseJSONValueTree(data []byte) (any, error) {
 		return nil, fmt.Errorf("canonical json trailing input: %w", err)
 	}
 	return v, nil
+}
+
+// validateJSONUnicodeEscapes rejects lone surrogate escape pairs before
+// encoding/json normalizes them to U+FFFD. UTF-8 validity is checked separately;
+// this scanner is concerned only with the six-byte \uXXXX escape form inside
+// JSON strings. Escape-syntax errors are left to the JSON parser.
+func validateJSONUnicodeEscapes(data []byte) error {
+	inString := false
+	for i := 0; i < len(data); i++ {
+		c := data[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			continue
+		}
+		if c == '"' {
+			inString = false
+			continue
+		}
+		if c != '\\' || i+1 >= len(data) {
+			continue
+		}
+		if data[i+1] != 'u' {
+			i++
+			continue
+		}
+		if i+6 > len(data) {
+			return nil
+		}
+		first, ok := parseHexCodeUnit(data[i+2 : i+6])
+		if !ok {
+			i++
+			continue
+		}
+		end := i + 6
+		if first >= 0xd800 && first <= 0xdbff {
+			if end+6 <= len(data) && data[end] == '\\' && data[end+1] == 'u' {
+				second, secondOK := parseHexCodeUnit(data[end+2 : end+6])
+				if secondOK && second >= 0xdc00 && second <= 0xdfff {
+					i = end + 5
+					continue
+				}
+			}
+			return errors.New("canonical json: JSON string contains a lone high Unicode surrogate escape")
+		}
+		if first >= 0xdc00 && first <= 0xdfff {
+			return errors.New("canonical json: JSON string contains a lone low Unicode surrogate escape")
+		}
+		i = end - 1
+	}
+	return nil
+}
+
+func parseHexCodeUnit(text []byte) (int, bool) {
+	if len(text) != 4 {
+		return 0, false
+	}
+	value := 0
+	for _, c := range text {
+		value <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			value += int(c - '0')
+		case c >= 'a' && c <= 'f':
+			value += int(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			value += int(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return value, true
 }
 
 func parseJSONTokenValue(dec *json.Decoder, tok json.Token) (any, error) {
@@ -935,6 +1011,9 @@ func canonicalJSONUnsigned(src any) (uint64, error) {
 func parseCanonicalInt64String(s string) (int64, error) {
 	if s == "" {
 		return 0, errors.New("empty int64 decimal string")
+	}
+	if s == "-0" {
+		return 0, errors.New("int64 decimal string must not be negative zero")
 	}
 	digits := s
 	if strings.HasPrefix(s, "-") {

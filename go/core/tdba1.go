@@ -538,24 +538,40 @@ func parseEnvelopeManifestHeader(header []byte) (*TenantArtifactManifest, error)
 	if err != nil {
 		return nil, WrapError(ErrorCodeArtifactCorrupt, "tdba1.read", "artifact header is not valid canonical JSON", false, err)
 	}
+	canonical, err := MarshalCanonical(root)
+	if err != nil {
+		return nil, WrapError(ErrorCodeArtifactCorrupt, "tdba1.read", "artifact header is not valid canonical JSON", false, err)
+	}
+	if !bytes.Equal(canonical, header) {
+		return nil, NewError(ErrorCodeArtifactCorrupt, "tdba1.read", "artifact header is valid JSON but not canonical", false)
+	}
 	obj, ok := root.(map[string]any)
 	if !ok {
 		return nil, NewError(ErrorCodeArtifactCorrupt, "tdba1.read", "artifact header is not a JSON object", false)
 	}
 	if _, exists := obj["storedByteLength"]; exists {
-		return nil, NewError(ErrorCodeArtifactFormatUnsupported, "tdba1.read", "artifact header must not contain storedByteLength", false)
+		return nil, NewError(ErrorCodeArtifactCorrupt, "tdba1.read", "artifact header must not contain storedByteLength", false)
 	}
 	if _, exists := obj["storedSha256"]; exists {
-		return nil, NewError(ErrorCodeArtifactFormatUnsupported, "tdba1.read", "artifact header must not contain storedSha256", false)
+		return nil, NewError(ErrorCodeArtifactCorrupt, "tdba1.read", "artifact header must not contain storedSha256", false)
 	}
 	obj["storedByteLength"] = "0"
 	obj["storedSha256"] = ""
-	var manifest TenantArtifactManifest
-	if err := decodeCanonicalValue(obj, reflect.ValueOf(&manifest).Elem(), "$"); err != nil {
+	// Decode through a methodless manifest mirror so schema/type validation is
+	// classified as ARTIFACT_CORRUPT, then apply semantic format validation
+	// separately as ARTIFACT_FORMAT_UNSUPPORTED. This matches the two-stage
+	// header codec/validator boundary in the TypeScript binding.
+	type manifestSchema TenantArtifactManifest
+	var decoded manifestSchema
+	if err := decodeCanonicalValue(obj, reflect.ValueOf(&decoded).Elem(), "$"); err != nil {
 		return nil, WrapError(ErrorCodeArtifactCorrupt, "tdba1.read", "artifact header violates manifest schema", false, err)
 	}
+	manifest := TenantArtifactManifest(decoded)
 	if manifest.FormatVersion != TDBA1Version || manifest.Envelope != ArtifactEnvelopeTDBA1 {
 		return nil, NewError(ErrorCodeArtifactFormatUnsupported, "tdba1.read", "unsupported artifact format version or envelope", false)
+	}
+	if err := manifest.Validate(); err != nil {
+		return nil, WrapError(ErrorCodeArtifactFormatUnsupported, "tdba1.read", "artifact header violates tdba1 format invariants", false, err)
 	}
 	return &manifest, nil
 }

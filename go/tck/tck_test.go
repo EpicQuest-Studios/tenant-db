@@ -158,11 +158,16 @@ func TestSharedCore0VectorsWhenMerged(t *testing.T) {
 		for _, result := range report.Results {
 			if result.Status == OutcomeFail {
 				t.Errorf("%s failed: %s", result.ID, result.Error)
+				for _, operation := range result.Operations {
+					if operation.Status == OutcomeFail {
+						t.Errorf("  operation %d %s: actual=%#v expected=%#v", operation.Index, operation.Operation, operation.Actual, operation.Expected)
+					}
+				}
 			}
 		}
 	}
-	if report.Passed == 0 {
-		t.Fatal("shared vector suite contained no executable go/core-0 vectors")
+	if report.Total != 72 || report.Passed != 72 || report.Failed != 0 || report.Skipped != 0 {
+		t.Fatalf("shared core-0 vector counts mismatch: total=%d passed=%d failed=%d skipped=%d, want 72/72/0/0", report.Total, report.Passed, report.Failed, report.Skipped)
 	}
 }
 
