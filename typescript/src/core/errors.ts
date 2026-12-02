@@ -2,58 +2,8 @@ import { canonicalJson, type JsonObject } from "./canonical-json.js";
 import type { IsolationMode } from "./records.js";
 import { ISOLATION_MODES } from "./records.js";
 
-export const ERROR_CODES = [
-  "TENANT_NOT_FOUND",
-  "TENANT_CONTEXT_MISSING",
-  "TENANT_UNAUTHORIZED",
-  "TENANT_PROVISIONING",
-  "TENANT_SUSPENDED",
-  "TENANT_ARCHIVED",
-  "TENANT_RESTORING",
-  "TENANT_DELETING",
-  "TENANT_DELETED",
-  "TENANT_ERASING",
-  "TENANT_ERASED",
-  "TENANT_STATE_CONFLICT",
-  "PROVISIONING_FAILED",
-  "PROVISIONING_BLOCKED",
-  "LIFECYCLE_OPERATION_CONFLICT",
-  "EXPORT_NOT_FOUND",
-  "DOWNLOAD_GRANT_EXPIRED",
-  "ARCHIVE_NOT_FOUND",
-  "RESTORE_AFTER_ERASURE",
-  "LEGAL_HOLD_ACTIVE",
-  "RETENTION_NOT_EXPIRED",
-  "PRIVACY_INVENTORY_MISSING",
-  "HANDLE_EXHAUSTED",
-  "DATABASE_BUSY",
-  "DATABASE_CLOSED",
-  "DATABASE_CORRUPT",
-  "OWNER_NOT_FOUND",
-  "OWNER_FENCED",
-  "STALE_EPOCH",
-  "OWNER_MOVED",
-  "MIGRATION_FAILED",
-  "SCHEMA_FROZEN",
-  "RESOURCE_EXHAUSTED",
-  "BACKUP_FAILED",
-  "RESTORE_FAILED",
-  "REGISTRY_UNAVAILABLE",
-  "REGISTRY_CONFLICT",
-  "MOVEMENT_BLOCKED",
-  "TRANSFER_FAILED",
-  "ARTIFACT_NOT_FOUND",
-  "ARTIFACT_CORRUPT",
-  "ARTIFACT_FORMAT_UNSUPPORTED",
-  "ARTIFACT_ACCESS_DENIED",
-  "STORAGE_FENCE_UNAVAILABLE",
-  "REPLICATION_UNAVAILABLE",
-  "REPLICATION_BARRIER_FAILED",
-  "CANCELLED",
-  "DEADLINE_EXCEEDED",
-] as const;
-
-export type ErrorCode = (typeof ERROR_CODES)[number];
+import { ERROR_CODES, type ErrorCode } from "./error-codes.js";
+export { ERROR_CODES, type ErrorCode } from "./error-codes.js";
 export const ERROR_CODE_SET: ReadonlySet<string> = new Set(ERROR_CODES);
 
 export const ERROR_BACKENDS = ["sqlite", "postgres", "registry", "transport", "replication"] as const;

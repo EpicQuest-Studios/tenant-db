@@ -152,7 +152,7 @@ func WriteEnvelope(ctx context.Context, dst io.Writer, input TenantArtifactManif
 	} else {
 		manifest.PayloadSha256 = &payloadDigest
 	}
-	if err := manifest.Validate(); err != nil {
+	if err := manifest.ValidateHeader(); err != nil {
 		return nil, WrapError(ErrorCodeArtifactFormatUnsupported, "tdba1.write", "invalid artifact manifest", false, err)
 	}
 	var compressionCodec CompressionCodec
@@ -333,7 +333,11 @@ func spoolEnvelopePayload(ctx context.Context, plaintext io.Reader, tempDir stri
 // for a manifest: all manifest members except catalog-only storedByteLength and
 // storedSha256. The returned bytes are the bytes authenticated as part of AAD.
 func CanonicalManifestHeader(manifest TenantArtifactManifest) ([]byte, error) {
-	full, err := MarshalCanonical(manifest)
+	// Marshal through a methodless mirror: the catalog-complete manifest
+	// validator requires storedSha256, while this function intentionally
+	// projects those catalog-only fields out of the tdba1 header.
+	type manifestSchema TenantArtifactManifest
+	full, err := MarshalCanonical(manifestSchema(manifest))
 	if err != nil {
 		return nil, err
 	}
@@ -592,7 +596,7 @@ func parseEnvelopeManifestHeader(header []byte) (*TenantArtifactManifest, error)
 	if manifest.FormatVersion != TDBA1Version || manifest.Envelope != ArtifactEnvelopeTDBA1 {
 		return nil, NewError(ErrorCodeArtifactFormatUnsupported, "tdba1.read", "unsupported artifact format version or envelope", false)
 	}
-	if err := manifest.Validate(); err != nil {
+	if err := manifest.ValidateHeader(); err != nil {
 		return nil, WrapError(ErrorCodeArtifactFormatUnsupported, "tdba1.read", "artifact header violates tdba1 format invariants", false, err)
 	}
 	return &manifest, nil

@@ -854,7 +854,9 @@ func decodeCanonicalValue(src any, dst reflect.Value, path string) error {
 		for key, val := range obj {
 			ev := reflect.New(dst.Type().Elem()).Elem()
 			if dst.Type().Elem().Kind() == reflect.Interface && dst.Type().Elem().NumMethod() == 0 {
-				ev.Set(reflect.ValueOf(normalizeGenericJSONValue(val)))
+				if normalized := normalizeGenericJSONValue(val); normalized != nil {
+					ev.Set(reflect.ValueOf(normalized))
+				}
 			} else {
 				if val == nil {
 					return fmt.Errorf("%s.%s: null is not permitted in typed object", path, key)
@@ -1059,8 +1061,11 @@ func canonicalJSONUnsigned(src any) (uint64, error) {
 	if err := validateBinary64JSONNumber(f); err != nil {
 		return 0, err
 	}
-	if math.Trunc(f) != f || f < 0 {
+	if math.Trunc(f) != f {
 		return 0, errors.New("expected unsigned integer JSON number")
+	}
+	if f < 0 {
+		return 0, errors.New("unsigned integer JSON number outside valid range")
 	}
 	return uint64(f), nil
 }

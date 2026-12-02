@@ -2,11 +2,13 @@ import { canonicalJson, parseCanonicalJson, type JsonObject, type JsonValue } fr
 import {
   isGeneratedSqliteDatabaseId,
   isPowerOfTwo,
+  MAX_PHYSICAL_SHARD_INDEX,
   MAX_VIRTUAL_SHARD_ID,
   MAX_VIRTUAL_SHARD_COUNT,
   MIN_VIRTUAL_SHARD_COUNT,
   parseDatabaseId,
   parseSchemaFingerprint,
+  parseSchemaUnitId,
   parseTenantId,
   parseTenantKey,
   parseUuidV7,
@@ -15,10 +17,12 @@ import {
   type InstanceId,
   type PhysicalShardIndex,
   type SchemaFingerprint,
+  type SchemaUnitId,
   type TenantId,
   type TenantKey,
   type VirtualShardId,
 } from "./ids.js";
+import { ERROR_CODES } from "./error-codes.js";
 import { parseUtcTimestamp, type UtcTimestamp } from "./timestamps.js";
 
 export const ISOLATION_MODES = ["sqlite-query", "sqlite-database", "postgres-query", "postgres-schema"] as const;
@@ -294,7 +298,7 @@ export interface TenantRecord {
   readonly shardId?: VirtualShardId;
   readonly physicalShardIndex?: PhysicalShardIndex;
   readonly schemaName?: string;
-  readonly schemaUnitId?: string;
+  readonly schemaUnitId?: SchemaUnitId;
   readonly retentionClass?: string;
   readonly retentionUntil?: UtcTimestamp;
   readonly legalHoldId?: string;
@@ -423,7 +427,7 @@ export interface TenantArtifactManifestHeader {
   readonly writeFenceSequence?: bigint;
   readonly backupSequence?: bigint;
   readonly coverage: ArtifactCoverage;
-  readonly schemaUnitId?: string;
+  readonly schemaUnitId?: SchemaUnitId;
   readonly targetSchemaVersion?: bigint;
   readonly appliedSchemaVersion?: bigint;
   readonly schemaFingerprint?: SchemaFingerprint;
@@ -527,7 +531,7 @@ export interface PhysicalShardRecord {
   readonly firstShardId: VirtualShardId;
   readonly shardCount: number;
   readonly state: PhysicalShardState;
-  readonly schemaUnitId: string;
+  readonly schemaUnitId: SchemaUnitId;
   readonly createdAt: UtcTimestamp;
   readonly updatedAt: UtcTimestamp;
   readonly recordVersion: bigint;
@@ -638,7 +642,7 @@ export interface ShardMovementBatch {
 }
 
 export interface SchemaUnitRecord {
-  readonly schemaUnitId: string;
+  readonly schemaUnitId: SchemaUnitId;
   readonly engine: ArtifactEngine;
   readonly scope: SchemaUnitScope;
   readonly databaseId?: DatabaseId;
@@ -712,13 +716,14 @@ type FieldSpec =
   | { readonly type: "timestamp" }
   | { readonly type: "enum"; readonly values: readonly string[] }
   | { readonly type: "object" }
-  | { readonly type: "array" }
+  | { readonly type: "array"; readonly element?: FieldSpec }
   | { readonly type: "json" }
   | { readonly type: "tenantId" }
   | { readonly type: "tenantKey" }
   | { readonly type: "databaseId" }
   | { readonly type: "uuidv7" }
-  | { readonly type: "schemaFingerprint" };
+  | { readonly type: "schemaFingerprint" }
+  | { readonly type: "schemaUnitId" }
 
 type RecordFields = { readonly [fieldName: string]: FieldSpec };
 
@@ -762,8 +767,11 @@ function ensureCanonicalJsonValue(value: unknown, recordType: string, field: str
 function deserializeField(spec: FieldSpec, value: unknown, recordType: string, field: string): unknown {
   switch (spec.type) {
     case "string":
-      if (typeof value !== "string" || value.length < (spec.minLength ?? 0)) {
+      if (typeof value !== "string") {
         throw new RecordValidationError(recordType, "invalid-field-type", "expected string", field);
+      }
+      if (value.length < (spec.minLength ?? 0)) {
+        throw new RecordValidationError(recordType, "invalid-field-value", "string must not be empty", field);
       }
       return value;
     case "boolean":
@@ -783,6 +791,9 @@ function deserializeField(spec: FieldSpec, value: unknown, recordType: string, f
       if (typeof value !== "number" || !Number.isFinite(value) || Object.is(value, -0)) {
         throw new RecordValidationError(recordType, "invalid-field-type", "expected finite non-negative-zero number", field);
       }
+      if (Number.isInteger(value) && Math.abs(value) > Number.MAX_SAFE_INTEGER) {
+        throw new RecordValidationError(recordType, "invalid-field-type", "integer numbers outside the exact safe-integer range are not canonical control-plane values", field);
+      }
       return value;
     case "bigint": {
       if (typeof value !== "string" || !INT64_DECIMAL_PATTERN.test(value)) {
@@ -791,13 +802,19 @@ function deserializeField(spec: FieldSpec, value: unknown, recordType: string, f
       return validateInt64Range(BigInt(value), recordType, field);
     }
     case "timestamp":
+      if (typeof value !== "string") {
+        throw new RecordValidationError(recordType, "invalid-field-type", "expected timestamp string", field);
+      }
       try {
         return parseUtcTimestamp(value);
       } catch (error) {
         throw new RecordValidationError(recordType, "invalid-field-value", error instanceof Error ? error.message : "invalid timestamp", field);
       }
     case "enum":
-      if (typeof value !== "string" || !spec.values.includes(value)) {
+      if (typeof value !== "string") {
+        throw new RecordValidationError(recordType, "invalid-field-type", "expected string enum value", field);
+      }
+      if (!spec.values.includes(value)) {
         throw new RecordValidationError(recordType, "invalid-field-value", `expected one of ${spec.values.join(", ")}`, field);
       }
       return value;
@@ -810,38 +827,65 @@ function deserializeField(spec: FieldSpec, value: unknown, recordType: string, f
       if (!Array.isArray(value)) {
         throw new RecordValidationError(recordType, "invalid-field-type", "expected array", field);
       }
+      if (spec.element !== undefined) {
+        return value.map((element) => deserializeField(spec.element as FieldSpec, element, recordType, field));
+      }
       return ensureCanonicalJsonValue(value, recordType, field);
     case "json":
       return ensureCanonicalJsonValue(value, recordType, field);
     case "tenantId":
+      if (typeof value !== "string") {
+        throw new RecordValidationError(recordType, "invalid-field-type", "expected string", field);
+      }
       try {
         return parseTenantId(value);
       } catch (error) {
         throw new RecordValidationError(recordType, "invalid-field-value", error instanceof Error ? error.message : "invalid TenantId", field);
       }
     case "tenantKey":
+      if (typeof value !== "string") {
+        throw new RecordValidationError(recordType, "invalid-field-type", "expected string", field);
+      }
       try {
         return parseTenantKey(value);
       } catch (error) {
         throw new RecordValidationError(recordType, "invalid-field-value", error instanceof Error ? error.message : "invalid TenantKey", field);
       }
     case "databaseId":
+      if (typeof value !== "string") {
+        throw new RecordValidationError(recordType, "invalid-field-type", "expected string", field);
+      }
       try {
         return parseDatabaseId(value);
       } catch (error) {
         throw new RecordValidationError(recordType, "invalid-field-value", error instanceof Error ? error.message : "invalid DatabaseId", field);
       }
     case "uuidv7":
+      if (typeof value !== "string") {
+        throw new RecordValidationError(recordType, "invalid-field-type", "expected string", field);
+      }
       try {
         return parseUuidV7(value, field);
       } catch (error) {
         throw new RecordValidationError(recordType, "invalid-field-value", error instanceof Error ? error.message : "invalid UUIDv7", field);
       }
     case "schemaFingerprint":
+      if (typeof value !== "string") {
+        throw new RecordValidationError(recordType, "invalid-field-type", "expected string", field);
+      }
       try {
         return parseSchemaFingerprint(value);
       } catch (error) {
         throw new RecordValidationError(recordType, "invalid-field-value", error instanceof Error ? error.message : "invalid SchemaFingerprint", field);
+      }
+    case "schemaUnitId":
+      if (typeof value !== "string") {
+        throw new RecordValidationError(recordType, "invalid-field-type", "expected string", field);
+      }
+      try {
+        return parseSchemaUnitId(value);
+      } catch (error) {
+        throw new RecordValidationError(recordType, "invalid-field-value", error instanceof Error ? error.message : "invalid SchemaUnitId", field);
       }
   }
 }
@@ -863,12 +907,20 @@ function serializeField(spec: FieldSpec, value: unknown, recordType: string, fie
     case "databaseId":
     case "uuidv7":
     case "schemaFingerprint":
+    case "schemaUnitId":
     case "timestamp": {
       const deserialized = deserializeField(spec, value, recordType, field);
       return deserialized as JsonValue;
     }
-    case "object":
     case "array":
+      if (!Array.isArray(value)) {
+        throw new RecordValidationError(recordType, "invalid-field-type", "expected array", field);
+      }
+      if (spec.element !== undefined) {
+        return value.map((element) => serializeField(spec.element as FieldSpec, element, recordType, field)) as JsonValue;
+      }
+      return ensureCanonicalJsonValue(value, recordType, field);
+    case "object":
     case "json":
       return ensureCanonicalJsonValue(value, recordType, field);
   }
@@ -955,12 +1007,17 @@ const bigintField: FieldSpec = { type: "bigint" };
 const timestampField: FieldSpec = { type: "timestamp" };
 const objectField: FieldSpec = { type: "object" };
 const arrayField: FieldSpec = { type: "array" };
+const uuidV7ArrayField: FieldSpec = { type: "array", element: { type: "uuidv7" } };
+const objectArrayField: FieldSpec = { type: "array", element: { type: "object" } };
 const integerField: FieldSpec = { type: "integer", min: 0 };
 const tenantIdField: FieldSpec = { type: "tenantId" };
 const tenantKeyField: FieldSpec = { type: "tenantKey" };
 const databaseIdField: FieldSpec = { type: "databaseId" };
 const uuidV7Field: FieldSpec = { type: "uuidv7" };
 const schemaFingerprintField: FieldSpec = { type: "schemaFingerprint" };
+const schemaUnitIdField: FieldSpec = { type: "schemaUnitId" };
+const errorCodeField: FieldSpec = enumSpec(ERROR_CODES);
+const physicalShardIndexField: FieldSpec = { type: "integer", min: 0, max: MAX_PHYSICAL_SHARD_INDEX };
 
 function validateTenantRecordCrossFields(record: TenantRecord): void {
   if (record.state !== "erased" && record.tenantId === undefined) {
@@ -995,6 +1052,243 @@ function validatePlacementNamespaceCrossFields(record: PlacementNamespace): void
   }
 }
 
+function validateShardGroupCount(recordType: string, shardCount: number): void {
+  if (!isPowerOfTwo(shardCount) || shardCount < 1 || shardCount > 64) {
+    throw new RecordValidationError(recordType, "invalid-field-value", "shardCount must be a power of two in [1,64]", "shardCount");
+  }
+}
+
+function validatePhysicalShardRecordCrossFields(record: PhysicalShardRecord): void {
+  validateShardGroupCount("PhysicalShardRecord", record.shardCount);
+}
+
+function validateShardMovementBatchCrossFields(record: ShardMovementBatch): void {
+  validateShardMovementBatchItems(record);
+}
+
+function validateBase64UrlNoPadding(value: unknown, field: string, recordType: string): number {
+  if (typeof value !== "string") {
+    throw new RecordValidationError(recordType, "invalid-field-type", "expected string", `encryption.${field}`);
+  }
+  if (value.length === 0 || !/^[A-Za-z0-9_-]+$/.test(value) || value.length % 4 === 1) {
+    throw new RecordValidationError(recordType, "invalid-field-value", `${field} must be non-empty base64url without padding`, `encryption.${field}`);
+  }
+  return Math.floor((value.length * 6) / 8);
+}
+
+function validateLegalExceptionCrossFields(legalException: unknown): void {
+  if (legalException === undefined) {
+    return;
+  }
+  if (!isObjectDocument(legalException)) {
+    throw new RecordValidationError("ErasureRecord", "invalid-field-type", "legalException must be an object", "legalException");
+  }
+  const allowed = new Set(["type", "authorityRef", "expiresAt"]);
+  for (const key of Object.keys(legalException)) {
+    if (!allowed.has(key)) {
+      throw new RecordValidationError("ErasureRecord", "unknown-field", `unknown field ${JSON.stringify(key)}`, `legalException.${key}`);
+    }
+  }
+  for (const required of allowed) {
+    if (legalException[required] === undefined) {
+      throw new RecordValidationError("ErasureRecord", "missing-field", `required field ${required} is missing`, `legalException.${required}`);
+    }
+  }
+  for (const field of ["type", "authorityRef"] as const) {
+    if (typeof legalException[field] !== "string") {
+      throw new RecordValidationError("ErasureRecord", "invalid-field-type", "expected string", `legalException.${field}`);
+    }
+    if (legalException[field].length === 0) {
+      throw new RecordValidationError("ErasureRecord", "invalid-field-value", "string must not be empty", `legalException.${field}`);
+    }
+  }
+  if (typeof legalException.expiresAt !== "string") {
+    throw new RecordValidationError("ErasureRecord", "invalid-field-type", "expected timestamp string", "legalException.expiresAt");
+  }
+  try {
+    parseUtcTimestamp(legalException.expiresAt);
+  } catch (error) {
+    throw new RecordValidationError("ErasureRecord", "invalid-field-value", error instanceof Error ? error.message : "invalid timestamp", "legalException.expiresAt");
+  }
+}
+
+function validateNestedObjectShape(recordType: string, value: unknown, field: string, allowed: readonly string[], required: readonly string[]): JsonObject {
+  if (!isObjectDocument(value)) {
+    throw new RecordValidationError(recordType, "invalid-field-type", `${field} must be an object`, field);
+  }
+  const allowedSet = new Set(allowed);
+  for (const key of Object.keys(value)) {
+    if (!allowedSet.has(key)) {
+      throw new RecordValidationError(recordType, "unknown-field", `unknown field ${JSON.stringify(key)}`, `${field}.${key}`);
+    }
+  }
+  for (const key of required) {
+    if (value[key] === undefined) {
+      throw new RecordValidationError(recordType, "missing-field", `required field ${key} is missing`, `${field}.${key}`);
+    }
+  }
+  return value as JsonObject;
+}
+
+function validateNestedNonEmptyString(recordType: string, object: JsonObject, key: string, field: string): void {
+  if (typeof object[key] !== "string") {
+    throw new RecordValidationError(recordType, "invalid-field-type", "expected string", `${field}.${key}`);
+  }
+  if ((object[key] as string).length === 0) {
+    throw new RecordValidationError(recordType, "invalid-field-value", "string must not be empty", `${field}.${key}`);
+  }
+}
+
+function validateErasureRecordCrossFields(record: ErasureRecord): void {
+  validateLegalExceptionCrossFields(record.legalException);
+  if (!isObjectDocument(record.copyPropagation)) {
+    throw new RecordValidationError("ErasureRecord", "invalid-field-type", "copyPropagation must be an object", "copyPropagation");
+  }
+  for (const [copyClass, entry] of Object.entries(record.copyPropagation)) {
+    if (!COPY_CLASSES.includes(copyClass as CopyClass)) {
+      throw new RecordValidationError("ErasureRecord", "invalid-field-value", "copyPropagation key must be a stable copy class", "copyPropagation");
+    }
+    if (!isObjectDocument(entry)) {
+      throw new RecordValidationError("ErasureRecord", "invalid-field-type", "copy propagation entry must be an object", `copyPropagation.${copyClass}`);
+    }
+  }
+}
+
+function validateTenantDataInventoryCrossFields(record: TenantDataInventory): void {
+  const allowed = ["table", "tenantKeyColumn", "ownership", "includeInTenantExport", "exportOrder", "eraseOrder", "foreignKeys", "piiColumns", "exclusionReason"] as const;
+  const required = ["table", "tenantKeyColumn", "ownership", "includeInTenantExport", "exportOrder", "eraseOrder", "foreignKeys"] as const;
+  record.tables.forEach((tableValue, index) => {
+    const field = `tables[${index}]`;
+    const table = validateNestedObjectShape("TenantDataInventory", tableValue, field, allowed, required);
+    validateNestedNonEmptyString("TenantDataInventory", table, "table", field);
+    validateNestedNonEmptyString("TenantDataInventory", table, "tenantKeyColumn", field);
+    if (typeof table.ownership !== "string") {
+      throw new RecordValidationError("TenantDataInventory", "invalid-field-type", "expected string", `${field}.ownership`);
+    }
+    if (!INVENTORY_OWNERSHIPS.includes(table.ownership as InventoryOwnership)) {
+      throw new RecordValidationError("TenantDataInventory", "invalid-field-value", "invalid inventory ownership", `${field}.ownership`);
+    }
+    if (typeof table.includeInTenantExport !== "boolean") {
+      throw new RecordValidationError("TenantDataInventory", "invalid-field-type", "expected boolean", `${field}.includeInTenantExport`);
+    }
+    for (const key of ["exportOrder", "eraseOrder"] as const) {
+      if (typeof table[key] !== "number" || !Number.isSafeInteger(table[key])) {
+        throw new RecordValidationError("TenantDataInventory", "invalid-field-type", "expected safe integer", `${field}.${key}`);
+      }
+      if ((table[key] as number) < 0) {
+        throw new RecordValidationError("TenantDataInventory", "invalid-field-value", "order must not be negative", `${field}.${key}`);
+      }
+    }
+    if (!Array.isArray(table.foreignKeys)) {
+      throw new RecordValidationError("TenantDataInventory", "invalid-field-type", "expected array", `${field}.foreignKeys`);
+    }
+    table.foreignKeys.forEach((foreignKey, foreignKeyIndex) => {
+      if (!isObjectDocument(foreignKey)) {
+        throw new RecordValidationError("TenantDataInventory", "invalid-field-type", "foreign key entry must be an object", `${field}.foreignKeys[${foreignKeyIndex}]`);
+      }
+    });
+    if (table.piiColumns !== undefined) {
+      if (!Array.isArray(table.piiColumns)) {
+        throw new RecordValidationError("TenantDataInventory", "invalid-field-type", "expected array", `${field}.piiColumns`);
+      }
+      table.piiColumns.forEach((column, columnIndex) => {
+        if (typeof column !== "string") {
+          throw new RecordValidationError("TenantDataInventory", "invalid-field-type", "expected string", `${field}.piiColumns[${columnIndex}]`);
+        }
+        if (column.length === 0) {
+          throw new RecordValidationError("TenantDataInventory", "invalid-field-value", "string must not be empty", `${field}.piiColumns[${columnIndex}]`);
+        }
+      });
+    }
+    if (table.exclusionReason !== undefined) {
+      validateNestedNonEmptyString("TenantDataInventory", table, "exclusionReason", field);
+    }
+  });
+}
+
+function validateShardMovementBatchItems(record: ShardMovementBatch): void {
+  validateShardGroupCount("ShardMovementBatch", record.shardCount);
+  const allowed = ["databaseId", "movementId", "state", "directProvisioned"] as const;
+  const required = ["databaseId", "state", "directProvisioned"] as const;
+  record.items.forEach((itemValue, index) => {
+    const field = `items[${index}]`;
+    const item = validateNestedObjectShape("ShardMovementBatch", itemValue, field, allowed, required);
+    try {
+      parseDatabaseId(item.databaseId);
+    } catch (error) {
+      throw new RecordValidationError("ShardMovementBatch", "invalid-field-value", error instanceof Error ? error.message : "invalid DatabaseId", `${field}.databaseId`);
+    }
+    if (item.movementId !== undefined) {
+      try {
+        parseUuidV7(item.movementId, `${field}.movementId`);
+      } catch (error) {
+        throw new RecordValidationError("ShardMovementBatch", "invalid-field-value", error instanceof Error ? error.message : "invalid UUIDv7", `${field}.movementId`);
+      }
+    }
+    validateNestedNonEmptyString("ShardMovementBatch", item, "state", field);
+    if (typeof item.directProvisioned !== "boolean") {
+      throw new RecordValidationError("ShardMovementBatch", "invalid-field-type", "expected boolean", `${field}.directProvisioned`);
+    }
+  });
+}
+
+function validateArtifactEncryptionCrossFields(recordType: string, encryption: unknown): void {
+  if (encryption === undefined) {
+    return;
+  }
+  if (!isObjectDocument(encryption)) {
+    throw new RecordValidationError(recordType, "invalid-field-type", "encryption must be an object", "encryption");
+  }
+  const allowed = new Set(["algorithm", "keyId", "wrappedDataKey", "nonce", "aadProfile"]);
+  for (const key of Object.keys(encryption)) {
+    if (!allowed.has(key)) {
+      throw new RecordValidationError(recordType, "unknown-field", `unknown field ${JSON.stringify(key)}`, `encryption.${key}`);
+    }
+  }
+  for (const required of allowed) {
+    if (encryption[required] === undefined) {
+      throw new RecordValidationError(recordType, "missing-field", `required field ${required} is missing`, `encryption.${required}`);
+    }
+  }
+  if (typeof encryption.algorithm !== "string" || typeof encryption.aadProfile !== "string") {
+    throw new RecordValidationError(recordType, "invalid-field-type", "expected string", "encryption");
+  }
+  if (encryption.algorithm !== "AES-256-GCM" || encryption.aadProfile !== "tdba1-v1") {
+    throw new RecordValidationError(recordType, "invalid-field-value", "unsupported artifact encryption algorithm or aadProfile", "encryption");
+  }
+  if (typeof encryption.keyId !== "string") {
+    throw new RecordValidationError(recordType, "invalid-field-type", "expected string", "encryption.keyId");
+  }
+  if (encryption.keyId.length === 0) {
+    throw new RecordValidationError(recordType, "invalid-field-value", "keyId must not be empty", "encryption.keyId");
+  }
+  validateBase64UrlNoPadding(encryption.wrappedDataKey, "wrappedDataKey", recordType);
+  if (validateBase64UrlNoPadding(encryption.nonce, "nonce", recordType) !== 12) {
+    throw new RecordValidationError(recordType, "invalid-field-value", "nonce must decode to 12 bytes", "encryption.nonce");
+  }
+}
+
+function validateManifestCrossFields(recordType: string, record: TenantArtifactManifestHeader): void {
+  if (record.payloadByteLength < 0n || ("storedByteLength" in record && (record as TenantArtifactManifest).storedByteLength < 0n)) {
+    throw new RecordValidationError(recordType, "invalid-field-value", "byte lengths must not be negative");
+  }
+  validateArtifactEncryptionCrossFields(recordType, record.encryption);
+  if (record.encryption !== undefined && record.payloadSha256 !== undefined) {
+    throw new RecordValidationError(recordType, "invalid-field-value", "payloadSha256 must be omitted for encrypted artifacts", "payloadSha256");
+  }
+  if (record.encryption === undefined && record.payloadSha256 === undefined) {
+    throw new RecordValidationError(recordType, "missing-field", "unencrypted artifacts must include payloadSha256", "payloadSha256");
+  }
+}
+
+function validateTenantArtifactManifestHeaderCrossFields(record: TenantArtifactManifestHeader): void {
+  validateManifestCrossFields("TenantArtifactManifestHeader", record);
+}
+
+function validateTenantArtifactManifestCrossFields(record: TenantArtifactManifest): void {
+  validateManifestCrossFields("TenantArtifactManifest", record);
+}
+
 export const tenantRecordCodec = createRecordCodec<TenantRecord>(
   "TenantRecord",
   {
@@ -1005,9 +1299,9 @@ export const tenantRecordCodec = createRecordCodec<TenantRecord>(
     namespaceId: stringField,
     databaseId: databaseIdField,
     shardId: { type: "integer", min: 0, max: MAX_VIRTUAL_SHARD_ID },
-    physicalShardIndex: integerField,
+    physicalShardIndex: physicalShardIndexField,
     schemaName: stringField,
-    schemaUnitId: stringField,
+    schemaUnitId: schemaUnitIdField,
     retentionClass: stringField,
     retentionUntil: timestampField,
     legalHoldId: stringField,
@@ -1031,9 +1325,9 @@ export const lifecycleOperationRecordCodec = createRecordCodec<LifecycleOperatio
     state: enumSpec(LIFECYCLE_OPERATION_STATES),
     priorTenantState: enumSpec(TENANT_LIFECYCLE_STATES),
     targetTenantState: enumSpec(TENANT_LIFECYCLE_STATES),
-    artifactIds: arrayField,
+    artifactIds: uuidV7ArrayField,
     checkpoint: objectField,
-    errorCode: stringField,
+    errorCode: errorCodeField,
     actorRef: stringField,
     reason: optionalStringField,
     approvalRef: stringField,
@@ -1129,14 +1423,14 @@ const tenantArtifactManifestHeaderFields = {
   writeFenceSequence: bigintField,
   backupSequence: bigintField,
   coverage: enumSpec(ARTIFACT_COVERAGES),
-  schemaUnitId: stringField,
+  schemaUnitId: schemaUnitIdField,
   targetSchemaVersion: bigintField,
   appliedSchemaVersion: bigintField,
   schemaFingerprint: schemaFingerprintField,
   sqliteApplicationId: { type: "integer", min: -2147483648, max: 2147483647 } as FieldSpec,
   tenantDbMetadataVersion: bigintField,
-  tableManifest: arrayField,
-  sharedDependencyManifest: arrayField,
+  tableManifest: objectArrayField,
+  sharedDependencyManifest: objectArrayField,
   payloadMediaType: stringField,
   compression: enumSpec(ARTIFACT_COMPRESSIONS),
   encryption: objectField,
@@ -1164,6 +1458,7 @@ export const tenantArtifactManifestHeaderCodec = createRecordCodec<TenantArtifac
   "TenantArtifactManifestHeader",
   tenantArtifactManifestHeaderFields,
   tenantArtifactManifestRequiredFields,
+  validateTenantArtifactManifestHeaderCrossFields,
 );
 
 export const tenantArtifactManifestCodec = createRecordCodec<TenantArtifactManifest>(
@@ -1174,6 +1469,7 @@ export const tenantArtifactManifestCodec = createRecordCodec<TenantArtifactManif
     storedSha256: schemaFingerprintField,
   },
   [...tenantArtifactManifestRequiredFields, "storedByteLength", "storedSha256"],
+  validateTenantArtifactManifestCrossFields,
 );
 
 export const downloadGrantCodec = createRecordCodec<DownloadGrant>(
@@ -1200,8 +1496,8 @@ export const tenantDataInventoryCodec = createRecordCodec<TenantDataInventory>(
   "TenantDataInventory",
   {
     inventoryVersion: stringField,
-    tables: arrayField,
-    externalObjectRefs: arrayField,
+    tables: objectArrayField,
+    externalObjectRefs: objectArrayField,
   },
   ["inventoryVersion", "tables"],
 );
@@ -1219,11 +1515,12 @@ export const erasureRecordCodec = createRecordCodec<ErasureRecord>(
     dueAt: timestampField,
     copyPropagation: objectField,
     suppressionRequiredUntil: timestampField,
-    evidenceHash: schemaFingerprintField,
+    evidenceHash: stringField,
     completedAt: timestampField,
     recordVersion: bigintField,
   },
   ["erasureId", "scope", "state", "requestedAt", "dueAt", "copyPropagation", "suppressionRequiredUntil", "recordVersion"],
+  validateErasureRecordCrossFields,
 );
 
 export const placementNamespaceCodec = createRecordCodec<PlacementNamespace>(
@@ -1246,17 +1543,18 @@ export const physicalShardRecordCodec = createRecordCodec<PhysicalShardRecord>(
   "PhysicalShardRecord",
   {
     namespaceId: stringField,
-    physicalShardIndex: integerField,
+    physicalShardIndex: physicalShardIndexField,
     databaseId: databaseIdField,
     firstShardId: { type: "integer", min: 0, max: MAX_VIRTUAL_SHARD_ID } as FieldSpec,
-    shardCount: { type: "integer", min: 1 } as FieldSpec,
+    shardCount: { type: "integer", min: 1, max: 64 } as FieldSpec,
     state: enumSpec(PHYSICAL_SHARD_STATES),
-    schemaUnitId: stringField,
+    schemaUnitId: schemaUnitIdField,
     createdAt: timestampField,
     updatedAt: timestampField,
     recordVersion: bigintField,
   },
   ["namespaceId", "physicalShardIndex", "databaseId", "firstShardId", "shardCount", "state", "schemaUnitId", "createdAt", "updatedAt", "recordVersion"],
+  validatePhysicalShardRecordCrossFields,
 );
 
 export const instanceRecordCodec = createRecordCodec<InstanceRecord>(
@@ -1298,7 +1596,7 @@ export const placementRecordCodec = createRecordCodec<PlacementRecord>(
     databaseId: databaseIdField,
     tenantKey: tenantKeyField,
     shardId: { type: "integer", min: 0, max: MAX_VIRTUAL_SHARD_ID } as FieldSpec,
-    physicalShardIndex: integerField,
+    physicalShardIndex: physicalShardIndexField,
     ownerInstanceId: stringField,
     ownerEpoch: bigintField,
     state: enumSpec(PLACEMENT_STATES),
@@ -1336,7 +1634,7 @@ export const movementRecordCodec = createRecordCodec<MovementRecord>(
     prefetchArtifactId: uuidV7Field,
     finalArtifactId: uuidV7Field,
     bytesCopied: bigintField,
-    errorCode: stringField,
+    errorCode: errorCodeField,
     evidence: objectField,
     createdAt: timestampField,
     updatedAt: timestampField,
@@ -1366,7 +1664,7 @@ export const redistributionPlanCodec = createRecordCodec<RedistributionPlan>(
     namespaceId: stringField,
     state: enumSpec(REDISTRIBUTION_PLAN_STATES),
     membershipSnapshot: objectField,
-    batchIds: arrayField,
+    batchIds: uuidV7ArrayField,
     reason: optionalStringField,
     createdAt: timestampField,
     updatedAt: timestampField,
@@ -1386,7 +1684,7 @@ export const shardMovementBatchCodec = createRecordCodec<ShardMovementBatch>(
     targetInstanceId: stringField,
     assignmentGeneration: bigintField,
     state: enumSpec(SHARD_MOVEMENT_BATCH_STATES),
-    items: arrayField,
+    items: objectArrayField,
     createdAt: timestampField,
     updatedAt: timestampField,
     recordVersion: bigintField,
@@ -1405,12 +1703,13 @@ export const shardMovementBatchCodec = createRecordCodec<ShardMovementBatch>(
     "updatedAt",
     "recordVersion",
   ],
+  validateShardMovementBatchCrossFields,
 );
 
 export const schemaUnitRecordCodec = createRecordCodec<SchemaUnitRecord>(
   "SchemaUnitRecord",
   {
-    schemaUnitId: stringField,
+    schemaUnitId: schemaUnitIdField,
     engine: enumSpec(ARTIFACT_ENGINES),
     scope: enumSpec(SCHEMA_UNIT_SCOPES),
     databaseId: databaseIdField,
@@ -1448,7 +1747,7 @@ export const attestationEvidenceCodec = createRecordCodec<AttestationEvidence>(
 export const auditEventCodec = createRecordCodec<AuditEvent>(
   "AuditEvent",
   {
-    eventId: uuidV7Field,
+    eventId: stringField,
     eventType: stringField,
     actorRef: stringField,
     tenantKey: tenantKeyField,
@@ -1456,7 +1755,7 @@ export const auditEventCodec = createRecordCodec<AuditEvent>(
     artifactId: uuidV7Field,
     outcome: enumSpec(AUDIT_OUTCOMES),
     reason: optionalStringField,
-    evidenceHash: schemaFingerprintField,
+    evidenceHash: stringField,
     createdAt: timestampField,
     privacyClass: enumSpec(AUDIT_PRIVACY_CLASSES),
   },

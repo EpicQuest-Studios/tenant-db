@@ -1109,5 +1109,648 @@
         }
       ]
     }
+  },
+  {
+    "id": "TDB-CORE0-SER-017",
+    "specRef": "SPEC.md §§2.2,5.11",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "schema-unit-stable-form-validation",
+    "operations": [
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-database",
+          "state": "active",
+          "namespaceId": "default",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "shardId": 713,
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1",
+          "schemaUnitId": "sqlite-db/dbt-0123456789abcdef0123456789abcdef"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-database",
+          "state": "active",
+          "namespaceId": "default",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "shardId": 713,
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1",
+          "schemaUnitId": "x"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-database",
+          "state": "active",
+          "namespaceId": "default",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "shardId": 713,
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1",
+          "schemaUnitId": "sqlite-db/abc-def"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-database",
+          "state": "active",
+          "namespaceId": "default",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "shardId": 713,
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1",
+          "schemaUnitId": "postgres-schema/a\tb"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-database",
+          "state": "active",
+          "namespaceId": "default",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "shardId": 713,
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1",
+          "schemaUnitId": " "
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "tenantId": "tenant-alpha",
+              "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+              "isolation": "sqlite-database",
+              "state": "active",
+              "namespaceId": "default",
+              "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+              "shardId": 713,
+              "lifecycleGeneration": "1",
+              "createdAt": "2026-01-02T03:04:05.006Z",
+              "updatedAt": "2026-01-02T03:04:05.006Z",
+              "recordVersion": "1",
+              "schemaUnitId": "sqlite-db/dbt-0123456789abcdef0123456789abcdef"
+            },
+            "canonical": "{\"createdAt\":\"2026-01-02T03:04:05.006Z\",\"databaseId\":\"dbt-0123456789abcdef0123456789abcdef\",\"isolation\":\"sqlite-database\",\"lifecycleGeneration\":\"1\",\"namespaceId\":\"default\",\"recordVersion\":\"1\",\"schemaUnitId\":\"sqlite-db/dbt-0123456789abcdef0123456789abcdef\",\"shardId\":713,\"state\":\"active\",\"tenantId\":\"tenant-alpha\",\"tenantKey\":\"019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b\",\"updatedAt\":\"2026-01-02T03:04:05.006Z\"}"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-SER-018",
+    "specRef": "SPEC.md §§2.1,5.1,5.8,5.9",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "physical-shard-and-string-validation",
+    "operations": [
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-query",
+          "state": "active",
+          "namespaceId": "default",
+          "shardId": 713,
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1",
+          "physicalShardIndex": 4095,
+          "schemaUnitId": "sqlite-shard/sq-4095"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-query",
+          "state": "active",
+          "namespaceId": "default",
+          "shardId": 713,
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1",
+          "physicalShardIndex": 4096,
+          "schemaUnitId": "sqlite-shard/sq-4095"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-query",
+          "state": "active",
+          "namespaceId": "",
+          "shardId": 713,
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1",
+          "physicalShardIndex": 4095,
+          "schemaUnitId": "sqlite-shard/sq-4095"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantRecord",
+        "document": {
+          "tenantId": "tenant-alpha",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "isolation": "sqlite-query",
+          "state": "active",
+          "namespaceId": "default",
+          "shardId": 713,
+          "lifecycleGeneration": "1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1",
+          "physicalShardIndex": 4095,
+          "schemaUnitId": "sqlite-shard/sq-4095",
+          "retentionClass": ""
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "PhysicalShardRecord",
+        "document": {
+          "namespaceId": "default",
+          "physicalShardIndex": 32,
+          "databaseId": "sq-32",
+          "firstShardId": 512,
+          "shardCount": 16,
+          "state": "active",
+          "schemaUnitId": "sqlite-shard/sq-32",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "PhysicalShardRecord",
+        "document": {
+          "namespaceId": "default",
+          "physicalShardIndex": 4096,
+          "databaseId": "sq-32",
+          "firstShardId": 512,
+          "shardCount": 16,
+          "state": "active",
+          "schemaUnitId": "sqlite-shard/sq-32",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "PhysicalShardRecord",
+        "document": {
+          "namespaceId": "default",
+          "physicalShardIndex": 32,
+          "databaseId": "sq-32",
+          "firstShardId": 512,
+          "shardCount": 3,
+          "state": "active",
+          "schemaUnitId": "sqlite-shard/sq-32",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "PhysicalShardRecord",
+        "document": {
+          "namespaceId": "default",
+          "physicalShardIndex": 32,
+          "databaseId": "sq-32",
+          "firstShardId": 512,
+          "shardCount": 16,
+          "state": "active",
+          "schemaUnitId": " ",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "tenantId": "tenant-alpha",
+              "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+              "isolation": "sqlite-query",
+              "state": "active",
+              "namespaceId": "default",
+              "shardId": 713,
+              "lifecycleGeneration": "1",
+              "createdAt": "2026-01-02T03:04:05.006Z",
+              "updatedAt": "2026-01-02T03:04:05.006Z",
+              "recordVersion": "1",
+              "physicalShardIndex": 4095,
+              "schemaUnitId": "sqlite-shard/sq-4095"
+            },
+            "canonical": "{\"createdAt\":\"2026-01-02T03:04:05.006Z\",\"isolation\":\"sqlite-query\",\"lifecycleGeneration\":\"1\",\"namespaceId\":\"default\",\"physicalShardIndex\":4095,\"recordVersion\":\"1\",\"schemaUnitId\":\"sqlite-shard/sq-4095\",\"shardId\":713,\"state\":\"active\",\"tenantId\":\"tenant-alpha\",\"tenantKey\":\"019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b\",\"updatedAt\":\"2026-01-02T03:04:05.006Z\"}"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "wire": {
+              "namespaceId": "default",
+              "physicalShardIndex": 32,
+              "databaseId": "sq-32",
+              "firstShardId": 512,
+              "shardCount": 16,
+              "state": "active",
+              "schemaUnitId": "sqlite-shard/sq-32",
+              "createdAt": "2026-01-02T03:04:05.006Z",
+              "updatedAt": "2026-01-02T03:04:05.006Z",
+              "recordVersion": "1"
+            },
+            "canonical": "{\"createdAt\":\"2026-01-02T03:04:05.006Z\",\"databaseId\":\"sq-32\",\"firstShardId\":512,\"namespaceId\":\"default\",\"physicalShardIndex\":32,\"recordVersion\":\"1\",\"schemaUnitId\":\"sqlite-shard/sq-32\",\"shardCount\":16,\"state\":\"active\",\"updatedAt\":\"2026-01-02T03:04:05.006Z\"}"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-CORE0-SER-019",
+    "specRef": "SPEC.md §§2.2,5.2,5.3,5.4,5.10,8.1,8.5",
+    "phase": "core-0",
+    "mode": "not-applicable",
+    "backend": "backend-neutral",
+    "deploymentProfile": "profile-neutral",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "capability": "nested-and-semantic-record-validation",
+    "operations": [
+      {
+        "op": "validate-record",
+        "recordType": "LifecycleOperationRecord",
+        "document": {
+          "operationId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "idempotencyKey": "provision-1",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "tenantIdHash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "kind": "provision",
+          "state": "completed",
+          "priorTenantState": "provisioning",
+          "targetTenantState": "active",
+          "artifactIds": [
+            "not-a-uuid"
+          ],
+          "checkpoint": {
+            "step": "publish"
+          },
+          "errorCode": "PROVISIONING_FAILED",
+          "actorRef": "actor/1",
+          "reason": "initial provisioning",
+          "approvalRef": "approval/1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "completedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "3"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "LifecycleOperationRecord",
+        "document": {
+          "operationId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "idempotencyKey": "provision-1",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "tenantIdHash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "kind": "provision",
+          "state": "completed",
+          "priorTenantState": "provisioning",
+          "targetTenantState": "active",
+          "artifactIds": [
+            "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6c"
+          ],
+          "checkpoint": {
+            "step": "publish"
+          },
+          "errorCode": "not a stable code",
+          "actorRef": "actor/1",
+          "reason": "initial provisioning",
+          "approvalRef": "approval/1",
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "completedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "3"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "DownloadGrant",
+        "document": {
+          "grantId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "exportId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6c",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "state": "active",
+          "requesterRef": "subject/pseudonym",
+          "delivery": "application-mediated",
+          "expiresAt": "2026-01-02T03:04:05.006Z",
+          "maxDownloads": 0,
+          "downloadCount": 1,
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "lastDownloadedAt": "2026-01-02T03:04:05.006Z",
+          "revokedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "DownloadGrant",
+        "document": {
+          "grantId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "exportId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6c",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "state": "active",
+          "requesterRef": "subject/pseudonym",
+          "delivery": "application-mediated",
+          "expiresAt": "2026-01-02T03:04:05.006Z",
+          "maxDownloads": 2,
+          "downloadCount": -1,
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "lastDownloadedAt": "2026-01-02T03:04:05.006Z",
+          "revokedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "1"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "SchemaUnitRecord",
+        "document": {
+          "schemaUnitId": "sqlite-db/dbt-0123456789abcdef0123456789abcdef",
+          "engine": "sqlite",
+          "scope": "sqlite-database",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "schemaName": "t_0123456789abcdef0123456789abcdef",
+          "targetSchemaVersion": "12",
+          "appliedSchemaVersion": "11",
+          "minimumToleratedSchemaVersion": "10",
+          "schemaFingerprint": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "state": "reconciling",
+          "claimedBy": "worker/1",
+          "claimToken": "token/1",
+          "claimExpiresAt": "2026-01-02T03:04:05.006Z",
+          "attempts": -1,
+          "lastError": "last error",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "4"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "ShardMovementBatch",
+        "document": {
+          "batchId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "planId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6c",
+          "firstShardId": 512,
+          "shardCount": 3,
+          "sourceInstanceId": "instance-a",
+          "targetInstanceId": "instance-b",
+          "assignmentGeneration": "7",
+          "state": "executing",
+          "items": [
+            {
+              "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+              "movementId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6c",
+              "state": "switching",
+              "directProvisioned": false
+            }
+          ],
+          "createdAt": "2026-01-02T03:04:05.006Z",
+          "updatedAt": "2026-01-02T03:04:05.006Z",
+          "recordVersion": "2"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantArtifactManifest",
+        "document": {
+          "formatVersion": 1,
+          "envelope": "tdba1",
+          "artifactId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "purpose": "export",
+          "artifactKind": "sqlite-logical-export",
+          "engine": "sqlite",
+          "isolation": "sqlite-database",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "coverage": "export-snapshot",
+          "schemaUnitId": "sqlite-db/dbt-0123456789abcdef0123456789abcdef",
+          "payloadMediaType": "application/vnd.tenant-db.tdbtar1",
+          "compression": "none",
+          "payloadByteLength": "5",
+          "storedByteLength": "100",
+          "storedSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "createdAt": "2026-01-02T03:04:05.006Z"
+        }
+      },
+      {
+        "op": "validate-record",
+        "recordType": "TenantArtifactManifest",
+        "document": {
+          "formatVersion": 1,
+          "envelope": "tdba1",
+          "artifactId": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "purpose": "export",
+          "artifactKind": "sqlite-logical-export",
+          "engine": "sqlite",
+          "isolation": "sqlite-database",
+          "tenantKey": "019b8f3a-7c2d-7f3e-8a4b-1c2d3e4f5a6b",
+          "databaseId": "dbt-0123456789abcdef0123456789abcdef",
+          "coverage": "export-snapshot",
+          "schemaUnitId": "sqlite-db/dbt-0123456789abcdef0123456789abcdef",
+          "payloadMediaType": "application/vnd.tenant-db.tdbtar1",
+          "compression": "none",
+          "payloadByteLength": "5",
+          "payloadSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "storedByteLength": "100",
+          "storedSha256": "",
+          "createdAt": "2026-01-02T03:04:05.006Z"
+        }
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "missing-field"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "kind": "invalid-field-value"
+          }
+        }
+      ]
+    }
   }
 ]

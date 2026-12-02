@@ -85,6 +85,18 @@ type TenantRecord struct {
 }
 
 func (r TenantRecord) Validate() error {
+	if err := validateOptionalNonEmptyString("namespaceId", r.NamespaceId); err != nil {
+		return err
+	}
+	if err := validateOptionalNonEmptyString("schemaName", r.SchemaName); err != nil {
+		return err
+	}
+	if err := validateOptionalNonEmptyString("retentionClass", r.RetentionClass); err != nil {
+		return err
+	}
+	if err := validateOptionalNonEmptyString("legalHoldId", r.LegalHoldId); err != nil {
+		return err
+	}
 	if r.State != TenantErased && r.TenantId == nil {
 		return fmt.Errorf("tenantId is required except in minimized erased tombstones")
 	}
@@ -106,6 +118,9 @@ func (r TenantRecord) Validate() error {
 	if r.Isolation == IsolationSQLiteQuery {
 		if r.PhysicalShardIndex == nil {
 			return fmt.Errorf("physicalShardIndex is required for sqlite-query")
+		}
+		if err := ValidatePhysicalShardIndex(*r.PhysicalShardIndex); err != nil {
+			return fmt.Errorf("physicalShardIndex: %w", err)
 		}
 	} else if r.PhysicalShardIndex != nil {
 		return fmt.Errorf("physicalShardIndex is forbidden unless isolation is sqlite-query")
@@ -275,6 +290,12 @@ type ArtifactRecord struct {
 }
 
 func (r ArtifactRecord) Validate() error {
+	if err := validateNonEmptyString("retentionClass", r.RetentionClass); err != nil {
+		return err
+	}
+	if err := validateOptionalNonEmptyString("legalHoldId", r.LegalHoldId); err != nil {
+		return err
+	}
 	if err := ValidateSchemaFingerprint(r.ManifestSha256); err != nil {
 		return fmt.Errorf("manifestSha256: %w", err)
 	}
@@ -423,6 +444,32 @@ type TenantArtifactManifest struct {
 }
 
 func (m TenantArtifactManifest) Validate() error {
+	return m.validate(true)
+}
+
+// ValidateHeader validates the catalog-independent tdba1 header projection of
+// a manifest. Catalog-only stored* fields are forbidden inside tdba1 headers
+// and therefore are not required or interpreted here.
+func (m TenantArtifactManifest) ValidateHeader() error {
+	return m.validate(false)
+}
+
+func (m TenantArtifactManifest) validate(requireStoredSha256 bool) error {
+	if err := validateOptionalNonEmptyString("schemaName", m.SchemaName); err != nil {
+		return err
+	}
+	if err := validateNonEmptyString("payloadMediaType", m.PayloadMediaType); err != nil {
+		return err
+	}
+	if requireStoredSha256 {
+		if err := ValidateSchemaFingerprint(m.StoredSha256); err != nil {
+			return fmt.Errorf("storedSha256: %w", err)
+		}
+	} else if m.StoredSha256 != "" {
+		if err := ValidateSchemaFingerprint(m.StoredSha256); err != nil {
+			return fmt.Errorf("storedSha256: %w", err)
+		}
+	}
 	if m.ShardId != nil {
 		if err := ValidateVirtualShardId(*m.ShardId); err != nil {
 			return fmt.Errorf("shardId: %w", err)
@@ -437,11 +484,6 @@ func (m TenantArtifactManifest) Validate() error {
 	if m.PayloadSha256 != nil {
 		if err := ValidateSchemaFingerprint(*m.PayloadSha256); err != nil {
 			return fmt.Errorf("payloadSha256: %w", err)
-		}
-	}
-	if m.StoredSha256 != "" {
-		if err := ValidateSchemaFingerprint(m.StoredSha256); err != nil {
-			return fmt.Errorf("storedSha256: %w", err)
 		}
 	}
 	if m.Encryption != nil {
@@ -701,6 +743,15 @@ type PhysicalShardRecord struct {
 }
 
 func (r PhysicalShardRecord) Validate() error {
+	if err := validateNonEmptyString("namespaceId", r.NamespaceId); err != nil {
+		return err
+	}
+	if err := validatePhysicalShardIndexInt(r.PhysicalShardIndex); err != nil {
+		return fmt.Errorf("physicalShardIndex: %w", err)
+	}
+	if r.ShardCount < 1 || r.ShardCount > MaxQueryPhysicalShardGroupSize || !isPowerOfTwo(uint32(r.ShardCount)) {
+		return fmt.Errorf("shardCount must be a power of two in [1,%d]", MaxQueryPhysicalShardGroupSize)
+	}
 	if err := validateVirtualShardIdInt(r.FirstShardId); err != nil {
 		return fmt.Errorf("firstShardId: %w", err)
 	}
@@ -762,6 +813,9 @@ type ShardAssignment struct {
 }
 
 func (r ShardAssignment) Validate() error {
+	if err := validateNonEmptyString("namespaceId", r.NamespaceId); err != nil {
+		return err
+	}
 	if err := validateVirtualShardIdInt(r.ShardId); err != nil {
 		return fmt.Errorf("shardId: %w", err)
 	}
@@ -828,6 +882,14 @@ type PlacementRecord struct {
 }
 
 func (r PlacementRecord) Validate() error {
+	if r.PhysicalShardIndex != nil {
+		if err := validatePhysicalShardIndexInt(*r.PhysicalShardIndex); err != nil {
+			return fmt.Errorf("physicalShardIndex: %w", err)
+		}
+	}
+	if err := validateNonEmptyString("storageUri", r.StorageUri); err != nil {
+		return err
+	}
 	if err := validateVirtualShardIdInt(r.ShardId); err != nil {
 		return fmt.Errorf("shardId: %w", err)
 	}
@@ -911,6 +973,9 @@ type MovementRecord struct {
 }
 
 func (r MovementRecord) Validate() error {
+	if err := validateNonEmptyString("idempotencyKey", r.IdempotencyKey); err != nil {
+		return err
+	}
 	if err := validateVirtualShardIdInt(r.ShardId); err != nil {
 		return fmt.Errorf("shardId: %w", err)
 	}
@@ -984,6 +1049,9 @@ type ShardMovementBatch struct {
 }
 
 func (r ShardMovementBatch) Validate() error {
+	if r.ShardCount < 1 || r.ShardCount > MaxQueryPhysicalShardGroupSize || !isPowerOfTwo(uint32(r.ShardCount)) {
+		return fmt.Errorf("shardCount must be a power of two in [1,%d]", MaxQueryPhysicalShardGroupSize)
+	}
 	if err := validateVirtualShardIdInt(r.FirstShardId); err != nil {
 		return fmt.Errorf("firstShardId: %w", err)
 	}
@@ -1073,6 +1141,112 @@ type WriteFence struct {
 	State         WriteFenceState `json:"state"`
 	CreatedAt     time.Time       `json:"createdAt"`
 	ReleasedAt    *time.Time      `json:"releasedAt,omitempty"`
+}
+
+func (r LifecycleOperationRecord) Validate() error {
+	if err := validateNonEmptyString("idempotencyKey", r.IdempotencyKey); err != nil {
+		return err
+	}
+	if err := validateOptionalNonEmptyString("tenantIdHash", r.TenantIdHash); err != nil {
+		return err
+	}
+	if err := validateNonEmptyString("actorRef", r.ActorRef); err != nil {
+		return err
+	}
+	return validateOptionalNonEmptyString("approvalRef", r.ApprovalRef)
+}
+
+func (r LegalHold) Validate() error {
+	if err := validateNonEmptyString("legalHoldId", r.LegalHoldId); err != nil {
+		return err
+	}
+	if err := validateNonEmptyString("scope", r.Scope); err != nil {
+		return err
+	}
+	return validateNonEmptyString("authorityRef", r.AuthorityRef)
+}
+
+func (r DownloadGrant) Validate() error {
+	if err := validateNonEmptyString("requesterRef", r.RequesterRef); err != nil {
+		return err
+	}
+	if r.MaxDownloads != nil && *r.MaxDownloads < 1 {
+		return fmt.Errorf("maxDownloads must be at least 1")
+	}
+	if r.DownloadCount < 0 {
+		return fmt.Errorf("downloadCount must not be negative")
+	}
+	return nil
+}
+
+func (r TenantDataInventory) Validate() error {
+	return validateNonEmptyString("inventoryVersion", r.InventoryVersion)
+}
+
+func (r TenantDataInventoryTable) Validate() error {
+	if err := validateNonEmptyString("table", r.Table); err != nil {
+		return err
+	}
+	if err := validateNonEmptyString("tenantKeyColumn", r.TenantKeyColumn); err != nil {
+		return err
+	}
+	if r.ExportOrder < 0 || r.EraseOrder < 0 {
+		return fmt.Errorf("exportOrder and eraseOrder must not be negative")
+	}
+	for _, column := range r.PIIColumns {
+		if err := validateNonEmptyString("piiColumns member", column); err != nil {
+			return err
+		}
+	}
+	return validateOptionalNonEmptyString("exclusionReason", r.ExclusionReason)
+}
+
+func (r LegalException) Validate() error {
+	if err := validateNonEmptyString("type", r.Type); err != nil {
+		return err
+	}
+	return validateNonEmptyString("authorityRef", r.AuthorityRef)
+}
+
+func (r ErasureRecord) Validate() error {
+	if err := validateOptionalNonEmptyString("dataSubjectRef", r.DataSubjectRef); err != nil {
+		return err
+	}
+	return validateOptionalNonEmptyString("evidenceHash", r.EvidenceHash)
+}
+
+func (r InstanceRecord) Validate() error {
+	if err := validateNonEmptyString("storageAffinity", r.StorageAffinity); err != nil {
+		return err
+	}
+	return validateOptionalNonEmptyString("endpoint", r.Endpoint)
+}
+
+func (r RedistributionPlan) Validate() error {
+	return validateNonEmptyString("namespaceId", r.NamespaceId)
+}
+
+func (r ShardMovementBatchItem) Validate() error {
+	return validateNonEmptyString("state", r.State)
+}
+
+func (r SchemaUnitRecord) Validate() error {
+	if err := validateOptionalNonEmptyString("schemaName", r.SchemaName); err != nil {
+		return err
+	}
+	if err := validateOptionalNonEmptyString("claimedBy", r.ClaimedBy); err != nil {
+		return err
+	}
+	if err := validateOptionalNonEmptyString("claimToken", r.ClaimToken); err != nil {
+		return err
+	}
+	if err := validateOptionalNonEmptyString("lastError", r.LastError); err != nil {
+		return err
+	}
+	if r.Attempts < 0 {
+		return fmt.Errorf("attempts must not be negative")
+	}
+	return nil
 }
 
 func validateStringEnum(label, value string, allowed ...string) error {

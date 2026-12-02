@@ -1185,6 +1185,18 @@ func evaluateSharedValidateRecord(operation map[string]any) (any, error) {
 		return validateSharedRecord[core.RetentionPolicy](document)
 	case "PlacementNamespace":
 		return validateSharedRecord[core.PlacementNamespace](document)
+	case "LifecycleOperationRecord":
+		return validateSharedRecord[core.LifecycleOperationRecord](document)
+	case "DownloadGrant":
+		return validateSharedRecord[core.DownloadGrant](document)
+	case "PhysicalShardRecord":
+		return validateSharedRecord[core.PhysicalShardRecord](document)
+	case "ShardMovementBatch":
+		return validateSharedRecord[core.ShardMovementBatch](document)
+	case "SchemaUnitRecord":
+		return validateSharedRecord[core.SchemaUnitRecord](document)
+	case "TenantArtifactManifest":
+		return validateSharedRecord[core.TenantArtifactManifest](document)
 	default:
 		return nil, fmt.Errorf("unknown recordType %q", recordType)
 	}
@@ -1214,18 +1226,31 @@ func validateSharedRecord[T any](document any) (any, error) {
 func recordValidationError(err error) error {
 	message := err.Error()
 	switch {
+	case strings.HasPrefix(message, "$: expected object"):
+		return newKindError("invalid-document", message)
+	case strings.Contains(message, "null is not permitted"):
+		return newKindError("invalid-field-type", message)
+	case strings.Contains(message, "outside the exact IEEE-754 safe-integer range"):
+		return newKindError("invalid-field-type", message)
 	case strings.Contains(message, "unknown field"):
 		return newKindError("unknown-field", message)
 	case strings.Contains(message, "missing required field"),
 		strings.Contains(message, "tenantId is required"),
 		strings.Contains(message, "databaseId is required"),
-		strings.Contains(message, "physicalShardIndex is required"):
+		strings.Contains(message, "physicalShardIndex is required"),
+		strings.Contains(message, "unencrypted artifact headers must include payloadSha256"):
 		return newKindError("missing-field", message)
 	case strings.Contains(message, "value out of range"):
 		return newKindError("invalid-field-value", message)
 	case strings.Contains(message, "leading zero"),
 		strings.Contains(message, "negative zero"),
 		strings.Contains(message, "int64 must be"),
+		strings.Contains(message, "duration must be a decimal nanosecond string"),
+		strings.Contains(message, "timestamp must be a string"),
+		strings.Contains(message, "timestamp must be a string"),
+		strings.Contains(message, "duration must be a decimal nanosecond string"),
+		strings.Contains(message, "timestamp must be a string"),
+		strings.Contains(message, "timestamp must be a string"),
 		strings.Contains(message, "int64 decimal string"),
 		strings.Contains(message, "expected string"),
 		strings.Contains(message, "expected object"),
@@ -1565,7 +1590,7 @@ func operationManifest(operation map[string]any) (core.TenantArtifactManifest, e
 	// manifest contains the two catalog-only members as required struct fields;
 	// WriteEnvelope immediately zeroes them before producing the actual header.
 	document["storedByteLength"] = "0"
-	document["storedSha256"] = ""
+	document["storedSha256"] = "0000000000000000000000000000000000000000000000000000000000000000"
 	data, err := core.MarshalCanonical(document)
 	if err != nil {
 		return core.TenantArtifactManifest{}, err

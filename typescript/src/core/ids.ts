@@ -4,6 +4,7 @@ export type TenantId = string & { readonly __tenantDbBrand: "TenantId" };
 export type TenantKey = string & { readonly __tenantDbBrand: "TenantKey" };
 export type DatabaseId = string & { readonly __tenantDbBrand: "DatabaseId" };
 export type SchemaFingerprint = string & { readonly __tenantDbBrand: "SchemaFingerprint" };
+export type SchemaUnitId = string & { readonly __tenantDbBrand: "SchemaUnitId" };
 export type VirtualShardId = number & { readonly __tenantDbBrand: "VirtualShardId" };
 export type PhysicalShardIndex = number & { readonly __tenantDbBrand: "PhysicalShardIndex" };
 export type InstanceId = string & { readonly __tenantDbBrand: "InstanceId" };
@@ -14,6 +15,7 @@ export type RecordVersion = bigint & { readonly __tenantDbBrand: "RecordVersion"
 export const MIN_VIRTUAL_SHARD_COUNT = 256;
 export const MAX_VIRTUAL_SHARD_COUNT = 4096;
 export const MAX_VIRTUAL_SHARD_ID = MAX_VIRTUAL_SHARD_COUNT - 1;
+export const MAX_PHYSICAL_SHARD_INDEX = MAX_VIRTUAL_SHARD_ID;
 
 export const TENANT_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 export const UUIDV7_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -77,6 +79,54 @@ export function isGeneratedSqliteDatabaseId(value: unknown): value is DatabaseId
 
 export function isSqliteQueryDatabaseId(value: unknown): value is DatabaseId {
   return typeof value === "string" && SQLITE_QUERY_DATABASE_ID_PATTERN.test(value);
+}
+
+export function isSchemaUnitId(value: unknown): value is SchemaUnitId {
+  if (typeof value !== "string") {
+    return false;
+  }
+  const parts = value.split("/");
+  if (parts.length !== 2 || parts[0] === "" || parts[1] === "") {
+    return false;
+  }
+  const prefix = parts[0]!;
+  const suffix = parts[1]!;
+  switch (prefix) {
+    case "sqlite-db":
+      if (!isGeneratedSqliteDatabaseId(suffix)) {
+        return false;
+      }
+      break;
+    case "sqlite-shard":
+      if (!isSqliteQueryDatabaseId(suffix)) {
+        return false;
+      }
+      break;
+    case "postgres-query":
+    case "postgres-schema":
+      break;
+    default:
+      return false;
+  }
+  if (suffix.trim() !== suffix) {
+    return false;
+  }
+  for (const char of suffix) {
+    const codePoint = char.codePointAt(0) ?? 0;
+    if (codePoint < 0x20 || codePoint === 0x7f || /\s/u.test(char)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function parseSchemaUnitId(value: unknown): SchemaUnitId {
+  if (!isSchemaUnitId(value)) {
+    throw new IdentifierValidationError(
+      "SchemaUnitId must be one of sqlite-db/<databaseId>, sqlite-shard/<databaseId>, postgres-query/<clusterDatabaseRef>, or postgres-schema/<schemaName>",
+    );
+  }
+  return value;
 }
 
 export function isSchemaFingerprint(value: unknown): value is SchemaFingerprint {

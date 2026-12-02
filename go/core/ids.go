@@ -65,6 +65,7 @@ const (
 	DefaultVirtualShardCount           = 1024
 	MinVirtualShardCount               = 256
 	MaxVirtualShardCount               = 4096
+	MaxPhysicalShardIndex              = MaxVirtualShardCount - 1
 	DefaultQueryPhysicalShardGroupSize = 16
 	MinQueryPhysicalShardGroupSize     = 1
 	MaxQueryPhysicalShardGroupSize     = 64
@@ -253,6 +254,43 @@ func validateVirtualShardIdInt(value int) error {
 	}
 	return nil
 }
+
+// ValidatePhysicalShardIndex validates the namespace-independent wire bound
+// for a SQLite QUERY physical shard index. Namespace-specific code may impose
+// the tighter [0,V/G) bound for its configured namespace.
+func ValidatePhysicalShardIndex(value uint32) error {
+	if value > MaxPhysicalShardIndex {
+		return fmt.Errorf("physical shard index must be in [0,%d]", MaxPhysicalShardIndex)
+	}
+	return nil
+}
+
+func validatePhysicalShardIndexInt(value int) error {
+	if value < 0 || value > int(MaxPhysicalShardIndex) {
+		return fmt.Errorf("physical shard index must be in [0,%d]", MaxPhysicalShardIndex)
+	}
+	return nil
+}
+
+func validateNonEmptyString(label, value string) error {
+	if value == "" {
+		return fmt.Errorf("%s must not be empty", label)
+	}
+	return nil
+}
+
+func validateOptionalNonEmptyString(label string, value *string) error {
+	if value != nil {
+		return validateNonEmptyString(label, *value)
+	}
+	return nil
+}
+
+// Validate implements canonical validation for stable instance identities.
+func (v InstanceId) Validate() error { return validateNonEmptyString("instance id", string(v)) }
+
+// Validate implements canonical validation for process incarnation identities.
+func (v IncarnationId) Validate() error { return validateNonEmptyString("incarnation id", string(v)) }
 
 // ValidateVirtualShardCount validates the immutable namespace shard count V.
 func ValidateVirtualShardCount(v uint32) error {

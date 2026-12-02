@@ -237,6 +237,13 @@ type AttestationEvidence struct {
 	Reversible   bool            `json:"reversible"`
 }
 
+func (r AttestationEvidence) Validate() error {
+	if err := validateNonEmptyString("authorityRef", r.AuthorityRef); err != nil {
+		return err
+	}
+	return validateOptionalNonEmptyString("proofRef", r.ProofRef)
+}
+
 // InstanceDirectory tracks logical instances. Heartbeats are liveness hints only.
 type InstanceDirectory interface {
 	RegisterInstance(ctx context.Context, record InstanceRecord) (*InstanceRecord, error)
@@ -623,6 +630,19 @@ type AuditEvent struct {
 	EvidenceHash *string           `json:"evidenceHash,omitempty"`
 	CreatedAt    time.Time         `json:"createdAt"`
 	PrivacyClass AuditPrivacyClass `json:"privacyClass"`
+}
+
+func (r AuditEvent) Validate() error {
+	if err := validateNonEmptyString("eventId", r.EventId); err != nil {
+		return err
+	}
+	if err := validateNonEmptyString("eventType", r.EventType); err != nil {
+		return err
+	}
+	if err := validateNonEmptyString("actorRef", r.ActorRef); err != nil {
+		return err
+	}
+	return validateOptionalNonEmptyString("evidenceHash", r.EvidenceHash)
 }
 
 // AuditSink is append-oriented. Implementations must reject or redact raw
