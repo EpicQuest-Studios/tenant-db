@@ -74,10 +74,10 @@ Public identifiers follow normal Go initialisms (`TenantID` aliases are provided
 2. Implementations must not ignore a non-nil context. A nil context is accepted only by convenience boundary helpers that explicitly substitute `context.Background`; library internals must not use nil context acceptance to bypass cancellation.
 3. `core.CallOptions` contains:
    - `Context context.Context`;
-   - `Deadline time.Duration`, a **relative maximum duration**;
+   - `Deadline *time.Duration`, an optional **relative maximum duration** whose presence is unambiguous: nil means no operation deadline, while a non-nil zero duration means the operation is already expired;
    - `OperationID core.OperationId`;
    - `TraceID string`.
-4. `CallOptions.EffectiveContext` applies a positive relative deadline with `context.WithTimeout`. If the parent context already has an earlier deadline, normal context semantics make the earlier deadline win. Callers must invoke the returned cancel function.
+4. `CallOptions.EffectiveContext` applies every non-nil relative deadline with `context.WithTimeout`, including zero. Negative durations are rejected by validation. If the parent context already has an earlier deadline, normal context semantics make the earlier deadline win. Callers must invoke the returned cancel function. `core.NewOperationDeadline` constructs deterministic deadline helpers, `OperationDeadline.Check` treats equality with the deadline as expired, and `core.AssertOperationCanStart(ctx, options, now)` is the required pre-side-effect gate (context cancellation takes precedence over deadline expiry).
 5. `context.Canceled` maps to typed `CANCELLED`; `context.DeadlineExceeded` maps to typed `DEADLINE_EXCEEDED`. The latter is used only when the operation enforced its own time bound, not merely when a caller abandoned a result channel.
 6. Cancellation before start prevents side effects. Cancellation during execution is best-effort interruption; durable operation/placement/lifecycle records govern recovery. A committed control-plane CAS is never rolled back merely because the caller disappeared.
 7. Streaming artifact readers/writers check cancellation at chunk boundaries. Go cannot forcibly interrupt every third-party blocking `io.Reader`/`io.Writer`; adapters must therefore use cancellation-aware transports. Chunk-boundary cancellation is still mandatory and conformance-tested.
@@ -130,7 +130,7 @@ The optional wire member `cause` is a nested typed-error object when the direct 
 {"code":"STALE_EPOCH","op":"ownership.cas","retryable":true,"message":"newer epoch exists"}
 ```
 
-Arbitrary untyped Go/application causes remain internal to `errors.Is`/`errors.As` traversal and are not wire-serialized, because unrestricted messages and object graphs can leak SQL, bind values, tenant data, or secrets. Decoding also accepts the original Phase 0 Go array-chain representation for compatibility with already-persisted payloads. Stable machine handling keys on top-level `code` and structured details.
+Arbitrary untyped Go/application causes remain internal to `errors.Is`/`errors.As` traversal and are not wire-serialized, because unrestricted messages and object graphs can leak SQL, bind values, tenant data, or secrets. The original Phase 0 Go array-chain representation is not accepted when decoding; array-form `cause` values are rejected cleanly. Stable machine handling keys on top-level `code` and structured details.
 
 ---
 
@@ -141,9 +141,14 @@ Arbitrary untyped Go/application causes remain internal to `errors.Is`/`errors.A
 3. Timestamps are `time.Time` internally and exact UTC `YYYY-MM-DDTHH:MM:SS.sssZ` strings canonically. Encoding rejects sub-millisecond precision rather than truncating it. Parsing rejects offsets, lowercase `z`, missing fractional digits, and impossible calendar dates.
 4. SPEC `duration` fields are `time.Duration` internally. Canonical JSON v1 represents them as decimal strings of signed nanoseconds. This binding choice is exact, language-neutral, and ordering-stable; for example 24 hours is `"86400000000000"`. TypeScript must use the same representation in shared vectors.
 5. Canonical JSON is UTF-8, emits no insignificant whitespace, lexicographically sorts object keys by byte order, rejects duplicate keys, and rejects unknown fields in typed v1 control-plane records. Optional members are omitted rather than null; explicit null is rejected in typed record fields. Null remains representable only inside explicitly generic extension objects.
-6. Generic extension objects decode numbers as `encoding/json.Number` to preserve exact decimal input. Canonical numeric output uses plain decimal notation without exponent syntax, redundant leading zeros, or trailing fractional zeros.
+6. Generic extension objects use finite IEEE-754 binary64 numbers, matching TypeScript. Decoding validates exact binary64 round-trip, rejects NaN/infinities, negative zero, integer values outside the exact safe-integer range, and malformed number syntax. Canonical numeric output follows ECMAScript number formatting (including exponent notation where required) and removes redundant leading zeros or trailing fractional zeros.
 7. Unicode is preserved as UTF-8 when valid; invalid UTF-8 input is rejected. No Unicode normalization is applied by tenant-db.
 8. `MarshalCanonical`, `UnmarshalCanonical`, and `CanonicalizeJSON` are the conformance entry points. Record types also implement `json.Marshaler`/`json.Unmarshaler` using the same rules.
+
+
+### Pagination
+
+`core.PageRequest.Limit` is `*int` so omission is distinguishable from an explicit zero. Nil applies the default limit of 100. Explicit limits must be in the inclusive range 1 through 500; zero, negative, and larger values fail `VALIDATION_FAILED`.
 
 ---
 
@@ -196,7 +201,7 @@ func ReadEnvelope(ctx context.Context, src io.Reader, dst io.Writer,
 2. `WriteEnvelope` first spools plaintext in bounded chunks to a temporary file so exact plaintext length/digest is known before the header. The spool is private to the call and removed by the call. Payload output is then streamed.
 3. `storedByteLength` and `storedSha256` are catalog-only measurements of the complete envelope and are never header members.
 4. `ReadEnvelope` must write only to a staging destination. Authentication is complete only when the trailing tag/digest checks succeed; callers must discard or quarantine staging output on error.
-5. Compression order is compress-then-encrypt; consumption reverses this as decrypt-then-decompress. `none` is built in. `zstd` is supplied through `RegisterCompressionCodec` by an adapter so `core` remains dependency-free. The hook must implement streaming `io` interfaces.
+5. Compression order is compress-then-encrypt; consumption reverses this as decrypt-then-decompress. `none` is built in. `zstd` is supplied through `RegisterCompressionCodec` by an adapter so `core` remains dependency-free. The hook must implement streaming `io` interfaces. The conformance harness registers a real `github.com/klauspost/compress/zstd` streaming adapter outside `core` and verifies compressed frames emitted by TypeScript.
 6. AES-256-GCM uses a 32-byte data key and 12-byte nonce. Production callers leave nonce/data-key generation to the writer. Test-provided keys/nonces are for deterministic conformance vectors only. The encrypted payload including the 16-byte tag is capped at 32 GiB.
 7. AAD is exactly envelope magic, encoded header length, and canonical header bytes. Key wrapping occurs through `KeyProvider`; plaintext key material never enters audit/log/error details.
 8. `ValidateTDBTAR1` strictly validates the deterministic ustar profile. It rejects extension or lenient tar interpretations rather than attempting recovery.

@@ -123,13 +123,18 @@ func TestCanonicalJSONRejectsMalformedInt64AndPrecisionLoss(t *testing.T) {
 
 func TestCanonicalNumberNormalization(t *testing.T) {
 	for input, want := range map[string]string{
-		`{"n":1.2300e2}`:    `{"n":123}`,
-		`{"n":-0.000e-4}`:   `{"n":0}`,
-		`{"n":12.3400}`:     `{"n":12.34}`,
-		`{"n":1e+5}`:        `{"n":100000}`,
-		`{"n":1e-5}`:        `{"n":0.00001}`,
-		`{"n":-12e-2}`:      `{"n":-0.12}`,
-		`{"n":0.000001230}`: `{"n":0.00000123}`,
+		`{"n":1.2300e2}`:             `{"n":123}`,
+		`{"n":12.3400}`:              `{"n":12.34}`,
+		`{"n":1e+5}`:                 `{"n":100000}`,
+		`{"n":1e-5}`:                 `{"n":0.00001}`,
+		`{"n":1e-6}`:                 `{"n":0.000001}`,
+		`{"n":1e-7}`:                 `{"n":1e-7}`,
+		`{"n":-12e-2}`:               `{"n":-0.12}`,
+		`{"n":0.000001230}`:          `{"n":0.00000123}`,
+		`{"n":0.300000000000000041}`: `{"n":0.30000000000000004}`,
+		`{"n":1e-999}`:               `{"n":0}`,
+		`{"n":9007199254740991}`:     `{"n":9007199254740991}`,
+		`{"n":5e-324}`:               `{"n":5e-324}`,
 	} {
 		got, err := CanonicalizeJSON([]byte(input))
 		if err != nil {
@@ -137,6 +142,43 @@ func TestCanonicalNumberNormalization(t *testing.T) {
 		}
 		if string(got) != want {
 			t.Fatalf("%s: got %s want %s", input, got, want)
+		}
+	}
+}
+
+func TestCanonicalJSONRejectsNonCanonicalBinary64Numbers(t *testing.T) {
+	for _, input := range []string{
+		`{"n":-0}`,
+		`{"n":-0.000e-4}`,
+		`{"n":1e999}`,
+		`{"n":-1e999}`,
+		`{"n":9007199254740992}`,
+		`{"n":1e20}`,
+		`{"n":1e21}`,
+		`{"n":1.7976931348623157e308}`,
+		`{"n":01}`,
+	} {
+		if got, err := CanonicalizeJSON([]byte(input)); err == nil {
+			t.Fatalf("%s: expected rejection, got %s", input, got)
+		}
+	}
+	if _, err := formatBinary64JSONNumber(math.NaN()); err == nil {
+		t.Fatal("NaN accepted")
+	}
+	if _, err := formatBinary64JSONNumber(math.Inf(1)); err == nil {
+		t.Fatal("positive infinity accepted")
+	}
+	if _, err := formatBinary64JSONNumber(math.Copysign(0, -1)); err == nil {
+		t.Fatal("negative zero accepted")
+	}
+	for value, want := range map[float64]string{
+		math.SmallestNonzeroFloat64: "5e-324",
+		1e-6:                        "0.000001",
+		1e-7:                        "1e-7",
+	} {
+		got, err := formatBinary64JSONNumber(value)
+		if err != nil || got != want {
+			t.Fatalf("formatBinary64JSONNumber(%g) = %q, %v; want %q", value, got, err, want)
 		}
 	}
 }

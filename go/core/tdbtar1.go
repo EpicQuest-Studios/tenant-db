@@ -135,7 +135,7 @@ func parseTDBTAR1Header(block []byte) (TDBTAR1Member, int64, error) {
 		return fail("tar prefix/padding extension is not empty")
 	}
 
-	storedChecksum, err := parseTarOctal(block[148:156])
+	storedChecksum, err := parseTarChecksum(block[148:156])
 	if err != nil {
 		return fail("tar checksum field is malformed")
 	}
@@ -199,28 +199,36 @@ func isZeroBytes(b []byte) bool {
 	return true
 }
 
+// parseTarOctal parses the deterministic tdbtar1 numeric-field form: exactly
+// width-1 octal digits followed by one NUL byte. Every digit position must be
+// occupied, so values are fixed-width and zero-padded; POSIX-lenient leading
+// spaces, space terminators, and embedded NUL padding are rejected.
 func parseTarOctal(field []byte) (int64, error) {
-	i := 0
-	for i < len(field) && field[i] == ' ' {
-		i++
+	if len(field) < 2 || field[len(field)-1] != 0 {
+		return 0, fmt.Errorf("octal field is not NUL-terminated")
 	}
 	var value int64
-	digits := 0
-	for i < len(field) && field[i] >= '0' && field[i] <= '7' {
+	for i := 0; i < len(field)-1; i++ {
+		if field[i] < '0' || field[i] > '7' {
+			return 0, fmt.Errorf("octal field contains a non-octal digit")
+		}
 		value = value*8 + int64(field[i]-'0')
-		digits++
-		i++
-		if digits > 21 {
-			return 0, fmt.Errorf("octal field too large")
-		}
 	}
-	if digits == 0 {
-		return 0, fmt.Errorf("missing octal digits")
+	return value, nil
+}
+
+// parseTarChecksum parses the standard ustar checksum field exactly: six
+// zero-padded octal digits, one NUL byte, and one trailing space.
+func parseTarChecksum(field []byte) (int64, error) {
+	if len(field) != 8 || field[6] != 0 || field[7] != ' ' {
+		return 0, fmt.Errorf("checksum field is not six octal digits plus NUL and space")
 	}
-	for ; i < len(field); i++ {
-		if field[i] != 0 && field[i] != ' ' {
-			return 0, fmt.Errorf("invalid octal terminator")
+	var value int64
+	for i := 0; i < 6; i++ {
+		if field[i] < '0' || field[i] > '7' {
+			return 0, fmt.Errorf("checksum field contains a non-octal digit")
 		}
+		value = value*8 + int64(field[i]-'0')
 	}
 	return value, nil
 }

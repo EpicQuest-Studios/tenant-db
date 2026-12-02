@@ -164,3 +164,35 @@ func TestValidateTDBTAR1EOFHandling(t *testing.T) {
 	}
 	_ = io.Discard
 }
+
+func TestValidateTDBTAR1RejectsLenientOctalLexicalForms(t *testing.T) {
+	validMembers := map[string][]byte{"tables/000001.csv": []byte("x")}
+	validOrder := []string{"tables/000001.csv"}
+	mutations := []struct {
+		name   string
+		mutate func(header []byte)
+	}{
+		{"mode leading space", func(h []byte) { copy(h[100:108], []byte(" 000644\x00")) }},
+		{"mode space terminator", func(h []byte) { copy(h[100:108], []byte("0000644 ")) }},
+		{"mode short digits", func(h []byte) { copy(h[100:108], []byte{0, 0, 0, 0, 0, 0, 0, 0}); copy(h[100:108], []byte("000644")) }},
+		{"size leading space", func(h []byte) { copy(h[124:136], []byte(" 00000000001\x00")) }},
+		{"size embedded nul", func(h []byte) { copy(h[124:136], []byte{'0', '0', '0', '0', 0, '0', '0', '0', '0', '0', '1', 0}) }},
+		{"checksum leading zero width violation", func(h []byte) { copy(h[148:156], []byte("0000000\x00")) }},
+		{"checksum nul terminator", func(h []byte) { copy(h[148:156], []byte("000000\x00\x00")) }},
+		{"checksum space padding", func(h []byte) { copy(h[148:156], []byte("000000  ")) }},
+	}
+	for _, mutation := range mutations {
+		t.Run(mutation.name, func(t *testing.T) {
+			archive := makeTDBTAR(t, validMembers, validOrder)
+			header := append([]byte(nil), archive[:512]...)
+			mutation.mutate(header)
+			copy(archive[:512], header)
+			if mutation.name != "checksum leading zero width violation" && mutation.name != "checksum nul terminator" && mutation.name != "checksum space padding" {
+				fixTDBTARChecksum(archive[:512])
+			}
+			if _, err := ValidateTDBTAR1(bytes.NewReader(archive)); !errors.Is(err, ErrArtifactFormatUnsupported) {
+				t.Fatalf("lenient octal form accepted: %v", err)
+			}
+		})
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -71,12 +72,12 @@ func TestRunCore0VectorsEmbeddedFileFixtures(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunCore0Vectors: %v", err)
 	}
-	if report.Total != 3 || report.Passed != 2 || report.Skipped != 1 || report.Failed != 0 {
+	if report.VectorCount != 2 || report.Passed != 2 || report.Skipped != 1 || report.Failed != 0 {
 		t.Fatalf("report mismatch: %#v", report)
 	}
-	for _, result := range report.Results {
+	for _, result := range report.Outcomes {
 		if result.Status == OutcomeFail {
-			t.Fatalf("unexpected failure for %s: %s", result.ID, result.Error)
+			t.Fatalf("unexpected failure for %s: %s", result.VectorID, result.Error)
 		}
 	}
 }
@@ -94,8 +95,8 @@ func TestRunCore0VectorsFailureInjectionAndMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report.Failed != 1 || report.Results[0].Error != "injected" {
-		t.Fatalf("failure injection did not produce deterministic failure: %#v", report.Results[0])
+	if report.Failed != 1 || report.Outcomes[0].Error != "injected" {
+		t.Fatalf("failure injection did not produce deterministic failure: %#v", report.Outcomes[0])
 	}
 }
 
@@ -155,9 +156,9 @@ func TestSharedCore0VectorsWhenMerged(t *testing.T) {
 		t.Fatalf("loading shared vectors: %v", err)
 	}
 	if report.Failed != 0 {
-		for _, result := range report.Results {
+		for _, result := range report.Outcomes {
 			if result.Status == OutcomeFail {
-				t.Errorf("%s failed: %s", result.ID, result.Error)
+				t.Errorf("%s failed: %s", result.VectorID, result.Error)
 				for _, operation := range result.Operations {
 					if operation.Status == OutcomeFail {
 						t.Errorf("  operation %d %s: actual=%#v expected=%#v", operation.Index, operation.Operation, operation.Actual, operation.Expected)
@@ -166,8 +167,8 @@ func TestSharedCore0VectorsWhenMerged(t *testing.T) {
 			}
 		}
 	}
-	if report.Total != 72 || report.Passed != 72 || report.Failed != 0 || report.Skipped != 0 {
-		t.Fatalf("shared core-0 vector counts mismatch: total=%d passed=%d failed=%d skipped=%d, want 72/72/0/0", report.Total, report.Passed, report.Failed, report.Skipped)
+	if report.VectorCount != 72 || report.Passed != 72 || report.Failed != 0 || report.Skipped != 0 {
+		t.Fatalf("shared core-0 vector counts mismatch: total=%d passed=%d failed=%d skipped=%d, want 72/72/0/0", report.VectorCount, report.Passed, report.Failed, report.Skipped)
 	}
 }
 
@@ -176,5 +177,82 @@ func TestCoreErrorInterop(t *testing.T) {
 	// also guards the TCK's stable error-code comparison primitive.
 	if !core.IsCode(core.ErrOwnerMoved, core.ErrorCodeOwnerMoved) {
 		t.Fatal("core error interop mismatch")
+	}
+}
+
+func TestNormalizedCore0ReportContract(t *testing.T) {
+	dir := t.TempDir()
+	vectors := `[
+ {"id":"ZZZ-LAST","capability":"core-0","languages":["go"],"operation":"canonical-json.encode","input":{"value":{"z":1,"a":"x"}},"expect":{"canonicalJson":"{\"a\":\"x\",\"z\":1}"}},
+ {"id":"AAA-FIRST","capability":"core-0","languages":["go"],"operation":"canonical-json.encode","input":{"value":{}},"expect":{"canonicalJson":"{}"}}
+]`
+	if err := os.WriteFile(filepath.Join(dir, "embedded.json"), []byte(vectors), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report, err := RunCore0Vectors(context.Background(), dir, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf strings.Builder
+	if err := WriteReportJSON(&buf, report); err != nil {
+		t.Fatal(err)
+	}
+	text := buf.String()
+	for _, forbidden := range []string{"durationNanos", `"file"`, `"language"`, `"results"`, `"total"`, `"suite"`} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("normalized report contains %s: %s", forbidden, text)
+		}
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal([]byte(text), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	wantKeys := map[string]bool{"reportVersion": true, "phase": true, "status": true, "vectorCount": true, "passed": true, "failed": true, "skipped": true, "outcomes": true}
+	if len(decoded) != len(wantKeys) {
+		t.Fatalf("top-level key count mismatch: %#v", decoded)
+	}
+	for key := range decoded {
+		if !wantKeys[key] {
+			t.Fatalf("unexpected top-level key %s", key)
+		}
+	}
+	outcomes := decoded["outcomes"].([]any)
+	if outcomes[0].(map[string]any)["vectorId"] != "AAA-FIRST" || outcomes[1].(map[string]any)["vectorId"] != "ZZZ-LAST" {
+		t.Fatalf("outcomes are not sorted by vectorId: %v", outcomes)
+	}
+	first := outcomes[0].(map[string]any)
+	if _, ok := first["id"]; ok {
+		t.Fatalf("legacy vector id key emitted: %#v", first)
+	}
+	operations := first["operations"].([]any)
+	if len(operations) != 1 {
+		t.Fatalf("operation outcomes missing: %#v", first)
+	}
+	operation := operations[0].(map[string]any)
+	for _, key := range []string{"index", "operation", "status", "actual", "expected"} {
+		if _, ok := operation[key]; !ok {
+			t.Fatalf("operation outcome missing %s: %#v", key, operation)
+		}
+	}
+}
+
+func TestBrokenAssertOperationCanStartBreaksCancellationVector(t *testing.T) {
+	dir := t.TempDir()
+	vectors := `[{
+ "id":"TDB-CORE0-CANCEL-BROKEN-NEGATIVE",
+ "phase":"core-0","capability":"cancellation","languages":["go"],
+ "operations":[{"op":"simulate-prestart","signalAborted":true}],
+ "expected":{"results":[{"status":"ok","value":{"outcome":"error","code":"CANCELLED","sideEffectCount":0}}]}
+}]`
+	if err := os.WriteFile(filepath.Join(dir, "negative.json"), []byte(vectors), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	broken := CoreVectorEvaluator{assertOperationCanStart: func(context.Context, core.CallOptions, time.Time) error { return nil }}
+	report, err := RunCore0Vectors(context.Background(), dir, RunOptions{Evaluator: broken})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Failed != 1 || len(report.Outcomes) != 1 || report.Outcomes[0].Status != OutcomeFail {
+		t.Fatalf("bypassing AssertOperationCanStart did not fail the cancellation vector: %#v", report)
 	}
 }

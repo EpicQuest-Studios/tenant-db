@@ -362,3 +362,93 @@ func TestManifestHeaderSha256MatchesCanonicalHeader(t *testing.T) {
 		t.Fatalf("manifest header digest mismatch: %s", digest)
 	}
 }
+
+func TestGCMEncryptedPayloadCapIncludesTag(t *testing.T) {
+	key := bytes.Repeat([]byte{9}, 32)
+	nonce := bytes.Repeat([]byte{4}, 12)
+	aad := []byte("cap-aad")
+	const cap = int64(1024)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name          string
+		ciphertextLen int64
+		wantPass      bool
+	}{
+		{"cap-16 ciphertext boundary accepted", cap - 16, true},
+		{"cap-15 ciphertext rejected", cap - 15, false},
+		{"cap ciphertext rejected", cap, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plaintext := make([]byte, tc.ciphertextLen)
+			for i := range plaintext {
+				plaintext[i] = byte(i)
+			}
+
+			var encrypted bytes.Buffer
+			writer, err := newGCMEncryptWriterWithLimit(&encrypted, key, nonce, aad, cap)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, writeErr := writer.Write(plaintext)
+			closeErr := writer.Close()
+			if tc.wantPass {
+				if writeErr != nil || closeErr != nil {
+					t.Fatalf("boundary write failed: write=%v close=%v", writeErr, closeErr)
+				}
+				if int64(encrypted.Len()) != tc.ciphertextLen+16 {
+					t.Fatalf("encrypted length %d, want ciphertext+tag %d", encrypted.Len(), tc.ciphertextLen+16)
+				}
+			} else if !errors.Is(writeErr, ErrArtifactFormatUnsupported) {
+				t.Fatalf("oversized write error = %v, want ARTIFACT_FORMAT_UNSUPPORTED", writeErr)
+			}
+
+			sealed := aead.Seal(nil, nonce, plaintext, aad)
+			reader, err := newGCMDecryptReaderWithLimit(bytes.NewReader(sealed), key, nonce, aad, cap)
+			if err != nil {
+				t.Fatal(err)
+			}
+			decrypted, readErr := io.ReadAll(reader)
+			if tc.wantPass {
+				if readErr != nil {
+					t.Fatalf("boundary read failed: %v", readErr)
+				}
+				if !bytes.Equal(decrypted, plaintext) {
+					t.Fatal("boundary read plaintext mismatch")
+				}
+			} else if !errors.Is(readErr, ErrArtifactFormatUnsupported) {
+				t.Fatalf("oversized read error = %v, want ARTIFACT_FORMAT_UNSUPPORTED", readErr)
+			}
+		})
+	}
+
+	if _, err := newGCMEncryptWriterWithLimit(io.Discard, key, nonce, aad, 15); err == nil {
+		t.Fatal("cap below the tag length accepted")
+	}
+	if _, err := newGCMEncryptWriterWithLimit(io.Discard, key, nonce, aad, MaxTDBA1GCMEncryptedPayloadBytes+1); err == nil {
+		t.Fatal("test seam allowed raising the normative cap")
+	}
+}
+
+func TestManifestValidationDoesNotApplyGCMCapToPlaintextLength(t *testing.T) {
+	manifest := manifestFixture()
+	encryption := ArtifactEncryption{
+		Algorithm: ArtifactEncryptionAlgorithmAES256GCM, KeyId: "kek/1",
+		WrappedDataKey: base64.RawURLEncoding.EncodeToString([]byte("wrapped-key")),
+		Nonce:          base64.RawURLEncoding.EncodeToString([]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}),
+		AADProfile:     ArtifactAADProfileTDBA1v1,
+	}
+	manifest.Encryption = &encryption
+	manifest.PayloadSha256 = nil
+	manifest.PayloadByteLength = MaxTDBA1GCMEncryptedPayloadBytes + 1
+	if err := manifest.Validate(); err != nil {
+		t.Fatalf("plaintext payloadByteLength was incorrectly capped by manifest validation: %v", err)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 )
 
@@ -142,18 +143,52 @@ func (s *gcmStreamState) tag(ciphertextLen uint64) [16]byte {
 }
 
 type gcmEncryptWriter struct {
-	dst           io.Writer
-	state         *gcmStreamState
-	ciphertextLen int64
-	closed        bool
+	dst                      io.Writer
+	state                    *gcmStreamState
+	ciphertextLen            int64
+	maxEncryptedPayloadBytes int64
+	closed                   bool
 }
 
 func newGCMEncryptWriter(dst io.Writer, key, nonce, aad []byte) (*gcmEncryptWriter, error) {
+	return newGCMEncryptWriterWithLimit(dst, key, nonce, aad, MaxTDBA1GCMEncryptedPayloadBytes)
+}
+
+func newGCMEncryptWriterWithLimit(dst io.Writer, key, nonce, aad []byte, maxEncryptedPayloadBytes int64) (*gcmEncryptWriter, error) {
+	if err := validateEncryptedPayloadCap(maxEncryptedPayloadBytes); err != nil {
+		return nil, err
+	}
 	state, err := newGCMStreamState(key, nonce, aad)
 	if err != nil {
 		return nil, err
 	}
-	return &gcmEncryptWriter{dst: dst, state: state}, nil
+	return &gcmEncryptWriter{dst: dst, state: state, maxEncryptedPayloadBytes: maxEncryptedPayloadBytes}, nil
+}
+
+func effectiveEncryptedPayloadCap(configured int64) (int64, error) {
+	if configured == 0 {
+		return MaxTDBA1GCMEncryptedPayloadBytes, nil
+	}
+	if err := validateEncryptedPayloadCap(configured); err != nil {
+		return 0, err
+	}
+	return configured, nil
+}
+
+func validateEncryptedPayloadCap(maxEncryptedPayloadBytes int64) error {
+	if maxEncryptedPayloadBytes < 16 {
+		return fmt.Errorf("AES-256-GCM encrypted payload cap must include the 16-byte tag")
+	}
+	if maxEncryptedPayloadBytes > MaxTDBA1GCMEncryptedPayloadBytes {
+		return fmt.Errorf("AES-256-GCM encrypted payload cap exceeds the 32 GiB tdba1 v1 limit")
+	}
+	return nil
+}
+
+func ciphertextWouldExceedEncryptedPayloadCap(ciphertextLen, additional, maxEncryptedPayloadBytes int64) bool {
+	// The capped encrypted payload is ciphertext || 16-byte-tag. Write the
+	// comparison in this form so oversized chunks cannot overflow int64.
+	return additional > maxEncryptedPayloadBytes-16-ciphertextLen
 }
 
 func (w *gcmEncryptWriter) Write(p []byte) (int, error) {
@@ -163,7 +198,7 @@ func (w *gcmEncryptWriter) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if w.ciphertextLen+int64(len(p))+16 > MaxTDBA1GCMEncryptedPayloadBytes {
+	if ciphertextWouldExceedEncryptedPayloadCap(w.ciphertextLen, int64(len(p)), w.maxEncryptedPayloadBytes) {
 		return 0, NewError(ErrorCodeArtifactFormatUnsupported, "tdba1.encrypt", "AES-256-GCM artifact payload exceeds 32 GiB", false)
 	}
 	ciphertext := make([]byte, len(p))
@@ -191,20 +226,28 @@ func (w *gcmEncryptWriter) Close() error {
 }
 
 type gcmDecryptReader struct {
-	src           io.Reader
-	state         *gcmStreamState
-	ciphertextLen int64
-	pending       []byte
-	plaintext     []byte
-	finished      bool
+	src                      io.Reader
+	state                    *gcmStreamState
+	ciphertextLen            int64
+	maxEncryptedPayloadBytes int64
+	pending                  []byte
+	plaintext                []byte
+	finished                 bool
 }
 
 func newGCMDecryptReader(src io.Reader, key, nonce, aad []byte) (*gcmDecryptReader, error) {
+	return newGCMDecryptReaderWithLimit(src, key, nonce, aad, MaxTDBA1GCMEncryptedPayloadBytes)
+}
+
+func newGCMDecryptReaderWithLimit(src io.Reader, key, nonce, aad []byte, maxEncryptedPayloadBytes int64) (*gcmDecryptReader, error) {
+	if err := validateEncryptedPayloadCap(maxEncryptedPayloadBytes); err != nil {
+		return nil, err
+	}
 	state, err := newGCMStreamState(key, nonce, aad)
 	if err != nil {
 		return nil, err
 	}
-	return &gcmDecryptReader{src: src, state: state}, nil
+	return &gcmDecryptReader{src: src, state: state, maxEncryptedPayloadBytes: maxEncryptedPayloadBytes}, nil
 }
 
 func (r *gcmDecryptReader) Read(p []byte) (int, error) {
@@ -252,7 +295,7 @@ func (r *gcmDecryptReader) processNonFinal(ciphertext []byte) error {
 	if len(ciphertext) == 0 {
 		return nil
 	}
-	if r.ciphertextLen+int64(len(ciphertext))+16 > MaxTDBA1GCMEncryptedPayloadBytes {
+	if ciphertextWouldExceedEncryptedPayloadCap(r.ciphertextLen, int64(len(ciphertext)), r.maxEncryptedPayloadBytes) {
 		return NewError(ErrorCodeArtifactFormatUnsupported, "tdba1.decrypt", "AES-256-GCM artifact payload exceeds 32 GiB", false)
 	}
 	plaintext := make([]byte, len(ciphertext))
@@ -271,7 +314,7 @@ func (r *gcmDecryptReader) finish() error {
 	ciphertext := append([]byte(nil), r.pending[:ciphertextLen]...)
 	tag := append([]byte(nil), r.pending[ciphertextLen:]...)
 	r.pending = nil
-	if r.ciphertextLen+int64(len(ciphertext))+16 > MaxTDBA1GCMEncryptedPayloadBytes {
+	if ciphertextWouldExceedEncryptedPayloadCap(r.ciphertextLen, int64(len(ciphertext)), r.maxEncryptedPayloadBytes) {
 		return NewError(ErrorCodeArtifactFormatUnsupported, "tdba1.decrypt", "AES-256-GCM artifact payload exceeds 32 GiB", false)
 	}
 

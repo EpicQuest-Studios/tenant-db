@@ -287,10 +287,11 @@ func parseJSONTokenValue(dec *json.Decoder, tok json.Token) (any, error) {
 		}
 		return t, nil
 	case json.Number:
-		if _, err := normalizeJSONNumber(t.String()); err != nil {
+		f, err := parseBinary64JSONNumber(t.String())
+		if err != nil {
 			return nil, fmt.Errorf("canonical json number %q: %w", t.String(), err)
 		}
-		return t, nil
+		return f, nil
 	case bool, nil:
 		return t, nil
 	default:
@@ -352,7 +353,11 @@ func appendCanonicalValue(buf *bytes.Buffer, rv reflect.Value, allowNull bool) e
 		return nil
 	}
 	if t == numberType {
-		n, err := normalizeJSONNumber(rv.Interface().(json.Number).String())
+		f, err := parseBinary64JSONNumber(rv.Interface().(json.Number).String())
+		if err != nil {
+			return err
+		}
+		n, err := formatBinary64JSONNumber(f)
 		if err != nil {
 			return err
 		}
@@ -412,11 +417,7 @@ func appendCanonicalValue(buf *bytes.Buffer, rv reflect.Value, allowNull bool) e
 		buf.WriteString(strconv.FormatUint(u, 10))
 		return nil
 	case reflect.Float32, reflect.Float64:
-		f := rv.Float()
-		if math.IsInf(f, 0) || math.IsNaN(f) {
-			return errors.New("canonical json: non-finite numbers are forbidden")
-		}
-		n, err := normalizeJSONNumber(strconv.FormatFloat(f, 'g', -1, rv.Type().Bits()))
+		n, err := formatBinary64JSONNumber(rv.Float())
 		if err != nil {
 			return err
 		}
@@ -605,101 +606,151 @@ func appendJSONString(buf *bytes.Buffer, s string) {
 	buf.WriteByte('"')
 }
 
-func normalizeJSONNumber(s string) (string, error) {
+const maxExactJSONInteger = float64((int64(1) << 53) - 1)
+
+func validJSONNumberSyntax(s string) bool {
 	if s == "" {
-		return "", errors.New("empty number")
+		return false
 	}
 	i := 0
-	negative := false
 	if s[i] == '-' {
-		negative = true
 		i++
 		if i == len(s) {
-			return "", errors.New("sign without digits")
+			return false
 		}
 	}
-	startInt := i
-	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+	if s[i] == '0' {
 		i++
+	} else if s[i] >= '1' && s[i] <= '9' {
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	} else {
+		return false
 	}
-	if i == startInt {
-		return "", errors.New("missing integer digits")
-	}
-	intDigits := s[startInt:i]
-	fracDigits := ""
 	if i < len(s) && s[i] == '.' {
 		i++
-		startFrac := i
+		start := i
 		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
 			i++
 		}
-		if i == startFrac {
-			return "", errors.New("missing fractional digits")
+		if i == start {
+			return false
 		}
-		fracDigits = s[startFrac:i]
 	}
-	exp := 0
 	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
 		i++
-		expSign := 1
 		if i < len(s) && (s[i] == '+' || s[i] == '-') {
-			if s[i] == '-' {
-				expSign = -1
-			}
 			i++
 		}
-		startExp := i
+		start := i
 		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-			if exp < 100000 {
-				exp = exp*10 + int(s[i]-'0')
-			}
 			i++
 		}
-		if i == startExp {
-			return "", errors.New("missing exponent digits")
+		if i == start {
+			return false
 		}
-		exp *= expSign
 	}
-	if i != len(s) {
-		return "", errors.New("invalid number syntax")
+	return i == len(s)
+}
+
+func validateBinary64JSONNumber(f float64) error {
+	if math.IsInf(f, 0) || math.IsNaN(f) {
+		return errors.New("JSON numbers must be finite IEEE-754 binary64 values")
 	}
-	if len(intDigits) > 1 && intDigits[0] == '0' {
-		// Input need not be canonical, so normalize rather than reject.
+	if f == 0 && math.Signbit(f) {
+		return errors.New("JSON numbers must not be negative zero")
 	}
-	digits := intDigits + fracDigits
-	scale := exp - len(fracDigits)
-	digits = strings.TrimLeft(digits, "0")
-	if digits == "" {
+	if math.Trunc(f) == f && math.Abs(f) > maxExactJSONInteger {
+		return errors.New("integer JSON numbers outside the exact IEEE-754 safe-integer range are not canonical control-plane values")
+	}
+	return nil
+}
+
+// parseBinary64JSONNumber converts a JSON number token to the same finite
+// IEEE-754 binary64 value TypeScript observes. Decimal input may round or
+// underflow exactly as JavaScript number parsing does; overflow outside the
+// finite binary64 range and negative zero are rejected.
+func parseBinary64JSONNumber(s string) (float64, error) {
+	if !validJSONNumberSyntax(s) {
+		return 0, errors.New("invalid JSON number syntax")
+	}
+	f, parseErr := strconv.ParseFloat(s, 64)
+	if parseErr != nil {
+		var numErr *strconv.NumError
+		if !errors.As(parseErr, &numErr) || !errors.Is(numErr.Err, strconv.ErrRange) {
+			return 0, parseErr
+		}
+		// ParseFloat returns the rounded zero/subnormal boundary value for
+		// underflow even when it reports ErrRange. TypeScript observes the same
+		// IEEE-754 rounding. Overflow produces an infinity and is rejected below.
+	}
+	if err := validateBinary64JSONNumber(f); err != nil {
+		return 0, err
+	}
+	return f, nil
+}
+
+// formatBinary64JSONNumber emits the ECMAScript JSON.stringify/Number::toString
+// decimal representation used by TypeScript. It uses fixed notation for decimal
+// exponents in (-6,21] and exponential notation outside that range, then proves
+// the emitted text round-trips to the identical binary64 bit pattern.
+func formatBinary64JSONNumber(f float64) (string, error) {
+	if err := validateBinary64JSONNumber(f); err != nil {
+		return "", err
+	}
+	if f == 0 {
 		return "0", nil
 	}
-	trailing := 0
-	for len(digits) > 0 && digits[len(digits)-1] == '0' {
-		digits = digits[:len(digits)-1]
-		trailing++
+	sign := ""
+	magnitude := f
+	if f < 0 {
+		sign = "-"
+		magnitude = -f
 	}
-	scale += trailing
-	point := len(digits) + scale
-	if point > 10000 || point < -10000 {
-		return "", errors.New("number exponent is outside canonical bounds")
+	scientific := strconv.FormatFloat(magnitude, 'e', -1, 64)
+	eIndex := strings.IndexByte(scientific, 'e')
+	if eIndex < 0 {
+		return "", fmt.Errorf("cannot format binary64 JSON number %g", f)
 	}
-	var out strings.Builder
-	if negative {
-		out.WriteByte('-')
+	mantissa := scientific[:eIndex]
+	exponent, err := strconv.Atoi(scientific[eIndex+1:])
+	if err != nil {
+		return "", err
 	}
-	switch {
-	case point <= 0:
-		out.WriteString("0.")
-		out.WriteString(strings.Repeat("0", -point))
-		out.WriteString(digits)
-	case point >= len(digits):
-		out.WriteString(digits)
-		out.WriteString(strings.Repeat("0", point-len(digits)))
-	default:
-		out.WriteString(digits[:point])
-		out.WriteByte('.')
-		out.WriteString(digits[point:])
+	digits := strings.ReplaceAll(mantissa, ".", "")
+	point := exponent + 1
+	var out string
+	if point > -6 && point <= 21 {
+		switch {
+		case point <= 0:
+			out = "0." + strings.Repeat("0", -point) + digits
+		case point >= len(digits):
+			out = digits + strings.Repeat("0", point-len(digits))
+		default:
+			out = digits[:point] + "." + digits[point:]
+		}
+	} else {
+		var mantissaOut string
+		if len(digits) == 1 {
+			mantissaOut = digits
+		} else {
+			mantissaOut = digits[:1] + "." + digits[1:]
+		}
+		exponentSign := "+"
+		exponentValue := exponent
+		if exponentValue < 0 {
+			exponentSign = "-"
+			exponentValue = -exponentValue
+		}
+		out = mantissaOut + "e" + exponentSign + strconv.Itoa(exponentValue)
 	}
-	return out.String(), nil
+	formatted := sign + out
+	roundTrip, err := strconv.ParseFloat(formatted, 64)
+	if err != nil || math.Float64bits(roundTrip) != math.Float64bits(f) {
+		return "", fmt.Errorf("binary64 JSON number %g does not exactly round-trip through %q", f, formatted)
+	}
+	return formatted, nil
 }
 
 func decodeCanonicalValue(src any, dst reflect.Value, path string) error {
@@ -772,11 +823,15 @@ func decodeCanonicalValue(src any, dst reflect.Value, path string) error {
 		return nil
 	}
 	if t == numberType {
-		n, ok := src.(json.Number)
+		f, ok := src.(float64)
 		if !ok {
 			return fmt.Errorf("%s: expected JSON number", path)
 		}
-		dst.Set(reflect.ValueOf(n))
+		n, err := formatBinary64JSONNumber(f)
+		if err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		dst.Set(reflect.ValueOf(json.Number(n)))
 		return nil
 	}
 
@@ -885,15 +940,22 @@ func decodeCanonicalValue(src any, dst reflect.Value, path string) error {
 		dst.SetUint(n)
 		return validateDecoded(dst, path)
 	case reflect.Float32, reflect.Float64:
-		n, ok := src.(json.Number)
+		f, ok := src.(float64)
 		if !ok {
 			return fmt.Errorf("%s: expected number", path)
 		}
-		f, err := strconv.ParseFloat(n.String(), dst.Type().Bits())
-		if err != nil || math.IsInf(f, 0) || math.IsNaN(f) {
-			return fmt.Errorf("%s: invalid finite number", path)
+		if _, err := formatBinary64JSONNumber(f); err != nil {
+			return fmt.Errorf("%s: %w", path, err)
 		}
-		dst.SetFloat(f)
+		if dst.Type().Bits() == 32 {
+			f32 := float32(f)
+			if float64(f32) != f {
+				return fmt.Errorf("%s: number does not round-trip exactly through float32", path)
+			}
+			dst.SetFloat(float64(f32))
+		} else {
+			dst.SetFloat(f)
+		}
 		return nil
 	default:
 		return fmt.Errorf("%s: unsupported Go type %s", path, dst.Type())
@@ -968,44 +1030,39 @@ func validateDecoded(v reflect.Value, path string) error {
 }
 
 func canonicalJSONInteger(src any, bits int) (int64, error) {
-	n, ok := src.(json.Number)
+	f, ok := src.(float64)
 	if !ok {
 		return 0, errors.New("expected integer JSON number")
 	}
-	norm, err := normalizeJSONNumber(n.String())
-	if err != nil {
+	if err := validateBinary64JSONNumber(f); err != nil {
 		return 0, err
 	}
-	if strings.Contains(norm, ".") {
+	if math.Trunc(f) != f {
 		return 0, errors.New("expected integer JSON number")
 	}
-	v, err := strconv.ParseInt(norm, 10, bits)
-	if err != nil {
-		return 0, err
+	v := int64(f)
+	if bits < 64 {
+		min := -(int64(1) << (bits - 1))
+		max := int64(1)<<(bits-1) - 1
+		if v < min || v > max {
+			return 0, errors.New("integer JSON number outside requested range")
+		}
 	}
 	return v, nil
 }
 
 func canonicalJSONUnsigned(src any) (uint64, error) {
-	n, ok := src.(json.Number)
+	f, ok := src.(float64)
 	if !ok {
 		return 0, errors.New("expected unsigned integer JSON number")
 	}
-	norm, err := normalizeJSONNumber(n.String())
-	if err != nil {
+	if err := validateBinary64JSONNumber(f); err != nil {
 		return 0, err
 	}
-	if strings.Contains(norm, ".") || strings.HasPrefix(norm, "-") {
+	if math.Trunc(f) != f || f < 0 {
 		return 0, errors.New("expected unsigned integer JSON number")
 	}
-	v, err := strconv.ParseUint(norm, 10, 64)
-	if err != nil {
-		return 0, err
-	}
-	if v > (1<<53)-1 {
-		return 0, errors.New("unsigned integer exceeds exact JSON range")
-	}
-	return v, nil
+	return uint64(f), nil
 }
 
 func parseCanonicalInt64String(s string) (int64, error) {

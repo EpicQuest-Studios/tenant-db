@@ -93,6 +93,39 @@ func TestDAGCheckerRejectsCloudAndSiblingViolations(t *testing.T) {
 	}
 }
 
+func TestDAGCheckerRejectsSyntheticDriverImports(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		importPath string
+		wantMarker string
+	}{
+		{"ownership imports sqlite engine", moduleImportPrefix + "/sqlite", "/sqlite"},
+		{"ownership imports sqlite driver", "modernc.org/sqlite", "database driver"},
+		{"ownership imports mattn driver", "github.com/mattn/go-sqlite3", "database driver"},
+		{"ownership imports pgx driver", "github.com/jackc/pgx/v5", "database driver"},
+		{"ownership imports database sql", "database/sql", "database driver"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.Mkdir(filepath.Join(root, "ownership"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			bad := "package ownership\n\nimport _ " + strconv.Quote(tc.importPath) + "\n"
+			if err := os.WriteFile(filepath.Join(root, "ownership", "bad.go"), []byte(bad), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			violations, err := scanModuleImportDAG(root)
+			if err != nil {
+				t.Fatalf("scan synthetic fixture: %v", err)
+			}
+			joined := strings.Join(violations, "\n")
+			if len(violations) == 0 || !strings.Contains(joined, tc.wantMarker) {
+				t.Fatalf("synthetic import %s did not produce expected violation containing %q: %q", tc.importPath, tc.wantMarker, joined)
+			}
+		})
+	}
+}
+
 func scanModuleImportDAG(root string) ([]string, error) {
 	violations := make([]string, 0)
 	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
@@ -160,6 +193,9 @@ func validateModuleImport(layer, importPath, file string) string {
 	if isForbiddenPortableDependency(importPath) {
 		return fmt.Sprintf("%s: portable package %s imports forbidden deployment/cloud dependency %s", file, layer, importPath)
 	}
+	if isPortableNonEngineModule(layer) && isDatabaseDriverImport(importPath) {
+		return fmt.Sprintf("%s: portable non-engine package %s imports database driver %s", file, layer, importPath)
+	}
 	if strings.HasPrefix(importPath, moduleImportPrefix+"/adapters/") || importPath == moduleImportPrefix+"/adapters" {
 		return fmt.Sprintf("%s: portable package %s imports optional adapter %s", file, layer, importPath)
 	}
@@ -199,6 +235,28 @@ func validateModuleImport(layer, importPath, file string) string {
 func isStandardLibraryImport(path string) bool {
 	first := strings.Split(path, "/")[0]
 	return !strings.Contains(first, ".")
+}
+
+func isPortableNonEngineModule(layer string) bool {
+	switch layer {
+	case "ownership", "placement", "transfer", "routing", "reconciler", "controlplane":
+		return true
+	default:
+		return false
+	}
+}
+
+func isDatabaseDriverImport(path string) bool {
+	if path == "database/sql" {
+		return true
+	}
+	lower := strings.ToLower(path)
+	for _, marker := range []string{"modernc.org/sqlite", "github.com/mattn/go-sqlite3", "github.com/jackc/pgx"} {
+		if lower == marker || strings.HasPrefix(lower, marker+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func isForbiddenPortableDependency(path string) bool {

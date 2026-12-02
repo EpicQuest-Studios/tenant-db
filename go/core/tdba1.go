@@ -87,6 +87,10 @@ type EnvelopeWriteOptions struct {
 	Nonce          []byte
 	WrappedDataKey []byte
 	TempDir        string
+	// MaxEncryptedPayloadBytes is an internal conformance/test seam that may
+	// lower, but never raise, the normative ciphertext-plus-tag cap. Zero uses
+	// the 32 GiB v1 limit.
+	MaxEncryptedPayloadBytes int64
 }
 
 // EnvelopeWriteResult is the completed manifest plus exact post-publication
@@ -184,7 +188,14 @@ func WriteEnvelope(ctx context.Context, dst io.Writer, input TenantArtifactManif
 	var payloadOut io.Writer = measured
 	var encryptor *gcmEncryptWriter
 	if encrypt {
-		encryptor, err = newGCMEncryptWriter(measured, dataKey, nonce, aad)
+		encryptedPayloadCap, capErr := effectiveEncryptedPayloadCap(options.MaxEncryptedPayloadBytes)
+		if capErr != nil {
+			return nil, WrapError(ErrorCodeArtifactFormatUnsupported, "tdba1.write", "invalid artifact encryption cap", false, capErr)
+		}
+		if manifest.Compression == ArtifactCompressionNone && manifest.PayloadByteLength > encryptedPayloadCap-16 {
+			return nil, NewError(ErrorCodeArtifactFormatUnsupported, "tdba1.write", "AES-256-GCM artifact payload exceeds 32 GiB", false)
+		}
+		encryptor, err = newGCMEncryptWriterWithLimit(measured, dataKey, nonce, aad, encryptedPayloadCap)
 		if err != nil {
 			return nil, WrapError(ErrorCodeArtifactFormatUnsupported, "tdba1.write", "cannot initialize artifact encryption", false, err)
 		}
@@ -399,6 +410,10 @@ type EnvelopeReadOptions struct {
 	KeyProvider     KeyProvider
 	DataKey         []byte
 	MaxPayloadBytes int64
+	// MaxEncryptedPayloadBytes is an internal conformance/test seam that may
+	// lower, but never raise, the normative ciphertext-plus-tag cap. Zero uses
+	// the 32 GiB v1 limit.
+	MaxEncryptedPayloadBytes int64
 }
 
 // EnvelopeReadResult reports the verified header manifest and measured plaintext.
@@ -468,7 +483,14 @@ func ReadEnvelope(ctx context.Context, src io.Reader, dst io.Writer, options Env
 		if err != nil || len(nonce) != 12 {
 			return nil, NewError(ErrorCodeArtifactCorrupt, "tdba1.read", "artifact encryption nonce is invalid", false)
 		}
-		decryptor, err = newGCMDecryptReader(ctxSrc, dataKey, nonce, aad)
+		encryptedPayloadCap, capErr := effectiveEncryptedPayloadCap(options.MaxEncryptedPayloadBytes)
+		if capErr != nil {
+			return nil, WrapError(ErrorCodeArtifactFormatUnsupported, "tdba1.read", "invalid artifact encryption cap", false, capErr)
+		}
+		if manifest.Compression == ArtifactCompressionNone && manifest.PayloadByteLength > encryptedPayloadCap-16 {
+			return nil, NewError(ErrorCodeArtifactFormatUnsupported, "tdba1.read", "AES-256-GCM artifact payload exceeds 32 GiB", false)
+		}
+		decryptor, err = newGCMDecryptReaderWithLimit(ctxSrc, dataKey, nonce, aad, encryptedPayloadCap)
 		if err != nil {
 			return nil, WrapError(ErrorCodeArtifactFormatUnsupported, "tdba1.read", "cannot initialize artifact decryption", false, err)
 		}
