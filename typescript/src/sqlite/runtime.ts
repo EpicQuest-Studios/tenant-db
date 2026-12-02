@@ -227,7 +227,6 @@ export class SqliteTenantRuntime implements TenantDbRuntime {
       }
       throw new TenantDbError("PROVISIONING_FAILED", { op, backend: "sqlite", isolation: "sqlite-database", retryable: true, message: "SQLite tenant provisioning failed", cause: aggregate });
     };
-
     try {
       const stagingPaths = stagingDatabaseFileSet(this.options.storageRoot, "provision", operationCurrent.operationId, dbId);
       if (existsSync(stagingPaths.databasePath) || existsSync(stagingPaths.walPath) || existsSync(stagingPaths.shmPath)) {

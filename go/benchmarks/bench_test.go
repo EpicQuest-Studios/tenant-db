@@ -1,6 +1,6 @@
 // Package benchmarks contains measurable Phase 1 embedded-SQLite benchmarks.
-// They intentionally use small deterministic workloads so `-benchtime=1x` is a
-// meaningful smoke measurement in CI rather than a skipped scaffold.
+// They intentionally use small deterministic workloads so `-benchtime=20x`
+// computes percentile metrics over at least twenty samples in CI.
 package benchmarks
 
 import (
