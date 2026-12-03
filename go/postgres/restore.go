@@ -27,20 +27,24 @@ const (
 )
 
 type QueryRestoreOptions struct {
-	Policy          QueryRestoreConflictPolicy
-	Inventory       core.TenantDataInventory
-	TargetTenantID  core.TenantId
-	KeyProvider     core.KeyProvider
-	DataKey         []byte
-	TempDir         string
-	MaxPayloadBytes int64
+	Policy            QueryRestoreConflictPolicy
+	Kind              core.RestoreKind
+	TargetTenantState core.TenantLifecycleState
+	Inventory         core.TenantDataInventory
+	TargetTenantID    core.TenantId
+	KeyProvider       core.KeyProvider
+	DataKey           []byte
+	TempDir           string
+	MaxPayloadBytes   int64
 }
 
 type QueryRestoreResult struct {
-	SourceTenantKey core.TenantKey
-	TargetTenantKey core.TenantKey
-	RowsRestored    int64
-	Policy          QueryRestoreConflictPolicy
+	SourceTenantKey   core.TenantKey
+	TargetTenantKey   core.TenantKey
+	RowsRestored      int64
+	Policy            QueryRestoreConflictPolicy
+	Kind              core.RestoreKind
+	TargetTenantState core.TenantLifecycleState
 }
 
 func extractTDBTAR1ToDisk(ctx context.Context, tarPath, dir string) (map[string]string, error) {
@@ -741,7 +745,7 @@ func publishRestoredRows(ctx context.Context, cp *ControlPlane, bundle copyBundl
 	if finalState != string(core.TenantRestoring) {
 		return "", core.NewError(core.ErrorCodeTenantStateConflict, op, "tenant lifecycle is not in the validated restoring state before activation", false)
 	}
-	tag, err := tx.Exec(ctx, `UPDATE tenantdb_control.tenant_lifecycle SET state='active',record_version=record_version+1,updated_at=now() WHERE tenant_key=$1::uuid AND record_version=$2 AND state='restoring'`, string(targetKey), finalVersion)
+	tag, err := tx.Exec(ctx, `UPDATE tenantdb_control.tenant_lifecycle SET state=$3,record_version=record_version+1,updated_at=now() WHERE tenant_key=$1::uuid AND record_version=$2 AND state='restoring'`, string(targetKey), finalVersion, string(options.TargetTenantState))
 	if err != nil {
 		return "", classifyPGError(op, err)
 	}
@@ -776,6 +780,40 @@ func (cp *ControlPlane) RestoreQueryTenant(ctx context.Context, src io.Reader, o
 	}
 	if options.Policy != RestoreFailOnExisting && options.Policy != RestoreReplaceAfterQuiescence && options.Policy != RestoreImportAsNewTenant {
 		return nil, fmt.Errorf("unknown query restore conflict policy")
+	}
+	if options.Kind != "" {
+		if err := options.Kind.Validate(); err != nil {
+			return nil, err
+		}
+		if options.Kind == core.RestoreKindRestoreTest {
+			return nil, core.NewError(core.ErrorCodeRestoreFailed, op, "postgres QUERY restore does not implement isolated restore-test publication", false)
+		}
+	}
+	if options.TargetTenantState == "" {
+		options.TargetTenantState = core.TenantActive
+	}
+	if options.TargetTenantState != core.TenantActive && options.TargetTenantState != core.TenantSuspended && options.TargetTenantState != core.TenantArchived {
+		return nil, core.NewError(core.ErrorCodeRestoreFailed, op, "restore target tenant state must be active, suspended, or archived", false)
+	}
+	if options.Policy == RestoreImportAsNewTenant && options.TargetTenantState == core.TenantArchived {
+		return nil, core.NewError(core.ErrorCodeRestoreFailed, op, "export-import may publish a new incarnation only as active or suspended", false)
+	}
+	switch options.Kind {
+	case core.RestoreKindExportImport:
+		if options.TargetTenantState == core.TenantArchived {
+			return nil, core.NewError(core.ErrorCodeRestoreFailed, op, "export-import may publish only active or suspended tenant states", false)
+		}
+		if options.Policy == RestoreFailOnExisting {
+			return nil, core.NewError(core.ErrorCodeRestoreFailed, op, "export-import requires a new incarnation or an explicit replace-after-quiescence overwrite workflow", false)
+		}
+	case core.RestoreKindSameOwnerRepair, core.RestoreKindRestoreFailover:
+		if options.Policy == RestoreImportAsNewTenant {
+			return nil, core.NewError(core.ErrorCodeRestoreFailed, op, "same-owner-repair and restore-failover cannot allocate a new tenant incarnation", false)
+		}
+	case core.RestoreKindArchiveRestore:
+		if options.Policy != RestoreImportAsNewTenant {
+			return nil, core.NewError(core.ErrorCodeRestoreFailed, op, "archive-restore in postgres QUERY must allocate a new tenant incarnation", false)
+		}
 	}
 	tempRoot := options.TempDir
 	if tempRoot == "" {
@@ -882,5 +920,5 @@ func (cp *ControlPlane) RestoreQueryTenant(ctx context.Context, src io.Reader, o
 	if err != nil {
 		return nil, err
 	}
-	return &QueryRestoreResult{SourceTenantKey: bundle.TenantKey, TargetTenantKey: targetKey, RowsRestored: rows, Policy: options.Policy}, nil
+	return &QueryRestoreResult{SourceTenantKey: bundle.TenantKey, TargetTenantKey: targetKey, RowsRestored: rows, Policy: options.Policy, Kind: options.Kind, TargetTenantState: options.TargetTenantState}, nil
 }

@@ -143,6 +143,8 @@ func cleanupPostgresTCKTenantKey(ctx context.Context, conn *pgx.Conn, key core.T
 		`DELETE FROM tenantdb_control.erasure_checkpoint WHERE tenant_key=$1::uuid`,
 		`DELETE FROM tenantdb_control.privacy_tombstone WHERE tenant_key=$1::uuid`,
 		`DELETE FROM tenantdb_control.control_audit_event WHERE tenant_key=$1::uuid`,
+		`DELETE FROM tenantdb_control.download_grants WHERE tenant_key=$1::uuid`,
+		`DELETE FROM tenantdb_control.artifact_catalog WHERE tenant_key=$1::uuid`,
 		`DELETE FROM tenantdb_control.tenant_identity WHERE tenant_key=$1::uuid`,
 		`DELETE FROM tenantdb_control.tenant_lifecycle WHERE tenant_key=$1::uuid`,
 	} {

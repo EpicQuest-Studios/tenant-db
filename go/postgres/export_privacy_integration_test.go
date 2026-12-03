@@ -31,7 +31,8 @@ func TestQueryExportRestoreMatrixAndPrivacyErasure(t *testing.T) {
 		t.Fatal(err)
 	}
 	var artifact bytes.Buffer
-	exported, err := cluster.ControlPlane().ExportQueryTenant(ctx, tenant.TenantKey, &artifact, QueryExportOptions{Inventory: inventory})
+	retainUntil := time.Now().UTC().Add(time.Hour)
+	exported, err := cluster.ControlPlane().ExportQueryTenant(ctx, tenant.TenantKey, &artifact, QueryExportOptions{Inventory: inventory, RetentionClass: "test-retention", RetainUntil: &retainUntil})
 	if err != nil {
 		t.Fatalf("export query tenant: %v", err)
 	}
@@ -41,6 +42,16 @@ func TestQueryExportRestoreMatrixAndPrivacyErasure(t *testing.T) {
 	if artifact.Len() == 0 {
 		t.Fatal("artifact is empty")
 	}
+	var exportCataloged, exportAudits int
+	if err := cluster.control.pool.QueryRow(ctx, `SELECT count(*) FROM tenantdb_control.artifact_catalog WHERE artifact_id=$1 AND purpose='export'`, string(exported.Manifest.ArtifactId)).Scan(&exportCataloged); err != nil {
+		t.Fatal(err)
+	}
+	if err := cluster.control.pool.QueryRow(ctx, `SELECT count(*) FROM tenantdb_control.control_audit_event WHERE artifact_id=$1 AND event_type='postgres.export.copy-bundle'`, string(exported.Manifest.ArtifactId)).Scan(&exportAudits); err != nil {
+		t.Fatal(err)
+	}
+	if exportCataloged != 1 || exportAudits != 1 {
+		t.Fatalf("query export catalog/audit counts %d/%d", exportCataloged, exportAudits)
+	}
 	// Import-as-new creates a new tenant incarnation rather than reusing erased identity.
 	copyBytes := append([]byte(nil), artifact.Bytes()...)
 	restored, err := cluster.ControlPlane().RestoreQueryTenant(ctx, bytes.NewReader(copyBytes), QueryRestoreOptions{Policy: RestoreImportAsNewTenant, Inventory: inventory, TargetTenantID: "restored-tenant"})
@@ -49,6 +60,25 @@ func TestQueryExportRestoreMatrixAndPrivacyErasure(t *testing.T) {
 	}
 	if restored.TargetTenantKey == tenant.TenantKey || restored.RowsRestored != 2 {
 		t.Fatalf("bad restore result: %+v", restored)
+	}
+	suspendedCopy := append([]byte(nil), artifact.Bytes()...)
+	suspendedRestore, err := cluster.ControlPlane().RestoreQueryTenant(ctx, bytes.NewReader(suspendedCopy), QueryRestoreOptions{Policy: RestoreImportAsNewTenant, Kind: core.RestoreKindExportImport, TargetTenantState: core.TenantSuspended, Inventory: inventory, TargetTenantID: "restored-suspended-tenant"})
+	if err != nil {
+		t.Fatalf("suspended export-import restore: %v", err)
+	}
+	if suspendedRestore.TargetTenantState != core.TenantSuspended {
+		t.Fatalf("suspended restore result state %q", suspendedRestore.TargetTenantState)
+	}
+	var publishedState string
+	if err := cluster.control.pool.QueryRow(ctx, `SELECT state FROM tenantdb_control.tenant_lifecycle WHERE tenant_key=$1::uuid`, string(suspendedRestore.TargetTenantKey)).Scan(&publishedState); err != nil {
+		t.Fatal(err)
+	}
+	if publishedState != string(core.TenantSuspended) {
+		t.Fatalf("restore published lifecycle state %q", publishedState)
+	}
+	invalidCopy := append([]byte(nil), artifact.Bytes()...)
+	if _, err := cluster.ControlPlane().RestoreQueryTenant(ctx, bytes.NewReader(invalidCopy), QueryRestoreOptions{Policy: RestoreImportAsNewTenant, Kind: core.RestoreKindExportImport, TargetTenantState: core.TenantArchived, Inventory: inventory, TargetTenantID: "invalid-archived-import"}); !core.IsCode(err, core.ErrorCodeRestoreFailed) {
+		t.Fatalf("archived export-import was not rejected: %v", err)
 	}
 	if err := cluster.Runtime().Transaction(ctx, TenantReference{TenantKey: restored.TargetTenantKey}, TenantTxOptions{ReadOnly: true}, func(tx *Tx) error {
 		var n int64
@@ -68,7 +98,30 @@ func TestQueryExportRestoreMatrixAndPrivacyErasure(t *testing.T) {
 		t.Fatalf("fail-on-existing restore did not fail closed: %v", err)
 	}
 	// Inventory-driven erasure checkpoints, residual validation, tombstone and audit evidence.
-	erased, err := cluster.ControlPlane().EraseTenant(ctx, ErasureOptions{TenantKey: tenant.TenantKey, Inventory: inventory, SuppressionRequiredUntil: time.Now().Add(time.Hour)})
+	// A cataloged artifact without a receipt-verified purge or explicit time-bound
+	// retention exception must prevent the terminal erased transition. Retrying the
+	// same durable operation after recording the exception reuses checkpoints.
+	erasureOperationID, err := core.NewUUIDv7()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cluster.control.pool.Exec(ctx, `UPDATE tenantdb_control.artifact_catalog SET retain_until=NULL WHERE tenant_key=$1::uuid`, string(tenant.TenantKey)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cluster.ControlPlane().EraseTenant(ctx, ErasureOptions{TenantKey: tenant.TenantKey, Inventory: inventory, SuppressionRequiredUntil: time.Now().Add(time.Hour), OperationID: erasureOperationID}); !core.IsCode(err, core.ErrorCodeTenantStateConflict) {
+		t.Fatalf("unverified artifact propagation did not block erased transition: %v", err)
+	}
+	var blockedState string
+	if err := cluster.control.pool.QueryRow(ctx, `SELECT state FROM tenantdb_control.tenant_lifecycle WHERE tenant_key=$1::uuid`, string(tenant.TenantKey)).Scan(&blockedState); err != nil {
+		t.Fatal(err)
+	}
+	if blockedState != string(core.TenantErasing) {
+		t.Fatalf("blocked erasure changed lifecycle to %q", blockedState)
+	}
+	if _, err := cluster.control.pool.Exec(ctx, `UPDATE tenantdb_control.artifact_catalog SET retain_until=$2 WHERE tenant_key=$1::uuid`, string(tenant.TenantKey), retainUntil); err != nil {
+		t.Fatal(err)
+	}
+	erased, err := cluster.ControlPlane().EraseTenant(ctx, ErasureOptions{TenantKey: tenant.TenantKey, Inventory: inventory, SuppressionRequiredUntil: time.Now().Add(time.Hour), OperationID: erasureOperationID})
 	if err != nil {
 		t.Fatalf("tenant erasure: %v", err)
 	}
