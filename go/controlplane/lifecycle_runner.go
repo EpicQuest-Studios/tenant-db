@@ -473,7 +473,15 @@ func (s *Standalone) recoverInterruptedOperation(ctx context.Context, operation 
 				return s.failRecoveredOperation(ctx, operation, core.ErrorCodeRestoreFailed)
 			}
 		}
-		if err := s.checkErasureSuppression(ctx, tenant.TenantKey); err != nil {
+		artifactCreatedAt := time.Time{}
+		if artifactID := checkpointString(checkpoint, "artifactId"); artifactID != "" {
+			artifact, artifactErr := s.Store.GetArtifactRecord(ctx, core.ArtifactId(artifactID))
+			if artifactErr != nil {
+				return s.failRecoveredOperation(ctx, operation, core.ErrorCodeRestoreFailed)
+			}
+			artifactCreatedAt = artifact.CreatedAt
+		}
+		if err := s.checkErasureSuppression(ctx, tenant.TenantKey, artifactCreatedAt); err != nil {
 			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeRestoreFailed)
 		}
 		latest, err := s.Store.GetTenantByKey(ctx, tenant.TenantKey)

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
 )
@@ -196,5 +197,76 @@ func TestPhase2DataSubjectExportContainsOnlySubjectRows(t *testing.T) {
 	_ = rows.Close()
 	if len(bodies) != 1 || bodies[0] != "a-body" {
 		t.Fatalf("subject export isolation violated: %#v", bodies)
+	}
+}
+
+func TestDataSubjectErasureTombstoneUsesArtifactRequestedAtCutoff(t *testing.T) {
+	ctx := context.Background()
+	standalone, err := OpenStandalone(ctx, StandaloneConfig{StorageRoot: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer standalone.Close(context.Background())
+	tenantKey, err := core.NewTenantKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	record := core.ErasureRecord{
+		ErasureId: core.ErasureId(core.MustNewUUIDv7()), TenantKey: &tenantKey, DataSubjectRef: ptr("subject-a"),
+		Scope: core.ErasureScopeDataSubject, State: core.ErasureCompleted, RequestedAt: now, DueAt: now,
+		CopyPropagation: initialCopyPropagation(now), SuppressionRequiredUntil: now.Add(24 * time.Hour), RecordVersion: 1,
+	}
+	if _, err := standalone.Store.PutErasureRecord(ctx, record, "subject-tombstone-cutoff"); err != nil {
+		t.Fatal(err)
+	}
+	if err := standalone.checkErasureSuppression(ctx, tenantKey, now.Add(-time.Millisecond)); !core.IsCode(err, core.ErrorCodeRestoreAfterErasure) {
+		t.Fatalf("pre-erasure artifact suppression error=%v", err)
+	}
+	if err := standalone.checkErasureSuppression(ctx, tenantKey, now.Add(time.Millisecond)); err != nil {
+		t.Fatalf("post-erasure artifact should pass the data-subject cutoff: %v", err)
+	}
+	expired, err := standalone.Store.GetErasureRecord(ctx, record.ErasureId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := standalone.Store.CompareAndSwapErasure(ctx, record.ErasureId, expired.RecordVersion, core.Transition{Evidence: map[string]any{"suppressionRequiredUntil": now.Add(-time.Millisecond)}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := standalone.checkErasureSuppression(ctx, tenantKey, now.Add(-time.Millisecond)); err != nil {
+		t.Fatalf("expired suppression should not block restore: %v", err)
+	}
+}
+
+func TestTenantErasureCanQuarantineTimeBoundEvidence(t *testing.T) {
+	ctx := context.Background()
+	standalone, err := OpenStandalone(ctx, StandaloneConfig{StorageRoot: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer standalone.Close(context.Background())
+	provisioned := provisionPhase2Tenant(t, standalone, "tenant-erasure-quarantine")
+	result, err := standalone.RequestErasure(ctx, provisioned.Tenant.TenantKey, ErasureOptions{Scope: core.ErasureScopeTenant, QuarantineEvidence: true}, "erase-quarantined")
+	if err != nil {
+		t.Fatalf("quarantine-evidence erasure: %v", err)
+	}
+	if _, err := os.Stat(provisioned.Path); !os.IsNotExist(err) {
+		t.Fatalf("canonical database still exists: %v", err)
+	}
+	quarantineRoot := filepath.Join(standalone.cfg.StorageRoot, "sqlite", "quarantine", string(*provisioned.Tenant.DatabaseId))
+	entries, err := os.ReadDir(quarantineRoot)
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("quarantined evidence file-set missing: entries=%v err=%v", entries, err)
+	}
+	quarantine := result.Erasure.CopyPropagation[string(core.CopyClassQuarantine)].(map[string]any)
+	if quarantine["state"] != string(core.CopyPropagationRetentionException) || quarantine["retentionExceptionExpiresAt"] == "" || quarantine["evidenceRef"] != "operator-requested-quarantine-evidence" {
+		t.Fatalf("quarantine evidence propagation incorrect: %#v", quarantine)
+	}
+	objectVersion := result.Erasure.CopyPropagation[string(core.CopyClassObjectVersion)].(map[string]any)
+	if objectVersion["state"] != string(core.CopyPropagationNotApplicable) {
+		t.Fatalf("local filesystem deletion falsely claims object-version erasure: %#v", objectVersion)
+	}
+	if result.Erasure.State != core.ErasureCompleted {
+		t.Fatalf("explicitly time-bound retained evidence should match the TypeScript completed terminal state: %+v", result.Erasure)
 	}
 }

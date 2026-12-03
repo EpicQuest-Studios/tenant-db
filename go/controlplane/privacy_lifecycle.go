@@ -65,11 +65,7 @@ func copyPropagationEntryCopy(value any, now time.Time) map[string]any {
 // freelist/WAL/shared-file remnants can remain after inventory row deletion.
 // Artifact classes are likewise completed only when a tenant-scoped artifact of
 // that class existed and was purged; otherwise they are honestly not-applicable.
-func finalCopyPropagation(input core.JSONObject, isolation core.IsolationMode, now time.Time, artifactSets ...[]core.ArtifactRecord) core.JSONObject {
-	artifacts := []core.ArtifactRecord{}
-	if len(artifactSets) != 0 {
-		artifacts = artifactSets[0]
-	}
+func finalCopyPropagation(input core.JSONObject, isolation core.IsolationMode, now time.Time, artifacts []core.ArtifactRecord, quarantineEvidence bool) core.JSONObject {
 	hasPurpose := func(purposes ...core.ArtifactPurpose) bool {
 		for _, artifact := range artifacts {
 			for _, purpose := range purposes {
@@ -98,7 +94,13 @@ func finalCopyPropagation(input core.JSONObject, isolation core.IsolationMode, n
 				entry["state"] = string(core.CopyPropagationCompleted)
 			}
 		case core.CopyClassQuarantine:
-			entry["state"] = string(core.CopyPropagationCompleted)
+			if quarantineEvidence {
+				entry["state"] = string(core.CopyPropagationRetentionException)
+				entry["evidenceRef"] = "operator-requested-quarantine-evidence"
+				entry["retentionExceptionExpiresAt"] = canonicalTimestamp(now.Add(30 * 24 * time.Hour))
+			} else {
+				entry["state"] = string(core.CopyPropagationCompleted)
+			}
 		case core.CopyClassTransferArtifact:
 			entry["state"] = artifactState(core.ArtifactPurposeMovementPrefetch, core.ArtifactPurposeMovementFinal)
 		case core.CopyClassBackupArtifact:
@@ -107,8 +109,6 @@ func finalCopyPropagation(input core.JSONObject, isolation core.IsolationMode, n
 			entry["state"] = artifactState(core.ArtifactPurposeArchive)
 		case core.CopyClassExportArtifact:
 			entry["state"] = artifactState(core.ArtifactPurposeExport)
-		case core.CopyClassObjectVersion:
-			entry["state"] = artifactState(core.ArtifactPurposeBackup, core.ArtifactPurposeArchive, core.ArtifactPurposeExport)
 		}
 		out[class] = entry
 	}
@@ -124,7 +124,10 @@ func copyPropagationHasBlockedOrException(propagation core.JSONObject) bool {
 			}
 		}
 		state, _ := entry["state"].(string)
-		if state == string(core.CopyPropagationBlocked) || state == string(core.CopyPropagationRetentionException) {
+		if state == string(core.CopyPropagationBlocked) {
+			return true
+		}
+		if state == string(core.CopyPropagationRetentionException) && entry["evidenceRef"] != "operator-requested-quarantine-evidence" {
 			return true
 		}
 	}
@@ -268,14 +271,15 @@ func (s *Standalone) purgeQuarantineCopies(ctx context.Context, databaseID core.
 
 // ErasureOptions controls tenant/data-subject privacy erasure.
 type ErasureOptions struct {
-	Scope          core.ErasureScope
-	DataSubjectRef string
-	Inventory      *core.TenantDataInventory
-	SubjectColumns map[string]string
-	DueIn          time.Duration
-	SuppressionFor time.Duration
-	ActorRef       string
-	Reason         string
+	Scope              core.ErasureScope
+	DataSubjectRef     string
+	Inventory          *core.TenantDataInventory
+	SubjectColumns     map[string]string
+	DueIn              time.Duration
+	SuppressionFor     time.Duration
+	QuarantineEvidence bool
+	ActorRef           string
+	Reason             string
 }
 
 type ErasureResult struct {
@@ -455,11 +459,17 @@ func (s *Standalone) RequestErasure(ctx context.Context, tenantKey core.TenantKe
 				if closeReport.DatabaseID != "" && !closeReport.CloseVerified {
 					return nil, checkpoint, core.NewError(core.ErrorCodeDatabaseClosed, opName, "erasure source database close was not verified", false)
 				}
-				if _, _, err := sqlite.PurgeClosedFileSet(s.cfg.StorageRoot, shardID, databaseID); err != nil {
-					return nil, checkpoint, err
-				}
-				if err := s.purgeQuarantineCopies(opCtx, databaseID); err != nil {
-					return nil, checkpoint, err
+				if options.QuarantineEvidence {
+					if _, err := sqlite.DeletePublishedFileSet(s.cfg.StorageRoot, shardID, databaseID, &operation.OperationId); err != nil {
+						return nil, checkpoint, err
+					}
+				} else {
+					if _, _, err := sqlite.PurgeClosedFileSet(s.cfg.StorageRoot, shardID, databaseID); err != nil {
+						return nil, checkpoint, err
+					}
+					if err := s.purgeQuarantineCopies(opCtx, databaseID); err != nil {
+						return nil, checkpoint, err
+					}
 				}
 			}
 		} else if current.Isolation == core.IsolationSQLiteQuery {
@@ -495,7 +505,7 @@ func (s *Standalone) RequestErasure(ctx context.Context, tenantKey core.TenantKe
 		if err := s.purgeTenantArtifacts(opCtx, tenantKey, map[string]any{"erasureId": string(erasureID)}); err != nil {
 			return nil, checkpoint, err
 		}
-		propagation := finalCopyPropagation(erasureRecord.CopyPropagation, current.Isolation, time.Now().UTC(), artifactsBefore)
+		propagation := finalCopyPropagation(erasureRecord.CopyPropagation, current.Isolation, time.Now().UTC(), artifactsBefore, options.Scope == core.ErasureScopeTenant && options.QuarantineEvidence)
 		evidenceHash, err := propagationEvidenceHash(propagation)
 		if err != nil {
 			return nil, checkpoint, err

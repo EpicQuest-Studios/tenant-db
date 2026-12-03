@@ -1,7 +1,10 @@
 package controlplane
 
 import (
+	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -143,6 +146,13 @@ func TestPhase2RestoreKindMatrix(t *testing.T) {
 	if failover.Tenant == nil || failover.Tenant.State != core.TenantActive || failover.Database != *provisioned.Tenant.DatabaseId {
 		t.Fatalf("failover restore did not reactivate same database incarnation: %+v", failover)
 	}
+	failoverPlacement, err := standalone.Store.GetPlacement(ctx, *provisioned.Tenant.DatabaseId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failoverPlacement.OwnerEpoch != 2 || failoverPlacement.State != core.PlacementActive {
+		t.Fatalf("failover did not commit incremented ownership before activation: %+v", failoverPlacement)
+	}
 	archived, err := standalone.ArchiveTenant(ctx, provisioned.Tenant.TenantKey, ArchiveOptions{Compression: core.ArtifactCompressionNone}, "archive-matrix")
 	if err != nil {
 		t.Fatal(err)
@@ -153,5 +163,60 @@ func TestPhase2RestoreKindMatrix(t *testing.T) {
 	}
 	if unarchived.Tenant == nil || unarchived.Tenant.State != core.TenantActive {
 		t.Fatalf("unarchive did not reactivate tenant: %+v", unarchived)
+	}
+}
+
+func TestRestoreOwnershipCASFailureLeavesProductionIntact(t *testing.T) {
+	ctx := context.Background()
+	standalone, err := OpenStandalone(ctx, StandaloneConfig{StorageRoot: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer standalone.Close(context.Background())
+	provisioned := provisionPhase2Tenant(t, standalone, "tenant-restore-cas-fault")
+	backup, err := standalone.BackupTenant(ctx, provisioned.Tenant.TenantKey, BackupTenantOptions{Compression: core.ArtifactCompressionNone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(provisioned.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	placement, err := standalone.Store.GetPlacement(ctx, *provisioned.Tenant.DatabaseId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	standalone.restorePlacementCASHook = func(ctx context.Context, databaseID core.DatabaseId) error {
+		if databaseID != *provisioned.Tenant.DatabaseId {
+			return nil
+		}
+		current, err := standalone.Store.GetPlacement(ctx, databaseID)
+		if err != nil {
+			return err
+		}
+		_, err = standalone.Store.CompareAndSwapPlacement(ctx, databaseID, current.RecordVersion, core.Transition{Evidence: map[string]any{"dataReadiness": string(core.DataReadinessUnknown)}})
+		return err
+	}
+	_, err = standalone.RestoreArtifact(ctx, RestoreOptions{ArtifactID: backup.Artifact.ArtifactId, Kind: core.RestoreKindRestoreFailover, TargetTenantKey: &provisioned.Tenant.TenantKey}, "restore-cas-fault")
+	if err == nil {
+		t.Fatal("fault-injected placement CAS unexpectedly succeeded")
+	}
+	after, readErr := os.ReadFile(provisioned.Path)
+	if readErr != nil {
+		t.Fatalf("production database missing after ownership CAS failure: %v", readErr)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("production database bytes changed after ownership CAS failure")
+	}
+	quarantineRoot := filepath.Join(standalone.cfg.StorageRoot, "sqlite", "quarantine", string(*provisioned.Tenant.DatabaseId))
+	if entries, readErr := os.ReadDir(quarantineRoot); readErr == nil && len(entries) != 0 {
+		t.Fatalf("production file set was quarantined despite ownership CAS failure: %v", entries)
+	}
+	current, err := standalone.Store.GetPlacement(ctx, *provisioned.Tenant.DatabaseId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.State != core.PlacementActive || current.OwnerEpoch != placement.OwnerEpoch {
+		t.Fatalf("placement ownership advanced despite CAS failure: before=%+v after=%+v", placement, current)
 	}
 }

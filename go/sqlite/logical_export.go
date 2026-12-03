@@ -803,6 +803,14 @@ func decodeLogicalCSVValue(field logicalCSVField) (any, error) {
 // CSV member files are staged below the target directory, then streamed into the
 // sorted deterministic tar without whole-artifact RAM materialization.
 func (d *Database) ExportTenantLogicalBundle(ctx context.Context, targetPath string, tenantKey core.TenantKey, inventory core.TenantDataInventory, dataSubjectRef string, subjectColumns map[string]string) (*LogicalExportReport, error) {
+	return d.exportTenantLogicalBundle(ctx, targetPath, tenantKey, inventory, dataSubjectRef, subjectColumns, nil)
+}
+
+// exportTenantLogicalBundle is the implementation behind ExportTenantLogicalBundle.
+// afterTable is an internal deterministic test synchronization point; production
+// callers pass nil. It never splits the source snapshot: all table extraction is
+// inside the single transaction opened below.
+func (d *Database) exportTenantLogicalBundle(ctx context.Context, targetPath string, tenantKey core.TenantKey, inventory core.TenantDataInventory, dataSubjectRef string, subjectColumns map[string]string, afterTable func(ordinal int, table string) error) (*LogicalExportReport, error) {
 	op := "sqlite.query.logical-export-bundle"
 	ctx = contextOrBackground(ctx)
 	if err := tenantKey.Validate(); err != nil {
@@ -898,13 +906,14 @@ func (d *Database) ExportTenantLogicalBundle(ctx context.Context, targetPath str
 			}
 			buffered := bufio.NewWriter(file)
 			tableHash := sha256.New()
+			memberWriter := io.MultiWriter(buffered, tableHash)
 			tableReport := LogicalExportTableReport{Table: inventoryTable.Table, TenantKeyColumn: inventoryTable.TenantKeyColumn, SchemaSQL: schemaSQL}
 			queryErr := tx.Query(ctx, selectSQL, args, func(rows *Rows) error {
 				columns, err := rows.Columns()
 				if err != nil {
 					return err
 				}
-				if err := writeLogicalCSVRecord(buffered, logicalCSVHeader(columns)); err != nil {
+				if err := writeLogicalCSVRecord(memberWriter, logicalCSVHeader(columns)); err != nil {
 					return err
 				}
 				for rows.Next() {
@@ -918,14 +927,13 @@ func (d *Database) ExportTenantLogicalBundle(ctx context.Context, targetPath str
 					}
 					record := make([]logicalCSVField, len(values))
 					for i, value := range values {
-						checksumValue(tableHash, value)
 						field, err := logicalCSVValue(value)
 						if err != nil {
 							return err
 						}
 						record[i] = field
 					}
-					if err := writeLogicalCSVRecord(buffered, record); err != nil {
+					if err := writeLogicalCSVRecord(memberWriter, record); err != nil {
 						return err
 					}
 					tableReport.RowCount++
@@ -958,6 +966,11 @@ func (d *Database) ExportTenantLogicalBundle(ctx context.Context, targetPath str
 			report.Tables = append(report.Tables, tableReport)
 			report.RowCount += tableReport.RowCount
 			report.ByteLength += tableReport.ByteLength
+			if afterTable != nil {
+				if err := afterTable(ordinal+1, inventoryTable.Table); err != nil {
+					return err
+				}
+			}
 		}
 		return nil
 	})
@@ -971,9 +984,17 @@ func (d *Database) ExportTenantLogicalBundle(ctx context.Context, targetPath str
 
 	manifestTables := make([]any, 0, len(memberTables))
 	for i, table := range memberTables {
+		// rowCount is deliberately a JSON number in the portable logical-export
+		// contract. Do not use an int64 here: canonical control-plane JSON encodes
+		// int64 as a decimal string, while tdbtar1 manifests are cross-language
+		// data artifacts rather than control-plane records.
+		rowCount, err := logicalManifestRowCount(memberReports[i].RowCount)
+		if err != nil {
+			return nil, err
+		}
 		manifestTables = append(manifestTables, core.JSONObject{
 			"table": table.Table, "tenantKeyColumn": table.TenantKeyColumn,
-			"member": fmt.Sprintf("tables/%06d.csv", i+1), "rowCount": memberReports[i].RowCount,
+			"member": fmt.Sprintf("tables/%06d.csv", i+1), "rowCount": rowCount,
 			"sha256": memberReports[i].Sha256, "schemaSql": memberReports[i].SchemaSQL,
 		})
 	}
@@ -1057,6 +1078,15 @@ func (d *Database) ExportTenantLogicalBundle(ctx context.Context, targetPath str
 	return report, fsyncDir(filepath.Dir(targetPath))
 }
 
+func logicalManifestRowCount(rowCount int64) (int, error) {
+	const maxExactJSONInteger = int64(1<<53 - 1)
+	maxInt := int64(int(^uint(0) >> 1))
+	if rowCount < 0 || rowCount > maxExactJSONInteger || rowCount > maxInt {
+		return 0, core.NewError(core.ErrorCodeArtifactFormatUnsupported, "sqlite.query.logical-export-bundle", "logical table row count cannot be represented exactly as a JSON number", false)
+	}
+	return int(rowCount), nil
+}
+
 type logicalBundleManifest struct {
 	Format           string `json:"format"`
 	InventoryVersion string `json:"inventoryVersion"`
@@ -1064,7 +1094,7 @@ type logicalBundleManifest struct {
 		Table           string `json:"table"`
 		TenantKeyColumn string `json:"tenantKeyColumn"`
 		Member          string `json:"member"`
-		RowCount        int64  `json:"rowCount"`
+		RowCount        int    `json:"rowCount"`
 		Sha256          string `json:"sha256"`
 		SchemaSQL       string `json:"schemaSql"`
 	} `json:"tables"`
@@ -1239,7 +1269,11 @@ func MaterializeLogicalExportBundleToPath(ctx context.Context, bundlePath, targe
 			return cleanupImage(err)
 		}
 
-		reader := newLogicalCSVReader(tr)
+		// Hash the exact raw CSV member bytes while the canonical parser consumes
+		// them. The manifest digest is transport/member evidence, not a semantic
+		// checksum over decoded SQLite values.
+		memberHash := sha256.New()
+		reader := newLogicalCSVReader(io.TeeReader(tr, memberHash))
 		headerRecord, err := reader.Read()
 		if err != nil {
 			_ = tarFile.Close()
@@ -1273,7 +1307,6 @@ func MaterializeLogicalExportBundleToPath(ctx context.Context, bundlePath, targe
 		}
 		insertSQL := "INSERT INTO " + quotedTable + "(" + strings.Join(quotedColumns, ",") + ") VALUES(" + strings.Join(placeholders, ",") + ")"
 		var inserted int64
-		importHash := sha256.New()
 		for {
 			record, err := reader.Read()
 			if err == io.EOF {
@@ -1297,7 +1330,6 @@ func MaterializeLogicalExportBundleToPath(ctx context.Context, bundlePath, targe
 					_ = conn.Close()
 					return cleanupImage(core.NewError(core.ErrorCodeArtifactCorrupt, op, "logical bundle CSV scalar lexical form is invalid", false))
 				}
-				checksumValue(importHash, values[i])
 			}
 			if _, err := conn.ExecContext(ctx, insertSQL, values...); err != nil {
 				_ = tarFile.Close()
@@ -1306,12 +1338,12 @@ func MaterializeLogicalExportBundleToPath(ctx context.Context, bundlePath, targe
 			}
 			inserted++
 		}
-		if inserted != table.RowCount {
+		if inserted != int64(table.RowCount) {
 			_ = tarFile.Close()
 			_ = conn.Close()
 			return cleanupImage(core.NewError(core.ErrorCodeArtifactCorrupt, op, "logical bundle row-count evidence mismatch", false))
 		}
-		if hex.EncodeToString(importHash.Sum(nil)) != table.Sha256 {
+		if hex.EncodeToString(memberHash.Sum(nil)) != table.Sha256 {
 			_ = tarFile.Close()
 			_ = conn.Close()
 			return cleanupImage(core.NewError(core.ErrorCodeArtifactCorrupt, op, "logical bundle row checksum evidence mismatch", false))
