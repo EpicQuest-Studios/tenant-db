@@ -23,7 +23,7 @@ const controlSchemaName = "tenantdb_control"
 var controlSchemaTables = []string{
 	"tenant_identity", "tenant_lifecycle", "tenant_schema_state", "schema_migration_catalog",
 	"migration_permit", "erasure_checkpoint", "privacy_tombstone", "control_audit_event",
-	"artifact_catalog", "download_grants", "lifecycle_operations",
+	"artifact_catalog", "download_grants", "erasure_propagation_receipt", "lifecycle_operations",
 	// Legacy TypeScript phase-3 names are repaired rather than treated as a
 	// partial-bootstrap fatal ownership conflict.
 	"schema_worker_permits", "erasure_checkpoints", "erasure_tombstones",
@@ -145,6 +145,18 @@ var controlSchemaDDL = []string{
 				ALTER COLUMN immutable DROP NOT NULL;
 		END IF;
 	END $$`,
+	`CREATE TABLE IF NOT EXISTS tenantdb_control.erasure_propagation_receipt (
+		erasure_id uuid NOT NULL,
+		tenant_key uuid NOT NULL,
+		copy_class text NOT NULL,
+		state text NOT NULL CHECK (state IN ('pending','in-progress','completed','blocked','not-applicable','retention-exception')),
+		evidence_ref text NOT NULL,
+		receipt_hash text NOT NULL CHECK (receipt_hash ~ '^[0-9a-f]{64}$'),
+		retention_exception_expires_at timestamptz,
+		verified_at timestamptz NOT NULL,
+		created_at timestamptz NOT NULL DEFAULT now(),
+		PRIMARY KEY (erasure_id, copy_class)
+	)`,
 	`CREATE TABLE IF NOT EXISTS tenantdb_control.download_grants (
 		grant_id text PRIMARY KEY,
 		artifact_id text NOT NULL,
@@ -220,6 +232,7 @@ var controlSchemaDDL = []string{
 	`GRANT SELECT ON tenantdb_control.control_audit_event TO tenantdb_auditor`,
 	`GRANT SELECT ON tenantdb_control.artifact_catalog TO tenantdb_auditor`,
 	`GRANT SELECT ON tenantdb_control.download_grants TO tenantdb_auditor`,
+	`GRANT SELECT ON tenantdb_control.erasure_propagation_receipt TO tenantdb_auditor`,
 	`GRANT SELECT ON tenantdb_control.lifecycle_operations TO tenantdb_auditor`,
 	`ALTER DEFAULT PRIVILEGES FOR ROLE tenantdb_admin IN SCHEMA tenantdb_control GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO tenantdb_control`,
 	`ALTER DEFAULT PRIVILEGES FOR ROLE tenantdb_admin IN SCHEMA tenantdb_control GRANT SELECT ON TABLES TO tenantdb_auditor`,

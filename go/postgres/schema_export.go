@@ -21,6 +21,7 @@ import (
 
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
 	"github.com/jackc/pgx/v5"
+	pgquery "github.com/pganalyze/pg_query_go/v6"
 )
 
 type SchemaExportOptions struct {
@@ -494,7 +495,15 @@ func captureSharedDependencies(ctx context.Context, tx pgx.Tx, schema string, te
 			result.Types[i] = object
 		}
 	}
-	if result.Functions, err = queryJSONObjects(ctx, tx, `SELECT n.nspname AS schema,p.proname AS name,pg_get_function_identity_arguments(p.oid) AS identity_arguments,pg_get_userbyid(p.proowner) AS owner,l.lanname AS language,p.prosecdef AS security_definer,p.provolatile AS volatility,p.prokind::text AS function_kind,(n.nspname=$1) AS contained_in_schema,true AS required_for_restore,pg_get_functiondef(p.oid) AS definition FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace JOIN pg_language l ON l.oid=p.prolang WHERE n.nspname IN ($1,'public') AND p.prokind IN ('f','p') AND NOT EXISTS(SELECT 1 FROM pg_depend d WHERE d.objid=p.oid AND d.deptype='e') ORDER BY n.nspname,p.proname`, schema); err != nil {
+	for i, object := range result.Types {
+		// OIDs are database-local and must not become cross-engine artifact evidence.
+		delete(object, "oid")
+		if contained, _ := object["contained_in_schema"].(bool); contained {
+			delete(object, "definition")
+		}
+		result.Types[i] = object
+	}
+	if result.Functions, err = queryJSONObjects(ctx, tx, `SELECT n.nspname AS schema,p.proname AS name,pg_get_function_identity_arguments(p.oid) AS identity_arguments,pg_get_userbyid(p.proowner) AS owner,l.lanname AS language,p.prosecdef AS security_definer,p.provolatile::text AS volatility,p.prokind::text AS function_kind,(n.nspname=$1) AS contained_in_schema,true AS required_for_restore,p.prosrc AS body,coalesce(p.proconfig,'{}'::text[]) AS config,pg_get_functiondef(p.oid) AS definition FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace JOIN pg_language l ON l.oid=p.prolang WHERE n.nspname IN ($1,'public') AND p.prokind IN ('f','p') AND NOT EXISTS(SELECT 1 FROM pg_depend d WHERE d.objid=p.oid AND d.deptype='e') ORDER BY n.nspname,p.proname`, schema); err != nil {
 		return nil, nil, classifyPGError(op, err)
 	}
 	sequenceRows, err := tx.Query(ctx, `SELECT schemaname,sequencename,data_type::text,start_value,min_value,max_value,increment_by,cache_size,cycle,pg_get_userbyid(c.relowner) AS owner,(schemaname=$1) AS contained_in_schema FROM pg_sequences s JOIN pg_namespace n ON n.nspname=s.schemaname JOIN pg_class c ON c.relnamespace=n.oid AND c.relname=s.sequencename AND c.relkind='S' WHERE schemaname IN ($1,'public') AND NOT EXISTS(SELECT 1 FROM pg_depend d WHERE d.objid=c.oid AND d.deptype='e') ORDER BY schemaname,sequencename`, schema)
@@ -510,7 +519,9 @@ func captureSharedDependencies(ctx context.Context, tx pgx.Tx, schema string, te
 			return nil, nil, err
 		}
 		row := core.JSONObject{"schema": schemaName, "name": name, "data_type": dataType, "start_value": start, "min_value": minValue, "max_value": maxValue, "increment": increment, "cache_size": cache, "cycle": cycle, "owner": owner, "contained_in_schema": contained, "required_for_restore": true}
-		row["definition"] = sequenceDefinition(schemaName, name, row)
+		if !contained {
+			row["definition"] = sequenceDefinition(schemaName, name, row)
+		}
 		result.Sequences = append(result.Sequences, row)
 	}
 	if err := sequenceRows.Err(); err != nil {
@@ -854,6 +865,349 @@ func randomHexBytes(n int) string {
 	return hex.EncodeToString(buf)
 }
 
+type dependencyShellClass string
+
+const (
+	dependencyShellType     dependencyShellClass = "type"
+	dependencyShellSequence dependencyShellClass = "sequence"
+	dependencyShellFunction dependencyShellClass = "function"
+	dependencyShellTable    dependencyShellClass = "table"
+)
+
+type dependencyShellObject struct {
+	class  dependencyShellClass
+	kind   string
+	schema string
+	name   string
+	owner  string
+}
+
+func pgStringNameList(nodes []*pgquery.Node) ([]string, bool) {
+	out := make([]string, 0, len(nodes))
+	for _, node := range nodes {
+		if node == nil || node.GetString_() == nil {
+			return nil, false
+		}
+		out = append(out, node.GetString_().GetSval())
+	}
+	return out, true
+}
+
+func dependencyNameMatches(names []string, object dependencyShellObject) bool {
+	return len(names) == 2 && names[0] == object.schema && names[1] == object.name
+}
+
+func dependencyRangeMatches(rv *pgquery.RangeVar, object dependencyShellObject) bool {
+	return rv != nil && rv.GetCatalogname() == "" && rv.GetSchemaname() == object.schema && rv.GetRelname() == object.name
+}
+
+func allowedShellConstraint(constraint *pgquery.Constraint) bool {
+	if constraint == nil {
+		return false
+	}
+	switch constraint.GetContype() {
+	case pgquery.ConstrType_CONSTR_NULL, pgquery.ConstrType_CONSTR_NOTNULL, pgquery.ConstrType_CONSTR_DEFAULT,
+		pgquery.ConstrType_CONSTR_IDENTITY, pgquery.ConstrType_CONSTR_GENERATED, pgquery.ConstrType_CONSTR_CHECK,
+		pgquery.ConstrType_CONSTR_PRIMARY, pgquery.ConstrType_CONSTR_UNIQUE, pgquery.ConstrType_CONSTR_ATTR_DEFERRABLE,
+		pgquery.ConstrType_CONSTR_ATTR_NOT_DEFERRABLE, pgquery.ConstrType_CONSTR_ATTR_DEFERRED, pgquery.ConstrType_CONSTR_ATTR_IMMEDIATE:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateShellConstraints(nodes []*pgquery.Node) error {
+	for _, node := range nodes {
+		if node == nil {
+			return fmt.Errorf("malformed constraint node")
+		}
+		if constraint := node.GetConstraint(); constraint != nil {
+			if !allowedShellConstraint(constraint) {
+				return fmt.Errorf("constraint type %s is outside the shared-dependency shell allowlist", constraint.GetContype().String())
+			}
+			continue
+		}
+		if column := node.GetColumnDef(); column != nil {
+			if err := validateShellConstraints(column.GetConstraints()); err != nil {
+				return err
+			}
+			continue
+		}
+		return fmt.Errorf("table element is outside the shared-dependency shell allowlist")
+	}
+	return nil
+}
+
+func validateCreateTableShell(stmt *pgquery.CreateStmt, object dependencyShellObject) error {
+	if object.class != dependencyShellTable || !dependencyRangeMatches(stmt.GetRelation(), object) {
+		return fmt.Errorf("CREATE TABLE does not identify the authenticated shared reference table")
+	}
+	relation := stmt.GetRelation()
+	if relation.GetRelpersistence() != "p" || stmt.GetOncommit() != pgquery.OnCommitAction_ONCOMMIT_NOOP || len(stmt.GetInhRelations()) != 0 || stmt.GetPartbound() != nil || stmt.GetPartspec() != nil || stmt.GetOfTypename() != nil || len(stmt.GetOptions()) != 0 || stmt.GetTablespacename() != "" || stmt.GetAccessMethod() != "" {
+		return fmt.Errorf("CREATE TABLE uses persistence, partitioning, inheritance, or storage options outside the shell allowlist")
+	}
+	if len(stmt.GetTableElts()) == 0 {
+		return fmt.Errorf("CREATE TABLE shell has no column evidence")
+	}
+	if err := validateShellConstraints(stmt.GetTableElts()); err != nil {
+		return err
+	}
+	return validateShellConstraints(stmt.GetConstraints())
+}
+
+func validateAlterTableShell(stmt *pgquery.AlterTableStmt, object dependencyShellObject) error {
+	if object.class != dependencyShellTable && object.class != dependencyShellSequence {
+		return fmt.Errorf("ALTER TABLE appears in a non-table/non-sequence dependency definition")
+	}
+	if !dependencyRangeMatches(stmt.GetRelation(), object) {
+		return fmt.Errorf("ALTER TABLE does not identify the authenticated dependency object")
+	}
+	if object.class == dependencyShellTable && stmt.GetObjtype() != pgquery.ObjectType_OBJECT_TABLE {
+		return fmt.Errorf("ALTER TABLE object type is not a table")
+	}
+	if object.class == dependencyShellSequence && stmt.GetObjtype() != pgquery.ObjectType_OBJECT_SEQUENCE {
+		return fmt.Errorf("ALTER SEQUENCE object type is not a sequence")
+	}
+	if len(stmt.GetCmds()) == 0 {
+		return fmt.Errorf("ALTER TABLE has no commands")
+	}
+	for _, node := range stmt.GetCmds() {
+		cmd := node.GetAlterTableCmd()
+		if cmd == nil {
+			return fmt.Errorf("ALTER TABLE contains a non-table command")
+		}
+		switch cmd.GetSubtype() {
+		case pgquery.AlterTableType_AT_AddConstraint:
+			constraint := cmd.GetDef().GetConstraint()
+			if constraint == nil || !allowedShellConstraint(constraint) || (object.class == dependencyShellTable && constraint.GetContype() != pgquery.ConstrType_CONSTR_PRIMARY && constraint.GetContype() != pgquery.ConstrType_CONSTR_UNIQUE) {
+				return fmt.Errorf("ALTER TABLE ADD CONSTRAINT is outside the shell allowlist")
+			}
+		case pgquery.AlterTableType_AT_ChangeOwner:
+			if cmd.GetNewowner() == nil || cmd.GetNewowner().GetRolename() == "" {
+				return fmt.Errorf("ALTER TABLE owner command lacks a role")
+			}
+			if object.owner != "" && cmd.GetNewowner().GetRolename() != object.owner {
+				return fmt.Errorf("ALTER TABLE owner does not match authenticated ownership evidence")
+			}
+		default:
+			return fmt.Errorf("ALTER TABLE command %s is outside the shell allowlist", cmd.GetSubtype().String())
+		}
+	}
+	return nil
+}
+
+func validateAlterOwnerShell(stmt *pgquery.AlterOwnerStmt, object dependencyShellObject) error {
+	if stmt.GetNewowner() == nil || stmt.GetNewowner().GetRolename() == "" {
+		return fmt.Errorf("ALTER OWNER lacks a role")
+	}
+	if object.owner != "" && stmt.GetNewowner().GetRolename() != object.owner {
+		return fmt.Errorf("ALTER OWNER role does not match authenticated ownership evidence")
+	}
+	switch stmt.GetObjectType() {
+	case pgquery.ObjectType_OBJECT_TYPE:
+		if object.class != dependencyShellType {
+			return fmt.Errorf("ALTER TYPE OWNER appears in a non-type dependency definition")
+		}
+		list := stmt.GetObject().GetList()
+		if list == nil {
+			return fmt.Errorf("ALTER TYPE OWNER object is malformed")
+		}
+		names, ok := pgStringNameList(list.GetItems())
+		if !ok || !dependencyNameMatches(names, object) {
+			return fmt.Errorf("ALTER TYPE OWNER does not identify the authenticated type")
+		}
+	case pgquery.ObjectType_OBJECT_FUNCTION, pgquery.ObjectType_OBJECT_PROCEDURE, pgquery.ObjectType_OBJECT_ROUTINE:
+		if object.class != dependencyShellFunction {
+			return fmt.Errorf("ALTER ROUTINE OWNER appears in a non-function dependency definition")
+		}
+		withArgs := stmt.GetObject().GetObjectWithArgs()
+		if withArgs == nil {
+			return fmt.Errorf("ALTER ROUTINE OWNER object is malformed")
+		}
+		names, ok := pgStringNameList(withArgs.GetObjname())
+		if !ok || !dependencyNameMatches(names, object) {
+			return fmt.Errorf("ALTER ROUTINE OWNER does not identify the authenticated function")
+		}
+	default:
+		return fmt.Errorf("ALTER OWNER object type %s is outside the shell allowlist", stmt.GetObjectType().String())
+	}
+	return nil
+}
+
+func pgStringLiteral(node *pgquery.Node) (string, bool) {
+	if node == nil || node.GetString_() == nil {
+		return "", false
+	}
+	return node.GetString_().GetSval(), true
+}
+
+func validateCreateFunctionShell(stmt *pgquery.CreateFunctionStmt, object dependencyShellObject) error {
+	names, ok := pgStringNameList(stmt.GetFuncname())
+	if !ok || object.class != dependencyShellFunction || !dependencyNameMatches(names, object) {
+		return fmt.Errorf("CREATE FUNCTION does not identify the authenticated function dependency")
+	}
+	language := ""
+	for _, optionNode := range stmt.GetOptions() {
+		option := optionNode.GetDefElem()
+		if option == nil {
+			return fmt.Errorf("CREATE FUNCTION contains a malformed option")
+		}
+		switch strings.ToLower(option.GetDefname()) {
+		case "language":
+			value, ok := pgStringLiteral(option.GetArg())
+			if !ok {
+				return fmt.Errorf("CREATE FUNCTION language is malformed")
+			}
+			language = strings.ToLower(value)
+		case "set":
+			set := option.GetArg().GetVariableSetStmt()
+			if set == nil || (set.GetKind() != pgquery.VariableSetKind_VAR_SET_VALUE && set.GetKind() != pgquery.VariableSetKind_VAR_SET_DEFAULT) || set.GetName() == "" {
+				return fmt.Errorf("CREATE FUNCTION configuration uses a non-value or malformed SET clause")
+			}
+		case "as":
+			list := option.GetArg().GetList()
+			if list == nil || len(list.GetItems()) == 0 {
+				return fmt.Errorf("CREATE FUNCTION body option is malformed")
+			}
+		}
+	}
+	// The scratch database is a superuser-controlled transformation boundary.
+	// Native/internal and untrusted procedural languages are therefore outside
+	// the portable dependency-shell profile even though CREATE FUNCTION itself is DDL.
+	if language != "sql" && language != "plpgsql" {
+		return fmt.Errorf("CREATE FUNCTION language %q is outside the portable shell allowlist", language)
+	}
+	return nil
+}
+
+// validateDependencyDefinitionSQL parses dependency-carried SQL with the real
+// PostgreSQL grammar and admits only the narrow DDL shell shapes produced from
+// catalog evidence. In particular SELECT/DML, DROP/GRANT/transaction control,
+// arbitrary CREATE statements, foreign keys, and object identities other than
+// the authenticated dependency are rejected before scratch execution.
+func validateDependencyDefinitionSQL(definition string, object dependencyShellObject) error {
+	if strings.TrimSpace(definition) == "" {
+		return fmt.Errorf("dependency definition SQL is empty")
+	}
+	if len(definition) > 4*1024*1024 {
+		return fmt.Errorf("dependency definition SQL exceeds the 4 MiB shell limit")
+	}
+	tree, err := pgquery.Parse(definition)
+	if err != nil {
+		return fmt.Errorf("dependency definition SQL does not parse: %w", err)
+	}
+	if len(tree.GetStmts()) == 0 {
+		return fmt.Errorf("dependency definition SQL contains no statements")
+	}
+	creates := 0
+	for _, raw := range tree.GetStmts() {
+		stmt := raw.GetStmt()
+		if stmt == nil {
+			return fmt.Errorf("dependency definition SQL contains a malformed statement")
+		}
+		switch node := stmt.GetNode().(type) {
+		case *pgquery.Node_CompositeTypeStmt:
+			if object.class != dependencyShellType || object.kind != "c" || !dependencyRangeMatches(node.CompositeTypeStmt.GetTypevar(), object) {
+				return fmt.Errorf("composite type statement does not match the authenticated type dependency")
+			}
+			creates++
+		case *pgquery.Node_CreateEnumStmt:
+			names, ok := pgStringNameList(node.CreateEnumStmt.GetTypeName())
+			if object.class != dependencyShellType || object.kind != "e" || !ok || !dependencyNameMatches(names, object) || len(node.CreateEnumStmt.GetVals()) == 0 {
+				return fmt.Errorf("enum type statement does not match the authenticated type dependency")
+			}
+			creates++
+		case *pgquery.Node_CreateDomainStmt:
+			names, ok := pgStringNameList(node.CreateDomainStmt.GetDomainname())
+			if object.class != dependencyShellType || object.kind != "d" || !ok || !dependencyNameMatches(names, object) {
+				return fmt.Errorf("domain statement does not match the authenticated type dependency")
+			}
+			if err := validateShellConstraints(node.CreateDomainStmt.GetConstraints()); err != nil {
+				return err
+			}
+			creates++
+		case *pgquery.Node_CreateSeqStmt:
+			if object.class != dependencyShellSequence || !dependencyRangeMatches(node.CreateSeqStmt.GetSequence(), object) || node.CreateSeqStmt.GetSequence().GetRelpersistence() != "p" {
+				return fmt.Errorf("sequence statement does not match the authenticated sequence dependency")
+			}
+			creates++
+		case *pgquery.Node_CreateStmt:
+			if err := validateCreateTableShell(node.CreateStmt, object); err != nil {
+				return err
+			}
+			creates++
+		case *pgquery.Node_AlterTableStmt:
+			if err := validateAlterTableShell(node.AlterTableStmt, object); err != nil {
+				return err
+			}
+		case *pgquery.Node_AlterOwnerStmt:
+			if err := validateAlterOwnerShell(node.AlterOwnerStmt, object); err != nil {
+				return err
+			}
+		case *pgquery.Node_CreateFunctionStmt:
+			if err := validateCreateFunctionShell(node.CreateFunctionStmt, object); err != nil {
+				return err
+			}
+			creates++
+		default:
+			return fmt.Errorf("dependency definition statement type %T is outside the DDL shell allowlist", node)
+		}
+	}
+	if creates != 1 {
+		return fmt.Errorf("dependency definition SQL must contain exactly one matching CREATE statement")
+	}
+	return nil
+}
+
+func dependencyDefinitionObject(object core.JSONObject, class dependencyShellClass) (dependencyShellObject, error) {
+	out := dependencyShellObject{class: class}
+	out.schema, _ = object["schema"].(string)
+	out.name, _ = object["name"].(string)
+	out.owner, _ = object["owner"].(string)
+	out.kind, _ = object["kind"].(string)
+	if out.schema == "" || out.name == "" {
+		return out, fmt.Errorf("dependency evidence lacks schema/name identity")
+	}
+	definition, hasDefinition := object["definition"].(string)
+	contained, _ := object["contained_in_schema"].(bool)
+	if !hasDefinition {
+		if contained {
+			// Schema-local objects are restored by the authenticated pg_dump archive itself;
+			// they do not need portable shell SQL in cross-language evidence.
+			return out, nil
+		}
+		return out, fmt.Errorf("shared dependency evidence lacks shell definition SQL")
+	}
+	if err := validateDependencyDefinitionSQL(definition, out); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+func validateSchemaDependencyDefinitions(deps *schemaDependencyFile) error {
+	for _, object := range deps.Types {
+		if _, err := dependencyDefinitionObject(object, dependencyShellType); err != nil {
+			return err
+		}
+	}
+	for _, object := range deps.Sequences {
+		if _, err := dependencyDefinitionObject(object, dependencyShellSequence); err != nil {
+			return err
+		}
+	}
+	for _, object := range deps.Functions {
+		if _, err := dependencyDefinitionObject(object, dependencyShellFunction); err != nil {
+			return err
+		}
+	}
+	for _, object := range deps.SharedReferenceTables {
+		if _, err := dependencyDefinitionObject(object, dependencyShellTable); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func installSharedDependencyShells(ctx context.Context, conn *pgx.Conn, deps *schemaDependencyFile, sourceSchema string) error {
 	for _, extension := range deps.Extensions {
 		name, _ := extension["name"].(string)
@@ -894,6 +1248,229 @@ func installSharedDependencyShells(ctx context.Context, conn *pgx.Conn, deps *sc
 		}
 	}
 	return nil
+}
+
+func sqlSpaceByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f'
+}
+
+func nextSQLNonSpace(input string, pos int) int {
+	for pos < len(input) && sqlSpaceByte(input[pos]) {
+		pos++
+	}
+	return pos
+}
+
+func sqlIdentifierByte(b byte) bool {
+	return b == '_' || b == '$' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b >= 0x80
+}
+
+func dollarQuoteTagAt(input string, pos int) string {
+	if pos >= len(input) || input[pos] != '$' {
+		return ""
+	}
+	end := pos + 1
+	for end < len(input) && input[end] != '$' {
+		b := input[end]
+		if !(b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) {
+			return ""
+		}
+		end++
+	}
+	if end >= len(input) || end == pos+1 && end < len(input) && input[end] != '$' {
+		return ""
+	}
+	if end == pos+1 {
+		return "$$"
+	}
+	if end < len(input) && input[end] == '$' {
+		return input[pos : end+1]
+	}
+	return ""
+}
+
+// transformSQLSchemaReferences rewrites qualified references to a simple
+// schema identifier while skipping strings, quoted literals, comments, and
+// dollar-quoted bodies. It is used only for evidence comparison; execution
+// never consumes the rewritten text. The boolean reports whether a qualified
+// reference was present, which lets restoration fail closed instead of
+// activating a function whose body/configuration still names the source schema.
+func transformSQLSchemaReferences(input, from, to string) (string, bool) {
+	if from == "" {
+		return input, false
+	}
+	var out strings.Builder
+	out.Grow(len(input))
+	found := false
+	for i := 0; i < len(input); {
+		if strings.HasPrefix(input[i:], "--") {
+			end := strings.IndexByte(input[i:], '\n')
+			if end < 0 {
+				out.WriteString(input[i:])
+				break
+			}
+			out.WriteString(input[i : i+end+1])
+			i += end + 1
+			continue
+		}
+		if strings.HasPrefix(input[i:], "/*") {
+			depth := 1
+			j := i + 2
+			for j < len(input) && depth > 0 {
+				if strings.HasPrefix(input[j:], "/*") {
+					depth++
+					j += 2
+				} else if strings.HasPrefix(input[j:], "*/") {
+					depth--
+					j += 2
+				} else {
+					j++
+				}
+			}
+			out.WriteString(input[i:min(j, len(input))])
+			i = min(j, len(input))
+			continue
+		}
+		if input[i] == '\'' {
+			j := i + 1
+			for j < len(input) {
+				if input[j] == '\'' {
+					if j+1 < len(input) && input[j+1] == '\'' {
+						j += 2
+						continue
+					}
+					j++
+					break
+				}
+				j++
+			}
+			out.WriteString(input[i:min(j, len(input))])
+			i = min(j, len(input))
+			continue
+		}
+		if tag := dollarQuoteTagAt(input, i); tag != "" {
+			close := strings.Index(input[i+len(tag):], tag)
+			end := len(input)
+			if close >= 0 {
+				end = i + len(tag) + close + len(tag)
+			}
+			out.WriteString(input[i:end])
+			i = end
+			continue
+		}
+		if input[i] == '"' {
+			j := i + 1
+			var ident strings.Builder
+			for j < len(input) {
+				if input[j] == '"' {
+					if j+1 < len(input) && input[j+1] == '"' {
+						ident.WriteByte('"')
+						j += 2
+						continue
+					}
+					break
+				}
+				ident.WriteByte(input[j])
+				j++
+			}
+			end := min(j+1, len(input))
+			next := nextSQLNonSpace(input, end)
+			if ident.String() == from && next < len(input) && input[next] == '.' {
+				out.WriteString(to)
+				found = true
+			} else {
+				out.WriteString(input[i:end])
+			}
+			i = end
+			continue
+		}
+		if sqlIdentifierByte(input[i]) && (input[i] == '_' || (input[i] >= 'a' && input[i] <= 'z') || (input[i] >= 'A' && input[i] <= 'Z') || input[i] >= 0x80) {
+			j := i + 1
+			for j < len(input) && sqlIdentifierByte(input[j]) {
+				j++
+			}
+			token := input[i:j]
+			next := nextSQLNonSpace(input, j)
+			if strings.EqualFold(token, from) && next < len(input) && input[next] == '.' {
+				out.WriteString(to)
+				found = true
+			} else {
+				out.WriteString(token)
+			}
+			i = j
+			continue
+		}
+		out.WriteByte(input[i])
+		i++
+	}
+	return out.String(), found
+}
+
+func normalizeSQLSchemaReferences(input, from, to string) string {
+	normalized, _ := transformSQLSchemaReferences(input, from, to)
+	return normalized
+}
+
+func sqlTextReferencesSchema(input, schema string) bool {
+	_, found := transformSQLSchemaReferences(input, schema, schema+"__renamed")
+	return found
+}
+
+func normalizeFunctionConfigEntry(entry, from, to string) (string, bool) {
+	key, value, ok := strings.Cut(entry, "=")
+	if !ok {
+		return entry, false
+	}
+	if strings.EqualFold(strings.TrimSpace(key), "search_path") {
+		parts := strings.Split(value, ",")
+		found := false
+		for i, part := range parts {
+			trimmed := strings.TrimSpace(part)
+			unquoted := trimmed
+			if len(unquoted) >= 2 && unquoted[0] == '"' && unquoted[len(unquoted)-1] == '"' {
+				unquoted = strings.ReplaceAll(unquoted[1:len(unquoted)-1], `""`, `"`)
+			}
+			if unquoted == from {
+				parts[i] = strings.Repeat(" ", len(trimmed)-len(strings.TrimLeft(trimmed, " \t\r\n"))) + to
+				found = true
+			}
+		}
+		if found {
+			return key + "=" + strings.Join(parts, ","), true
+		}
+		return entry, false
+	}
+	if strings.TrimSpace(value) == from {
+		return key + "=" + to, true
+	}
+	normalized, found := transformSQLSchemaReferences(value, from, to)
+	if found {
+		return key + "=" + normalized, true
+	}
+	return entry, false
+}
+
+func normalizeFunctionConfigEntries(entries []string, from, to string) ([]string, bool) {
+	out := make([]string, len(entries))
+	foundAny := false
+	for i, entry := range entries {
+		normalized, found := normalizeFunctionConfigEntry(entry, from, to)
+		out[i] = normalized
+		foundAny = foundAny || found
+	}
+	return out, foundAny
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func canonicalGrantSet(grants []core.JSONObject, sourceSchema, stagedSchema string) ([]string, error) {
@@ -975,7 +1552,8 @@ func validateSchemaStaging(ctx context.Context, cp *ControlPlane, deps *schemaDe
 		name, _ := extension["name"].(string)
 		version, _ := extension["version"].(string)
 		var found bool
-		if err := control.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname=$1 AND extversion=$2)`, name, version).Scan(&found); err != nil {
+		schema, _ := extension["schema"].(string)
+		if err := control.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace WHERE e.extname=$1 AND e.extversion=$2 AND n.nspname=$3)`, name, version, schema).Scan(&found); err != nil {
 			return nil, classifyPGError(op, err)
 		}
 		if !found {
@@ -1063,21 +1641,42 @@ func validateSchemaStaging(ctx context.Context, cp *ControlPlane, deps *schemaDe
 		language, _ := function["language"].(string)
 		volatility, _ := function["volatility"].(string)
 		securityDefiner, _ := function["security_definer"].(bool)
-		var actualOwner, actualLanguage, actualVolatility, actualArgs string
+		functionKind, _ := function["function_kind"].(string)
+		expectedBody, _ := function["body"].(string)
+		expectedConfig, configOK := evidenceStringSlice(function["config"])
+		expectedDefinition, _ := function["definition"].(string)
+		if !configOK {
+			return nil, core.NewError(core.ErrorCodeArtifactCorrupt, op, "function dependency configuration evidence is malformed", false)
+		}
+		var actualOwner, actualLanguage, actualVolatility, actualArgs, actualKind, actualBody, actualDefinition string
 		var actualSecurityDefiner bool
-		if err := control.QueryRow(ctx, `SELECT pg_get_userbyid(p.proowner),l.lanname,p.provolatile,pg_get_function_identity_arguments(p.oid),p.prosecdef FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace JOIN pg_language l ON l.oid=p.prolang WHERE n.nspname=$1 AND p.proname=$2 AND pg_get_function_identity_arguments(p.oid)=$3`, schema, name, args).Scan(&actualOwner, &actualLanguage, &actualVolatility, &actualArgs, &actualSecurityDefiner); err != nil {
+		var actualConfig []string
+		if err := control.QueryRow(ctx, `SELECT pg_get_userbyid(p.proowner),l.lanname,p.provolatile,pg_get_function_identity_arguments(p.oid),p.prosecdef,p.prokind::text,p.prosrc,coalesce(p.proconfig,'{}'::text[]),pg_get_functiondef(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace JOIN pg_language l ON l.oid=p.prolang WHERE n.nspname=$1 AND p.proname=$2 AND pg_get_function_identity_arguments(p.oid)=$3`, schema, name, args).Scan(&actualOwner, &actualLanguage, &actualVolatility, &actualArgs, &actualSecurityDefiner, &actualKind, &actualBody, &actualConfig, &actualDefinition); err != nil {
 			return nil, classifyPGError(op, err)
 		}
-		if actualOwner != owner || actualLanguage != language || actualVolatility != volatility || actualArgs != args || actualSecurityDefiner != securityDefiner {
+		if actualOwner != owner || actualLanguage != language || actualVolatility != volatility || actualArgs != args || actualSecurityDefiner != securityDefiner || actualKind != functionKind {
 			return nil, core.NewError(core.ErrorCodeArtifactCorrupt, op, "function dependency fidelity does not match export evidence", false)
 		}
-	}
-	var unsafeFunctions int
-	if err := control.QueryRow(ctx, `SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND strpos(p.prosrc,$2)>0`, stagingSchema, deps.Schema).Scan(&unsafeFunctions); err != nil {
-		return nil, classifyPGError(op, err)
-	}
-	if unsafeFunctions != 0 {
-		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, op, "staged function bodies still reference the source schema and cannot be safely activated", false)
+		normalizedExpectedDefinition := normalizeSQLSchemaReferences(expectedDefinition, deps.Schema, stagingSchema)
+		normalizedActualDefinition := normalizeSQLSchemaReferences(actualDefinition, deps.Schema, stagingSchema)
+		normalizedExpectedBody := normalizeSQLSchemaReferences(expectedBody, deps.Schema, stagingSchema)
+		normalizedActualBody := normalizeSQLSchemaReferences(actualBody, deps.Schema, stagingSchema)
+		normalizedExpectedConfig, _ := normalizeFunctionConfigEntries(expectedConfig, deps.Schema, stagingSchema)
+		normalizedActualConfig, _ := normalizeFunctionConfigEntries(actualConfig, deps.Schema, stagingSchema)
+		if sqlTextReferencesSchema(actualBody, deps.Schema) {
+			return nil, core.NewError(core.ErrorCodeArtifactCorrupt, op, "staged function body still references the source schema and cannot be safely activated", false)
+		}
+		configReferencesSource := false
+		for _, entry := range actualConfig {
+			_, references := normalizeFunctionConfigEntry(entry, deps.Schema, stagingSchema)
+			configReferencesSource = configReferencesSource || references
+		}
+		if configReferencesSource {
+			return nil, core.NewError(core.ErrorCodeArtifactCorrupt, op, "staged function configuration still references the source schema and cannot be safely activated", false)
+		}
+		if normalizedExpectedDefinition != normalizedActualDefinition || normalizedExpectedBody != normalizedActualBody || !equalStringSlices(normalizedExpectedConfig, normalizedActualConfig) {
+			return nil, core.NewError(core.ErrorCodeArtifactCorrupt, op, "function body or configuration does not match normalized export evidence", false)
+		}
 	}
 	currentGrants, err := queryJSONObjects(ctx, control, `SELECT * FROM (
 		SELECT 'schema' AS object_kind,''::text AS object_schema,n.nspname AS object_name,grantee.rolname AS grantee,grantor.rolname AS grantor,acl.privilege_type,acl.is_grantable FROM pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) acl JOIN pg_roles grantee ON grantee.oid=acl.grantee JOIN pg_roles grantor ON grantor.oid=acl.grantor WHERE n.nspname=$1
@@ -1113,6 +1712,26 @@ type SchemaRestoreOptions struct {
 	DataKey         []byte
 	TempDir         string
 	MaxPayloadBytes int64
+}
+
+func evidenceStringSlice(value any) ([]string, bool) {
+	switch typed := value.(type) {
+	case []string:
+		out := append([]string(nil), typed...)
+		return out, true
+	case []any:
+		out := make([]string, 0, len(typed))
+		for _, item := range typed {
+			text, ok := item.(string)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, text)
+		}
+		return out, true
+	default:
+		return nil, false
+	}
 }
 
 func evidenceInt64(value any) (int64, bool) {
@@ -1154,6 +1773,37 @@ func validateSchemaDependencyFile(deps *schemaDependencyFile, sourceSchema strin
 		if table.Schema != sourceSchema || table.Table == "" || table.RowCount < 0 {
 			return core.NewError(core.ErrorCodeArtifactCorrupt, op, "shared dependency table evidence is malformed", false)
 		}
+	}
+	for _, extension := range deps.Extensions {
+		name, _ := extension["name"].(string)
+		schema, _ := extension["schema"].(string)
+		version, _ := extension["version"].(string)
+		if name == "" || schema == "" || version == "" {
+			return core.NewError(core.ErrorCodeArtifactCorrupt, op, "extension dependency evidence lacks schema, name, or version", false)
+		}
+		if schema == sourceSchema {
+			return core.NewError(core.ErrorCodeArtifactFormatUnsupported, op, "extensions installed inside the tenant schema cannot be staged as shared dependencies", false)
+		}
+	}
+	for _, object := range deps.Types {
+		kind, _ := object["kind"].(string)
+		if kind == "e" {
+			labels, ok := evidenceStringSlice(object["enumLabels"])
+			if !ok || len(labels) == 0 {
+				return core.NewError(core.ErrorCodeArtifactCorrupt, op, "enum dependency evidence lacks camelCase enumLabels", false)
+			}
+		}
+	}
+	for _, object := range deps.Functions {
+		if _, ok := object["body"].(string); !ok {
+			return core.NewError(core.ErrorCodeArtifactCorrupt, op, "function dependency evidence lacks a complete body", false)
+		}
+		if _, ok := evidenceStringSlice(object["config"]); !ok {
+			return core.NewError(core.ErrorCodeArtifactCorrupt, op, "function dependency evidence lacks complete configuration", false)
+		}
+	}
+	if err := validateSchemaDependencyDefinitions(deps); err != nil {
+		return core.WrapError(core.ErrorCodeArtifactCorrupt, op, "dependency definition SQL is outside the validated DDL shell allowlist", false, err)
 	}
 	return nil
 }

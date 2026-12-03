@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
@@ -30,6 +31,9 @@ const exchangeTableSQL = `CREATE TABLE IF NOT EXISTS public.artifact_exchange_it
 	real_value double precision NOT NULL,
 	blob_value bytea NOT NULL
 )`
+const schemaProofSQL = `SELECT subject || '|' || status::text || '|' || encode(payload,'hex') FROM %s.schema_exchange_items ORDER BY id`
+const schemaEnumSQL = `SELECT enumlabel FROM pg_enum e JOIN pg_type t ON t.oid=e.enumtypid JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname=$1 AND t.typname='schema_exchange_status' ORDER BY e.enumsortorder`
+
 const proofSQL = `SELECT payload || '|' || coalesce(nullable,'<null>') || '|' || null_literal || '|' || int64_min::text || '|' || int64_max::text || '|' || real_value::text || '|' || length(blob_value)::text || '|' || encode(blob_value,'hex') FROM public.artifact_exchange_items WHERE tenant_id=$1::uuid ORDER BY id`
 
 type options struct {
@@ -72,6 +76,7 @@ type consumerEvidence struct {
 	TenantState      string   `json:"tenantState"`
 	RowsRestored     string   `json:"rowsRestored"`
 	Rows             []string `json:"rows,omitempty"`
+	EnumLabels       []string `json:"enumLabels,omitempty"`
 	ArtifactKind     string   `json:"artifactKind,omitempty"`
 	SchemaName       string   `json:"schemaName,omitempty"`
 	TablesRestored   int      `json:"tablesRestored,omitempty"`
@@ -235,11 +240,20 @@ func produceSchema(ctx context.Context, opts options) error {
 	}
 	defer admin.Close(context.Background())
 	quotedSchema, _ := postgres.QuoteIdentifier(tenant.SchemaName)
-	if _, err := admin.Exec(ctx, `CREATE TABLE `+quotedSchema+`.schema_exchange_items(id integer NOT NULL, tenant_id uuid, subject text, payload bytea)`); err != nil {
-		return err
-	}
-	if _, err := admin.Exec(ctx, `ALTER TABLE `+quotedSchema+`.schema_exchange_items OWNER TO tenantdb_owner`); err != nil {
-		return err
+	for _, statement := range []string{
+		`CREATE TYPE ` + quotedSchema + `.schema_exchange_status AS ENUM ('draft','published')`,
+		`CREATE TABLE ` + quotedSchema + `.schema_exchange_items(id integer NOT NULL, tenant_id uuid, subject text NOT NULL, payload bytea NOT NULL, status ` + quotedSchema + `.schema_exchange_status NOT NULL)`,
+		`ALTER TYPE ` + quotedSchema + `.schema_exchange_status OWNER TO tenantdb_owner`,
+		`ALTER TABLE ` + quotedSchema + `.schema_exchange_items OWNER TO tenantdb_owner`,
+		`INSERT INTO ` + quotedSchema + `.schema_exchange_items(id,tenant_id,subject,payload,status) VALUES(1,$1::uuid,'alpha',decode('000102ff','hex'),'draft'),(2,$1::uuid,'beta',decode('fffefdfc','hex'),'published')`,
+	} {
+		args := []any{}
+		if strings.HasPrefix(statement, `INSERT INTO `) {
+			args = append(args, string(tenant.TenantKey))
+		}
+		if _, err := admin.Exec(ctx, statement, args...); err != nil {
+			return err
+		}
 	}
 	qualifiedTable := quotedSchema + `.schema_exchange_items`
 	for _, statement := range []string{
@@ -360,7 +374,42 @@ func restoreSchema(ctx context.Context, opts options) error {
 	if err := admin.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname='schema_exchange_items' AND c.relkind IN ('r','p'))`, producer.SchemaName).Scan(&schemaRestored); err != nil {
 		return err
 	}
-	return emit(opts.out, consumerEvidence{SchemaVersion: 1, Language: "go", Mode: "restore", ArtifactKind: "postgres-schema-dump", ProducerLanguage: producer.Language, TenantID: producer.TenantID, TenantKey: producer.TenantKey, SchemaName: producer.SchemaName, ArtifactID: producer.ArtifactID, Operation: "completed", TablesRestored: len(objects), SchemaRestored: schemaRestored})
+	quotedSchema, _ := postgres.QuoteIdentifier(producer.SchemaName)
+	rowRows, err := admin.Query(ctx, fmt.Sprintf(schemaProofSQL, quotedSchema))
+	if err != nil {
+		return err
+	}
+	rows := []string{}
+	for rowRows.Next() {
+		var row string
+		if err := rowRows.Scan(&row); err != nil {
+			rowRows.Close()
+			return err
+		}
+		rows = append(rows, row)
+	}
+	rowRows.Close()
+	if err := rowRows.Err(); err != nil {
+		return err
+	}
+	enumRows, err := admin.Query(ctx, schemaEnumSQL, producer.SchemaName)
+	if err != nil {
+		return err
+	}
+	enumLabels := []string{}
+	for enumRows.Next() {
+		var label string
+		if err := enumRows.Scan(&label); err != nil {
+			enumRows.Close()
+			return err
+		}
+		enumLabels = append(enumLabels, label)
+	}
+	enumRows.Close()
+	if err := enumRows.Err(); err != nil {
+		return err
+	}
+	return emit(opts.out, consumerEvidence{SchemaVersion: 1, Language: "go", Mode: "restore", ArtifactKind: "postgres-schema-dump", ProducerLanguage: producer.Language, TenantID: producer.TenantID, TenantKey: producer.TenantKey, SchemaName: producer.SchemaName, ArtifactID: producer.ArtifactID, Operation: "completed", TenantState: "", RowsRestored: fmt.Sprint(len(rows)), Rows: rows, EnumLabels: enumLabels, TablesRestored: len(objects), SchemaRestored: schemaRestored})
 }
 
 func produce(ctx context.Context, opts options) error {

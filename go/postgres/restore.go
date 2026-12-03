@@ -781,28 +781,41 @@ func (cp *ControlPlane) RestoreQueryTenant(ctx context.Context, src io.Reader, o
 	if options.Policy != RestoreFailOnExisting && options.Policy != RestoreReplaceAfterQuiescence && options.Policy != RestoreImportAsNewTenant {
 		return nil, fmt.Errorf("unknown query restore conflict policy")
 	}
+	// Legacy callers that predate RestoreKind use the conflict-policy-derived
+	// default. Explicit restore kinds then share the exact cross-language
+	// publication matrix: repair/failover and export-import never archive,
+	// archive restore may archive, and restore-test is archival-only.
 	if options.Kind != "" {
 		if err := options.Kind.Validate(); err != nil {
 			return nil, err
 		}
-		if options.Kind == core.RestoreKindRestoreTest {
-			return nil, core.NewError(core.ErrorCodeRestoreFailed, op, "postgres QUERY restore does not implement isolated restore-test publication", false)
-		}
+	} else if options.Policy == RestoreImportAsNewTenant {
+		options.Kind = core.RestoreKindExportImport
+	} else {
+		options.Kind = core.RestoreKindSameOwnerRepair
 	}
 	if options.TargetTenantState == "" {
-		options.TargetTenantState = core.TenantActive
+		if options.Kind == core.RestoreKindRestoreTest {
+			options.TargetTenantState = core.TenantArchived
+		} else {
+			options.TargetTenantState = core.TenantActive
+		}
 	}
 	if options.TargetTenantState != core.TenantActive && options.TargetTenantState != core.TenantSuspended && options.TargetTenantState != core.TenantArchived {
 		return nil, core.NewError(core.ErrorCodeRestoreFailed, op, "restore target tenant state must be active, suspended, or archived", false)
 	}
-	if options.Policy == RestoreImportAsNewTenant && options.TargetTenantState == core.TenantArchived {
-		return nil, core.NewError(core.ErrorCodeRestoreFailed, op, "export-import may publish a new incarnation only as active or suspended", false)
+	allowedStates := map[core.RestoreKind]map[core.TenantLifecycleState]bool{
+		core.RestoreKindSameOwnerRepair: {core.TenantActive: true, core.TenantSuspended: true},
+		core.RestoreKindRestoreFailover: {core.TenantActive: true, core.TenantSuspended: true},
+		core.RestoreKindArchiveRestore:  {core.TenantActive: true, core.TenantSuspended: true, core.TenantArchived: true},
+		core.RestoreKindExportImport:    {core.TenantActive: true, core.TenantSuspended: true},
+		core.RestoreKindRestoreTest:     {core.TenantArchived: true},
+	}
+	if !allowedStates[options.Kind][options.TargetTenantState] {
+		return nil, core.NewError(core.ErrorCodeRestoreFailed, op, "restore kind cannot publish the requested tenant state", false)
 	}
 	switch options.Kind {
 	case core.RestoreKindExportImport:
-		if options.TargetTenantState == core.TenantArchived {
-			return nil, core.NewError(core.ErrorCodeRestoreFailed, op, "export-import may publish only active or suspended tenant states", false)
-		}
 		if options.Policy == RestoreFailOnExisting {
 			return nil, core.NewError(core.ErrorCodeRestoreFailed, op, "export-import requires a new incarnation or an explicit replace-after-quiescence overwrite workflow", false)
 		}

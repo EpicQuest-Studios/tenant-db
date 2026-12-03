@@ -141,6 +141,7 @@ func cleanupPostgresTCKTenantKey(ctx context.Context, conn *pgx.Conn, key core.T
 	}
 	for _, statement := range []string{
 		`DELETE FROM tenantdb_control.erasure_checkpoint WHERE tenant_key=$1::uuid`,
+		`DELETE FROM tenantdb_control.erasure_propagation_receipt WHERE tenant_key=$1::uuid`,
 		`DELETE FROM tenantdb_control.privacy_tombstone WHERE tenant_key=$1::uuid`,
 		`DELETE FROM tenantdb_control.control_audit_event WHERE tenant_key=$1::uuid`,
 		`DELETE FROM tenantdb_control.download_grants WHERE tenant_key=$1::uuid`,
