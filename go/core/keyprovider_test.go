@@ -37,6 +37,64 @@ func TestLocalKeyProviderWrapUnwrapDestroy(t *testing.T) {
 	}
 }
 
+func TestTDKW1CrossLanguageEnvelopeAndFailures(t *testing.T) {
+	ctx := context.Background()
+	provider, err := NewLocalKeyProvider(map[string][]byte{"main": bytes.Repeat([]byte{7}, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plaintext := bytes.Repeat([]byte{3}, 32)
+	wrapped, err := provider.WrapDataKey(ctx, "main", plaintext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(wrapped) != 65 || string(wrapped[:5]) != "TDKW1" {
+		t.Fatalf("TDKW1 envelope shape invalid len=%d prefix=%q", len(wrapped), wrapped[:5])
+	}
+	if _, err := provider.WrapDataKey(ctx, "main", plaintext[:31]); !IsCode(err, ErrorCodeArtifactFormatUnsupported) {
+		t.Fatalf("short data key error=%v", err)
+	}
+	wrongProvider, err := NewLocalKeyProvider(map[string][]byte{"main": bytes.Repeat([]byte{8}, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wrongProvider.UnwrapDataKey(ctx, "main", wrapped); !IsCode(err, ErrorCodeArtifactCorrupt) {
+		t.Fatalf("wrong-key unwrap error=%v", err)
+	}
+	corrupted := append([]byte(nil), wrapped...)
+	corrupted[len(corrupted)-1] ^= 1
+	if _, err := provider.UnwrapDataKey(ctx, "main", corrupted); !IsCode(err, ErrorCodeArtifactCorrupt) {
+		t.Fatalf("tag-corruption unwrap error=%v", err)
+	}
+	corrupted[0] = 'X'
+	if _, err := provider.UnwrapDataKey(ctx, "main", corrupted); !IsCode(err, ErrorCodeArtifactCorrupt) {
+		t.Fatalf("magic-corruption unwrap error=%v", err)
+	}
+}
+
+func TestDeterministicTDKW1CrossLanguageVector(t *testing.T) {
+	provider, err := NewDeterministicKeyProvider(bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped, err := provider.WrapDataKey(context.Background(), "main", bytes.Repeat([]byte{3}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const expected = "54444b573174387489f84ace89e899e023585297d06920809293215dec1ecc51d333b33b97a55d00e798bce302b105f448d40ec7f6fd08848d19e20bb17aedff64"
+	got := ""
+	for _, b := range wrapped {
+		got += string("0123456789abcdef"[b>>4]) + string("0123456789abcdef"[b&15])
+	}
+	if got != expected {
+		t.Fatalf("TDKW1 deterministic vector mismatch\n got %s\nwant %s", got, expected)
+	}
+	plain, err := provider.UnwrapDataKey(context.Background(), "main", wrapped)
+	if err != nil || !bytes.Equal(plain, bytes.Repeat([]byte{3}, 32)) {
+		t.Fatalf("deterministic unwrap=%x err=%v", plain, err)
+	}
+}
+
 func TestPrivacyRedactorScansAndRedactsObservability(t *testing.T) {
 	redactor := NewPrivacyRedactor("raw-tenant-123", "secret-value")
 	if got := redactor.RedactString("tenant raw-tenant-123 secret-value"); got != "tenant [redacted] [redacted]" {

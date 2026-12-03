@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
 	"github.com/EpicQuest-Studios/tenant-db/go/sqlite"
@@ -170,5 +171,32 @@ func TestPhase2QueryProvisionAppliesDesiredSharedSchema(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("desired schema was not applied")
+	}
+}
+
+func TestQueryErasureCopyPropagationIsHonest(t *testing.T) {
+	now := time.Now().UTC()
+	initial := initialCopyPropagation(now)
+	for _, class := range []core.CopyClass{
+		core.CopyClassPrimary, core.CopyClassQuarantine, core.CopyClassTransferArtifact,
+		core.CopyClassBackupArtifact, core.CopyClassArchiveArtifact, core.CopyClassExportArtifact,
+		core.CopyClassDownloadCache, core.CopyClassReplica, core.CopyClassObjectVersion,
+		core.CopyClassControlPlane, core.CopyClassControlPlaneBackup, core.CopyClassLogTrace, core.CopyClassDeliveredCopy,
+	} {
+		if _, ok := initial[string(class)]; !ok {
+			t.Fatalf("copy propagation omits mandated class %s", class)
+		}
+	}
+	final := finalCopyPropagation(initial, core.IsolationSQLiteQuery, now)
+	primary := final[string(core.CopyClassPrimary)].(map[string]any)
+	if primary["state"] == string(core.CopyPropagationCompleted) {
+		t.Fatalf("shared-file query primary bit-erasure falsely completed: %#v", primary)
+	}
+	if primary["state"] != string(core.CopyPropagationBlocked) {
+		t.Fatalf("shared-file query primary propagation state=%v", primary["state"])
+	}
+	exportArtifact := final[string(core.CopyClassExportArtifact)].(map[string]any)
+	if exportArtifact["state"] != string(core.CopyPropagationCompleted) {
+		t.Fatalf("purged export artifact propagation state=%v", exportArtifact["state"])
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -38,22 +39,33 @@ type RestoreResult struct {
 	Database  core.DatabaseId
 }
 
-func suppressionError(tenantKey core.TenantKey) error {
+func suppressionError() error {
 	return core.NewError(core.ErrorCodeRestoreAfterErasure, "controlplane.restore", "restore is suppressed by tenant erasure tombstone", false)
 }
 
 func (s *Standalone) checkErasureSuppression(ctx context.Context, tenantKey core.TenantKey) error {
-	page, err := s.Store.ListErasureTombstones(ctx, core.ErasureFilter{TenantKey: &tenantKey, Scopes: []core.ErasureScope{core.ErasureScopeTenant}, States: []core.ErasureState{core.ErasureCompleted}}, core.PageRequest{})
-	if err != nil {
-		return err
-	}
 	now := time.Now().UTC()
-	for _, record := range page.Items {
-		if now.Before(record.SuppressionRequiredUntil) {
-			return suppressionError(tenantKey)
+	cursor := ""
+	for {
+		page, err := s.Store.ListErasureTombstones(ctx, core.ErasureFilter{TenantKey: &tenantKey, Scopes: []core.ErasureScope{core.ErasureScopeTenant}}, core.PageRequest{Cursor: cursor})
+		if err != nil {
+			return err
 		}
+		for _, record := range page.Items {
+			// Restoration is suppressed for completed tombstones and also for
+			// pending/approved/in-progress/failed/blocked/cancelled operations: a
+			// non-completed erasure may already have destroyed primary copies and
+			// requires explicit compensating recovery before pre-erasure artifacts
+			// can be trusted again.
+			if now.Before(record.SuppressionRequiredUntil) {
+				return suppressionError()
+			}
+		}
+		if page.NextCursor == "" {
+			return nil
+		}
+		cursor = page.NextCursor
 	}
-	return nil
 }
 
 func purposeAllowedForRestore(purpose core.ArtifactPurpose, kind core.RestoreKind) bool {
@@ -111,6 +123,9 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 		if err := s.checkErasureSuppression(ctx, *manifest.TenantKey); err != nil {
 			return nil, err
 		}
+	}
+	if artifactRecord.TenantKey != nil && manifest.TenantKey != nil && *artifactRecord.TenantKey != *manifest.TenantKey {
+		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, opName, "artifact catalog lineage does not match immutable manifest", false)
 	}
 	var target *core.TenantRecord
 	if options.TargetTenantKey != nil {
@@ -176,6 +191,9 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 			if tenant != nil && tenant.State != core.TenantArchived && tenant.State != core.TenantRestoring && tenant.State != core.TenantActive {
 				return nil, checkpoint, lifecycleError(opName, tenant.State)
 			}
+			if tenant != nil && manifest.TenantKey == nil || tenant != nil && *manifest.TenantKey != tenant.TenantKey {
+				return nil, checkpoint, core.NewError(core.ErrorCodeRestoreFailed, opName, "archive artifact lineage does not match target archived tenant", false)
+			}
 		case core.RestoreKindExportImport:
 			if tenant != nil {
 				return nil, checkpoint, core.NewError(core.ErrorCodeRestoreFailed, opName, "export-import must create a new tenant incarnation", false)
@@ -211,8 +229,14 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 		if err != nil {
 			return nil, checkpoint, err
 		}
+		payloadPath := staging + ".payload"
+		if checkpointString(checkpoint, "payloadExtracted") == "true" {
+			if _, statErr := os.Lstat(payloadPath); statErr != nil {
+				checkpoint = putCheckpointString(checkpoint, "payloadExtracted", "false")
+			}
+		}
 		if checkpointString(checkpoint, "payloadExtracted") != "true" {
-			_ = os.Remove(staging)
+			_ = os.Remove(payloadPath)
 			manifestStream, encryptedStream, err := s.Artifacts.GetArtifact(opCtx, artifactRecord.Locator)
 			if err != nil {
 				return nil, checkpoint, err
@@ -222,7 +246,7 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 				_ = encryptedStream.Close()
 				return nil, checkpoint, err
 			}
-			out, err := os.OpenFile(staging, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			out, err := os.OpenFile(payloadPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 			if err != nil {
 				_ = encryptedStream.Close()
 				return nil, checkpoint, err
@@ -232,7 +256,7 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 			closeErr := out.Close()
 			streamClose := encryptedStream.Close()
 			if readErr != nil || syncErr != nil || closeErr != nil || streamClose != nil {
-				_ = os.Remove(staging)
+				_ = os.Remove(payloadPath)
 				return nil, checkpoint, firstErr(readErr, syncErr, closeErr, streamClose)
 			}
 			checkpoint = putCheckpointString(checkpoint, "payloadExtracted", "true")
@@ -246,6 +270,7 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 		// they are first materialized into a tenant-scoped image using the target
 		// identity the restore will publish.
 		logicalExport := manifest.ArtifactKind == core.ArtifactKindSQLiteLogicalExport
+		imageSourcePath := payloadPath
 		if logicalExport {
 			logicalSchemaUnitID := options.SchemaUnitID
 			if logicalSchemaUnitID == "" {
@@ -267,9 +292,34 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 				SchemaUnitID: logicalSchemaUnitID, TargetSchemaVersion: 1, AppliedSchemaVersion: &applied,
 				MinimumToleratedSchemaVersion: 0, State: "current", UpdatedAtUnixMillis: nowMS,
 			}
-			if err := sqlite.MaterializeLogicalExportBundle(opCtx, staging, s.Manager.Config(), logicalIdentity, logicalSchemaState); err != nil {
-				return nil, checkpoint, err
+			materializedPath := staging + ".materialized.db"
+			if checkpointString(checkpoint, "logicalMaterialized") == "true" {
+				if _, statErr := os.Lstat(materializedPath); statErr != nil {
+					checkpoint = putCheckpointString(checkpoint, "logicalMaterialized", "false")
+				}
 			}
+			if checkpointString(checkpoint, "logicalMaterialized") != "true" {
+				_ = os.Remove(materializedPath)
+				_ = os.Remove(materializedPath + "-wal")
+				_ = os.Remove(materializedPath + "-shm")
+				if err := sqlite.MaterializeLogicalExportBundleToPath(opCtx, payloadPath, materializedPath, s.Manager.Config(), logicalIdentity, logicalSchemaState); err != nil {
+					return nil, checkpoint, err
+				}
+				checkpoint = putCheckpointString(checkpoint, "logicalMaterialized", "true")
+				if err := s.updateLifecycleCheckpoint(opCtx, operation.OperationId, checkpoint); err != nil {
+					return nil, checkpoint, err
+				}
+			}
+			imageSourcePath = materializedPath
+		}
+		// Identity rewrite is destructive. Always restart it from the immutable
+		// extracted/materialized stage so a crash in the rewrite window cannot make
+		// the operation unrecoverable.
+		_ = os.Remove(staging)
+		_ = os.Remove(staging + "-wal")
+		_ = os.Remove(staging + "-shm")
+		if err := copyFileAtomicallyStaging(imageSourcePath, staging); err != nil {
+			return nil, checkpoint, err
 		}
 		sourceIdentity, schemaState, err := sqlite.ReadMetadataFile(opCtx, staging, s.Manager.Config())
 		if err != nil {
@@ -444,12 +494,27 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 			updatedPlacement, placementErr := s.Store.CompareAndSwapPlacement(opCtx, newDatabaseID, placement.RecordVersion, core.Transition{
 				TargetState: string(core.PlacementActive), Evidence: map[string]any{"ownerEpoch": ownerEpoch, "dataReadiness": string(core.DataReadinessLocalReady)},
 			})
-			if placementErr == nil {
-				placement = updatedPlacement
-				ownerEpoch = placement.OwnerEpoch
+			if placementErr != nil {
+				return nil, checkpoint, placementErr
 			}
+			placement = updatedPlacement
+			ownerEpoch = placement.OwnerEpoch
 		}
 		if err := s.reconcileRestoredSchemaBeforeActivation(opCtx, newDatabaseID, shardID, targetIdentity, ownerEpoch, schemaUnitID, schemaState, options); err != nil {
+			return nil, checkpoint, err
+		}
+		if checkpointString(checkpoint, "schemaReconciled") != "true" {
+			checkpoint = putCheckpointString(checkpoint, "schemaReconciled", "true")
+			if err := s.updateLifecycleCheckpoint(opCtx, operation.OperationId, checkpoint); err != nil {
+				return nil, checkpoint, err
+			}
+		}
+		if manifest.TenantKey != nil {
+			if err := s.checkErasureSuppression(opCtx, *manifest.TenantKey); err != nil {
+				return nil, checkpoint, err
+			}
+		}
+		if err := s.checkErasureSuppression(opCtx, tenant.TenantKey); err != nil {
 			return nil, checkpoint, err
 		}
 		latest, err := s.Store.GetTenantByKey(opCtx, tenant.TenantKey)
@@ -538,11 +603,11 @@ func (s *Standalone) reconcileRestoredSchemaBeforeActivation(ctx context.Context
 	if currentSchema.AppliedSchemaVersion != nil {
 		applied = *currentSchema.AppliedSchemaVersion
 	}
-	compatible := target == 0 && minimum == 0
-	if !compatible {
-		compatible = applied >= minimum && applied <= target
-	}
 	needsReconcile := options.DesiredSchemaSQL != "" && (applied != target || currentSchema.SchemaFingerprint == nil)
+	if target == 0 && minimum == 0 && !needsReconcile {
+		return core.NewError(core.ErrorCodeMigrationFailed, "controlplane.restore.schema", "restored schema has no declared compatibility window", false)
+	}
+	compatible := target != 0 && applied >= minimum && applied <= target
 	if !compatible && !needsReconcile {
 		return core.NewError(core.ErrorCodeMigrationFailed, "controlplane.restore.schema", "restored schema is outside the declared compatibility window", false)
 	}
@@ -591,6 +656,30 @@ func (s *Standalone) reconcileRestoredSchemaBeforeActivation(ctx context.Context
 	}
 	_, err = s.Store.CompareAndSwapSchemaUnit(ctx, schemaUnitID, unit.RecordVersion, core.Transition{TargetState: string(core.SchemaUnitCurrent), Evidence: evidence})
 	return err
+}
+
+func copyFileAtomicallyStaging(sourcePath, targetPath string) error {
+	in, err := os.Open(sourcePath)
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(targetPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		_ = in.Close()
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	syncErr := error(nil)
+	if copyErr == nil {
+		syncErr = out.Sync()
+	}
+	closeOutErr := out.Close()
+	closeInErr := in.Close()
+	if copyErr != nil || syncErr != nil || closeOutErr != nil || closeInErr != nil {
+		_ = os.Remove(targetPath)
+		return firstErr(copyErr, syncErr, closeOutErr, closeInErr)
+	}
+	return nil
 }
 
 func sqlitePathForValidation(storageRoot string, shardID uint32, databaseID core.DatabaseId) string {

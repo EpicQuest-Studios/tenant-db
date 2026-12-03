@@ -160,3 +160,56 @@ func TestPhase2SameOwnerRestoreFromBackupArtifact(t *testing.T) {
 	}
 	defer db.Close()
 }
+
+func TestPhase2DownloadGrantCompletesOnlyAfterAuthenticatedEOF(t *testing.T) {
+	ctx := context.Background()
+	standalone, err := OpenStandalone(ctx, StandaloneConfig{StorageRoot: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer standalone.Close(context.Background())
+	provisioned := provisionPhase2Tenant(t, standalone, "tenant-download-eof")
+	exported, err := standalone.ExportTenant(ctx, provisioned.Tenant.TenantKey, ExportOptions{Compression: core.ArtifactCompressionNone}, "export-download-eof")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, err := standalone.CreateDownloadGrant(ctx, exported.Artifact.ArtifactId, DownloadGrantOptions{RequesterRef: "tester", MaxDownloads: 1}, "grant-download-eof")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, stream, err := standalone.OpenArtifactDownload(ctx, grant.GrantId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 7)
+	if _, err := stream.Read(buf); err != nil && err != io.EOF {
+		t.Fatal(err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	partial, err := standalone.Store.GetDownloadGrant(ctx, grant.GrantId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if partial.DownloadCount != 0 || partial.State != core.DownloadGrantActive {
+		t.Fatalf("abandoned partial download consumed grant: %+v", partial)
+	}
+	_, stream, err = standalone.OpenArtifactDownload(ctx, grant.GrantId)
+	if err != nil {
+		t.Fatalf("active grant reopen after partial close: %v", err)
+	}
+	if _, err := io.Copy(io.Discard, stream); err != nil {
+		t.Fatalf("authenticated download EOF: %v", err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	completed, err := standalone.Store.GetDownloadGrant(ctx, grant.GrantId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if completed.DownloadCount != 1 || completed.State != core.DownloadGrantExhausted {
+		t.Fatalf("successful download did not complete exactly once: %+v", completed)
+	}
+}

@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 )
 
@@ -28,6 +30,110 @@ type localKeyState struct {
 	state    KeyState
 }
 
+var tdkw1Magic = []byte("TDKW1")
+
+func validWrapKeyID(keyID string) bool {
+	if keyID == "" || len(keyID) > 160 || strings.Contains(keyID, "..") {
+		return false
+	}
+	for _, r := range keyID {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '/' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validateWrapKeyID(keyID string) error {
+	if !validWrapKeyID(keyID) {
+		return NewError(ErrorCodeArtifactAccessDenied, "keyprovider.keyid", "keyId is not a safe opaque key-custody reference", false)
+	}
+	return nil
+}
+
+func wrappingKey(masterKey []byte, keyID string) []byte {
+	h := hmac.New(sha256.New, masterKey)
+	_, _ = h.Write([]byte("tenant-db-key-wrap-v1\x00"))
+	_, _ = h.Write([]byte(keyID))
+	return h.Sum(nil)
+}
+
+func validateDataKeyLength(plaintextDataKey []byte) error {
+	if len(plaintextDataKey) != 32 {
+		return NewError(ErrorCodeArtifactFormatUnsupported, "keyprovider.wrap", "AES-256-GCM data keys must be exactly 32 bytes", false)
+	}
+	return nil
+}
+
+func encodeTDKW1(nonce, ciphertext, tag []byte) []byte {
+	out := make([]byte, 0, len(tdkw1Magic)+len(nonce)+len(ciphertext)+len(tag))
+	out = append(out, tdkw1Magic...)
+	out = append(out, nonce...)
+	out = append(out, ciphertext...)
+	out = append(out, tag...)
+	return out
+}
+
+func decodeTDKW1(wrapped []byte) (nonce, ciphertext, tag []byte, err error) {
+	if len(wrapped) != len(tdkw1Magic)+12+32+16 {
+		return nil, nil, nil, NewError(ErrorCodeArtifactCorrupt, "keyprovider.unwrap", "wrapped data key is malformed", false)
+	}
+	for i, b := range tdkw1Magic {
+		if wrapped[i] != b {
+			return nil, nil, nil, NewError(ErrorCodeArtifactCorrupt, "keyprovider.unwrap", "wrapped data key is malformed", false)
+		}
+	}
+	nonce = wrapped[len(tdkw1Magic) : len(tdkw1Magic)+12]
+	ciphertext = wrapped[len(tdkw1Magic)+12 : len(wrapped)-16]
+	tag = wrapped[len(wrapped)-16:]
+	return nonce, ciphertext, tag, nil
+}
+
+func sealTDKW1(masterKey []byte, keyID string, plaintextDataKey, nonce []byte) ([]byte, error) {
+	key := wrappingKey(masterKey, keyID)
+	defer clearBytes(key)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	sealed := aead.Seal(nil, nonce, plaintextDataKey, []byte(keyID))
+	ciphertext := sealed[:len(sealed)-aead.Overhead()]
+	tag := sealed[len(sealed)-aead.Overhead():]
+	return encodeTDKW1(nonce, ciphertext, tag), nil
+}
+
+func openTDKW1(masterKey []byte, keyID string, wrappedDataKey []byte, op string) ([]byte, error) {
+	nonce, ciphertext, tag, err := decodeTDKW1(wrappedDataKey)
+	if err != nil {
+		return nil, err
+	}
+	key := wrappingKey(masterKey, keyID)
+	defer clearBytes(key)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	combined := append(append([]byte(nil), ciphertext...), tag...)
+	plaintext, err := aead.Open(nil, nonce, combined, []byte(keyID))
+	if err != nil {
+		return nil, NewError(ErrorCodeArtifactCorrupt, op, "wrapped data key authentication failed", false)
+	}
+	if len(plaintext) != 32 {
+		clearBytes(plaintext)
+		return nil, NewError(ErrorCodeArtifactCorrupt, op, "unwrapped data key length is invalid", false)
+	}
+	return plaintext, nil
+}
+
 // NewLocalKeyProvider constructs a provider from independent 32-byte
 // key-encryption keys. The input slices are copied; callers remain responsible
 // for zeroing their own key material when appropriate.
@@ -37,8 +143,8 @@ func NewLocalKeyProvider(keys map[string][]byte) (*LocalKeyProvider, error) {
 	}
 	provider := &LocalKeyProvider{keys: make(map[string]*localKeyState, len(keys))}
 	for keyID, material := range keys {
-		if keyID == "" {
-			return nil, fmt.Errorf("key id must not be empty")
+		if !validWrapKeyID(keyID) {
+			return nil, fmt.Errorf("key id is not a safe opaque key-custody reference")
 		}
 		if len(material) != 32 {
 			return nil, fmt.Errorf("local key-encryption key must be 32 bytes")
@@ -91,60 +197,32 @@ func (p *LocalKeyProvider) keyForUnwrap(ctx context.Context, keyID string) ([]by
 	return append([]byte(nil), entry.material...), nil
 }
 
-// WrapDataKey encrypts plaintextDataKey as nonce || ciphertext || tag. The
-// plaintext input is copied before use and the temporary key-encryption-key copy
-// is zeroed before return.
+// WrapDataKey encrypts plaintextDataKey into TDKW1 with a fresh random nonce.
+// The temporary key-encryption-key copy is zeroed before return.
 func (p *LocalKeyProvider) WrapDataKey(ctx context.Context, keyID string, plaintextDataKey []byte) ([]byte, error) {
-	if len(plaintextDataKey) == 0 {
-		return nil, NewError(ErrorCodeArtifactFormatUnsupported, "keyprovider.wrap", "plaintext data key must not be empty", false)
+	if err := validateDataKeyLength(plaintextDataKey); err != nil {
+		return nil, err
 	}
-	kek, err := p.keyForWrap(ctx, keyID)
+	master, err := p.keyForWrap(ctx, keyID)
 	if err != nil {
 		return nil, err
 	}
-	defer clearBytes(kek)
-	block, err := aes.NewCipher(kek)
-	if err != nil {
-		return nil, err
-	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	nonce := make([]byte, aead.NonceSize())
+	defer clearBytes(master)
+	nonce := make([]byte, 12)
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
-	sealed := aead.Seal(nil, nonce, plaintextDataKey, []byte(keyID))
-	out := append(nonce, sealed...)
-	return out, nil
+	return sealTDKW1(master, keyID, plaintextDataKey, nonce)
 }
 
-// UnwrapDataKey reverses the local nonce-prefixed AES-GCM wrapping format.
+// UnwrapDataKey authenticates and opens the cross-language TDKW1 envelope.
 func (p *LocalKeyProvider) UnwrapDataKey(ctx context.Context, keyID string, wrappedDataKey []byte) ([]byte, error) {
-	kek, err := p.keyForUnwrap(ctx, keyID)
+	master, err := p.keyForUnwrap(ctx, keyID)
 	if err != nil {
 		return nil, err
 	}
-	defer clearBytes(kek)
-	block, err := aes.NewCipher(kek)
-	if err != nil {
-		return nil, err
-	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	if len(wrappedDataKey) < aead.NonceSize()+aead.Overhead()+1 {
-		return nil, NewError(ErrorCodeArtifactCorrupt, "keyprovider.unwrap", "wrapped data key is truncated", false)
-	}
-	nonce := wrappedDataKey[:aead.NonceSize()]
-	ciphertext := wrappedDataKey[aead.NonceSize():]
-	plaintext, err := aead.Open(nil, nonce, ciphertext, []byte(keyID))
-	if err != nil {
-		return nil, NewError(ErrorCodeArtifactCorrupt, "keyprovider.unwrap", "wrapped data key authentication failed", false)
-	}
-	return plaintext, nil
+	defer clearBytes(master)
+	return openTDKW1(master, keyID, wrappedDataKey, "keyprovider.unwrap")
 }
 
 func (p *LocalKeyProvider) GetKeyState(ctx context.Context, keyID string) (KeyState, error) {
@@ -188,8 +266,8 @@ func (p *LocalKeyProvider) DestroyKey(ctx context.Context, keyID string, evidenc
 }
 
 // DeterministicKeyProvider is a conformance/fixture KeyProvider. It derives a
-// distinct 32-bit-strength-independent 256-bit KEK from SHA-256(seed, keyID)
-// and uses a nonce derived from the plaintext data key so identical fixture
+// distinct 256-bit KEK with the same HMAC key-ID derivation as the local provider
+// and uses an HMAC nonce derived from the plaintext data key so identical fixture
 // inputs produce identical wrapped bytes. Production callers must use random
 // wrapping (for example LocalKeyProvider) or an external KMS adapter.
 type DeterministicKeyProvider struct {
@@ -199,21 +277,17 @@ type DeterministicKeyProvider struct {
 }
 
 func NewDeterministicKeyProvider(seed []byte) (*DeterministicKeyProvider, error) {
-	if len(seed) < 16 {
-		return nil, fmt.Errorf("deterministic key provider seed must contain at least 16 bytes")
+	if len(seed) != 32 {
+		return nil, fmt.Errorf("deterministic key provider seed must be exactly 32 bytes")
 	}
 	return &DeterministicKeyProvider{seed: append([]byte(nil), seed...), destroy: make(map[string]bool)}, nil
 }
 
 func (p *DeterministicKeyProvider) derived(keyID string) ([]byte, error) {
-	if p == nil || len(p.seed) == 0 || keyID == "" {
+	if p == nil || len(p.seed) == 0 || !validWrapKeyID(keyID) {
 		return nil, errors.New("deterministic key provider is not configured")
 	}
-	h := sha256.New()
-	_, _ = h.Write(p.seed)
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(keyID))
-	return h.Sum(nil), nil
+	return wrappingKey(p.seed, keyID), nil
 }
 
 func (p *DeterministicKeyProvider) checkLive(ctx context.Context, keyID, op string) error {
@@ -234,19 +308,19 @@ func (p *DeterministicKeyProvider) WrapDataKey(ctx context.Context, keyID string
 	if err := p.checkLive(ctx, keyID, op); err != nil {
 		return nil, err
 	}
-	if len(plaintextDataKey) == 0 {
-		return nil, NewError(ErrorCodeArtifactFormatUnsupported, op, "plaintext data key must not be empty", false)
+	if err := validateDataKeyLength(plaintextDataKey); err != nil {
+		return nil, err
 	}
 	kek, err := p.derived(keyID)
 	if err != nil {
 		return nil, err
 	}
 	defer clearBytes(kek)
-	nonceInput := sha256.New()
-	_, _ = nonceInput.Write(kek)
-	_, _ = nonceInput.Write([]byte{1})
-	_, _ = nonceInput.Write(plaintextDataKey)
-	nonceDigest := nonceInput.Sum(nil)
+	nonceDigest := hmac.New(sha256.New, kek)
+	_, _ = nonceDigest.Write(plaintextDataKey)
+	nonce := nonceDigest.Sum(nil)[:12]
+	// p.derived already applies the cross-language per-key HMAC. sealTDKW1 expects
+	// the master key, so perform the AEAD directly with the derived wrapping key.
 	block, err := aes.NewCipher(kek)
 	if err != nil {
 		return nil, err
@@ -255,8 +329,8 @@ func (p *DeterministicKeyProvider) WrapDataKey(ctx context.Context, keyID string
 	if err != nil {
 		return nil, err
 	}
-	sealed := aead.Seal(nil, nonceDigest[:aead.NonceSize()], plaintextDataKey, []byte(keyID))
-	return append(nonceDigest[:aead.NonceSize()], sealed...), nil
+	sealed := aead.Seal(nil, nonce, plaintextDataKey, []byte(keyID))
+	return encodeTDKW1(nonce, sealed[:len(sealed)-aead.Overhead()], sealed[len(sealed)-aead.Overhead():]), nil
 }
 
 func (p *DeterministicKeyProvider) UnwrapDataKey(ctx context.Context, keyID string, wrappedDataKey []byte) ([]byte, error) {
@@ -269,6 +343,10 @@ func (p *DeterministicKeyProvider) UnwrapDataKey(ctx context.Context, keyID stri
 		return nil, err
 	}
 	defer clearBytes(kek)
+	nonce, ciphertext, tag, err := decodeTDKW1(wrappedDataKey)
+	if err != nil {
+		return nil, err
+	}
 	block, err := aes.NewCipher(kek)
 	if err != nil {
 		return nil, err
@@ -277,12 +355,14 @@ func (p *DeterministicKeyProvider) UnwrapDataKey(ctx context.Context, keyID stri
 	if err != nil {
 		return nil, err
 	}
-	if len(wrappedDataKey) < aead.NonceSize()+aead.Overhead()+1 {
-		return nil, NewError(ErrorCodeArtifactCorrupt, op, "wrapped data key is truncated", false)
-	}
-	plaintext, err := aead.Open(nil, wrappedDataKey[:aead.NonceSize()], wrappedDataKey[aead.NonceSize():], []byte(keyID))
+	combined := append(append([]byte(nil), ciphertext...), tag...)
+	plaintext, err := aead.Open(nil, nonce, combined, []byte(keyID))
 	if err != nil {
 		return nil, NewError(ErrorCodeArtifactCorrupt, op, "wrapped data key authentication failed", false)
+	}
+	if len(plaintext) != 32 {
+		clearBytes(plaintext)
+		return nil, NewError(ErrorCodeArtifactCorrupt, op, "unwrapped data key length is invalid", false)
 	}
 	return plaintext, nil
 }

@@ -66,13 +66,24 @@ func (s *Standalone) publishPayloadArtifact(ctx context.Context, base core.Tenan
 		return nil, nil, err
 	}
 	var manifest *core.TenantArtifactManifest
-	if existingHeader, existingStream, getErr := s.Artifacts.GetArtifact(ctx, locator); getErr == nil {
+	catalogEvidence := false
+	if cataloged, catalogErr := s.Store.GetArtifactRecord(ctx, base.ArtifactId); catalogErr == nil {
+		catalogEvidence = cataloged.StoredByteLength > 0 && cataloged.StoredSha256 != ""
+	}
+	if existingHeader, existingStream, getErr := s.Artifacts.GetArtifact(ctx, locator); getErr == nil && catalogEvidence {
 		_ = existingStream.Close()
 		copy := *existingHeader
+		if cataloged, catalogErr := s.Store.GetArtifactRecord(ctx, base.ArtifactId); catalogErr == nil {
+			copy.StoredByteLength = cataloged.StoredByteLength
+			copy.StoredSha256 = cataloged.StoredSha256
+		}
 		manifest = &copy
-	} else if !core.IsCode(getErr, core.ErrorCodeArtifactNotFound) {
+	} else if getErr != nil && !core.IsCode(getErr, core.ErrorCodeArtifactNotFound) {
 		return nil, nil, getErr
 	} else {
+		if getErr == nil {
+			_ = existingStream.Close()
+		}
 		if encrypt && s.Keys == nil {
 			return nil, nil, core.NewError(core.ErrorCodeArtifactAccessDenied, op, "artifact encryption requested but no key provider is configured", false)
 		}
@@ -135,7 +146,8 @@ func (s *Standalone) publishPayloadArtifact(ctx context.Context, base core.Tenan
 	record := core.ArtifactRecord{
 		ArtifactId: manifest.ArtifactId, TenantKey: manifest.TenantKey, DatabaseId: manifest.DatabaseId,
 		Purpose: manifest.Purpose, State: core.ArtifactStateAvailable, Locator: locator,
-		ManifestSha256: manifestSha, RetentionClass: retentionClass, CreatedAt: manifest.CreatedAt,
+		ManifestSha256: manifestSha, StoredByteLength: manifest.StoredByteLength, StoredSha256: manifest.StoredSha256,
+		RetentionClass: retentionClass, CreatedAt: manifest.CreatedAt,
 		ValidatedAt: &now, RecordVersion: 1,
 	}
 	cataloged, err := s.Store.PutArtifactRecord(ctx, record)

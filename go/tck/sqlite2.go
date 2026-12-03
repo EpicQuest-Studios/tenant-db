@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -355,6 +356,10 @@ func executeSqlite2Operation(ctx context.Context, operation map[string]any, c *s
 		}
 		_, stream, err := c.standalone.OpenArtifactDownload(ctx, grant.GrantId)
 		if err != nil {
+			return nil, err
+		}
+		if _, err := io.Copy(io.Discard, stream); err != nil {
+			_ = stream.Close()
 			return nil, err
 		}
 		if err := stream.Close(); err != nil {

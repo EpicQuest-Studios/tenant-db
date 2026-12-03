@@ -32,31 +32,53 @@ func initialCopyPropagation(now time.Time) core.JSONObject {
 		string(core.CopyClassPrimary):            propagationEntry(core.CopyPropagationPending, "", now),
 		string(core.CopyClassQuarantine):         propagationEntry(core.CopyPropagationPending, "", now),
 		string(core.CopyClassTransferArtifact):   propagationEntry(core.CopyPropagationPending, "", now),
+		string(core.CopyClassBackupArtifact):     propagationEntry(core.CopyPropagationPending, "", now),
+		string(core.CopyClassArchiveArtifact):    propagationEntry(core.CopyPropagationPending, "", now),
+		string(core.CopyClassExportArtifact):     propagationEntry(core.CopyPropagationPending, "", now),
+		string(core.CopyClassDownloadCache):      propagationEntry(core.CopyPropagationNotApplicable, "standalone-no-download-cache", now),
 		string(core.CopyClassReplica):            propagationEntry(core.CopyPropagationNotApplicable, "standalone-no-replicas", now),
-		string(core.CopyClassControlPlaneBackup): propagationEntry(core.CopyPropagationNotApplicable, "embedded-registry-not-erased", now),
+		string(core.CopyClassObjectVersion):      propagationEntry(core.CopyPropagationNotApplicable, "localfs-no-object-versions", now),
+		string(core.CopyClassControlPlane):       propagationEntry(core.CopyPropagationNotApplicable, "registry-minimized-no-tenant-rows", now),
+		string(core.CopyClassControlPlaneBackup): propagationEntry(core.CopyPropagationNotApplicable, "standalone-no-control-plane-backup", now),
 		string(core.CopyClassLogTrace):           propagationEntry(core.CopyPropagationNotApplicable, "redacted-observability", now),
 		string(core.CopyClassDeliveredCopy):      propagationEntry(core.CopyPropagationNotApplicable, "application-delivery-duty", now),
 	}
 }
 
-func completeCopyPropagation(input core.JSONObject, now time.Time) core.JSONObject {
+func copyPropagationEntryCopy(value any, now time.Time) map[string]any {
+	entry, _ := value.(map[string]any)
+	if entry == nil {
+		if object, ok := value.(core.JSONObject); ok {
+			entry = map[string]any(object)
+		}
+	}
+	copyEntry := make(map[string]any, len(entry)+1)
+	for key, item := range entry {
+		copyEntry[key] = item
+	}
+	copyEntry["updatedAt"] = canonicalTimestamp(now)
+	return copyEntry
+}
+
+// finalCopyPropagation records only work this implementation actually proved.
+// In particular, shared-file QUERY primary storage is never marked bit-erased:
+// freelist/WAL/shared-file remnants can remain after inventory row deletion.
+func finalCopyPropagation(input core.JSONObject, isolation core.IsolationMode, now time.Time) core.JSONObject {
 	out := make(core.JSONObject, len(input))
 	for class, value := range input {
-		entry, _ := value.(map[string]any)
-		if entry == nil {
-			if object, ok := value.(core.JSONObject); ok {
-				entry = map[string]any(object)
+		entry := copyPropagationEntryCopy(value, now)
+		switch core.CopyClass(class) {
+		case core.CopyClassPrimary:
+			if isolation == core.IsolationSQLiteQuery {
+				entry["state"] = string(core.CopyPropagationBlocked)
+				entry["evidenceRef"] = "shared-file-freelist-wal-may-retain-copies"
+			} else {
+				entry["state"] = string(core.CopyPropagationCompleted)
 			}
+		case core.CopyClassQuarantine, core.CopyClassTransferArtifact, core.CopyClassBackupArtifact, core.CopyClassArchiveArtifact, core.CopyClassExportArtifact:
+			entry["state"] = string(core.CopyPropagationCompleted)
 		}
-		copyEntry := make(map[string]any, len(entry)+1)
-		for key, item := range entry {
-			copyEntry[key] = item
-		}
-		if copyEntry["state"] == string(core.CopyPropagationPending) || copyEntry["state"] == string(core.CopyPropagationInProgress) {
-			copyEntry["state"] = string(core.CopyPropagationCompleted)
-		}
-		copyEntry["updatedAt"] = canonicalTimestamp(now)
-		out[class] = copyEntry
+		out[class] = entry
 	}
 	return out
 }
@@ -112,42 +134,60 @@ func (s *Standalone) PurgeTenantArtifacts(ctx context.Context, tenantKey core.Te
 }
 
 func (s *Standalone) purgeTenantArtifacts(ctx context.Context, tenantKey core.TenantKey, evidence map[string]any) error {
-	page, err := s.Store.ListArtifacts(ctx, core.ArtifactFilter{TenantKey: &tenantKey}, core.PageRequest{})
-	if err != nil {
-		return err
-	}
-	for _, artifact := range page.Items {
-		if artifact.State == core.ArtifactStatePurged {
-			continue
-		}
-		if artifact.LegalHoldId != nil {
-			return core.NewError(core.ErrorCodeLegalHoldActive, "controlplane.artifact.purge", "artifact purge is blocked by legal hold", false)
-		}
-		receipt, err := s.Artifacts.DeleteArtifact(ctx, artifact.Locator, core.ArtifactDeletionRequest{Reason: "tenant-erasure-propagation", Evidence: evidence})
+	cursor := ""
+	for {
+		page, err := s.Store.ListArtifacts(ctx, core.ArtifactFilter{TenantKey: &tenantKey}, core.PageRequest{Cursor: cursor})
 		if err != nil {
 			return err
 		}
-		if receipt != nil && receipt.Blocked {
-			return core.NewError(core.ErrorCodeLegalHoldActive, "controlplane.artifact.purge", "artifact deletion was blocked", false)
-		}
-		now := time.Now().UTC().Truncate(time.Millisecond)
-		if _, err := s.Store.CompareAndSwapArtifact(ctx, artifact.ArtifactId, artifact.RecordVersion, core.Transition{TargetState: string(core.ArtifactStatePurged), Evidence: map[string]any{"purgedAt": canonicalTimestamp(now)}}); err != nil {
-			reloaded, loadErr := s.Store.GetArtifactRecord(ctx, artifact.ArtifactId)
-			if loadErr != nil || reloaded.State != core.ArtifactStatePurged {
+		for _, artifact := range page.Items {
+			if artifact.State == core.ArtifactStatePurged {
+				continue
+			}
+			if artifact.LegalHoldId != nil {
+				return core.NewError(core.ErrorCodeLegalHoldActive, "controlplane.artifact.purge", "artifact purge is blocked by legal hold", false)
+			}
+			receipt, err := s.Artifacts.DeleteArtifact(ctx, artifact.Locator, core.ArtifactDeletionRequest{Reason: "tenant-erasure-propagation", Evidence: evidence})
+			if err != nil {
 				return err
 			}
-		}
-		grants, err := s.Store.ListDownloadGrants(ctx, core.DownloadGrantFilter{TenantKey: &tenantKey, ExportId: &artifact.ArtifactId}, core.PageRequest{})
-		if err != nil {
-			return err
-		}
-		for _, grant := range grants.Items {
-			if grant.State != core.DownloadGrantPurged {
-				_, _ = s.Store.CompareAndSwapDownloadGrant(ctx, grant.GrantId, grant.RecordVersion, core.Transition{TargetState: string(core.DownloadGrantPurged)})
+			if receipt != nil && receipt.Blocked {
+				return core.NewError(core.ErrorCodeLegalHoldActive, "controlplane.artifact.purge", "artifact deletion was blocked", false)
+			}
+			now := time.Now().UTC().Truncate(time.Millisecond)
+			if _, err := s.Store.CompareAndSwapArtifact(ctx, artifact.ArtifactId, artifact.RecordVersion, core.Transition{TargetState: string(core.ArtifactStatePurged), Evidence: map[string]any{"purgedAt": canonicalTimestamp(now)}}); err != nil {
+				reloaded, loadErr := s.Store.GetArtifactRecord(ctx, artifact.ArtifactId)
+				if loadErr != nil || reloaded.State != core.ArtifactStatePurged {
+					return err
+				}
+			}
+			grantCursor := ""
+			for {
+				grants, err := s.Store.ListDownloadGrants(ctx, core.DownloadGrantFilter{TenantKey: &tenantKey, ExportId: &artifact.ArtifactId}, core.PageRequest{Cursor: grantCursor})
+				if err != nil {
+					return err
+				}
+				for _, grant := range grants.Items {
+					if grant.State != core.DownloadGrantPurged {
+						if _, err := s.Store.CompareAndSwapDownloadGrant(ctx, grant.GrantId, grant.RecordVersion, core.Transition{TargetState: string(core.DownloadGrantPurged)}); err != nil {
+							reloaded, loadErr := s.Store.GetDownloadGrant(ctx, grant.GrantId)
+							if loadErr != nil || reloaded.State != core.DownloadGrantPurged {
+								return err
+							}
+						}
+					}
+				}
+				if grants.NextCursor == "" {
+					break
+				}
+				grantCursor = grants.NextCursor
 			}
 		}
+		if page.NextCursor == "" {
+			return nil
+		}
+		cursor = page.NextCursor
 	}
-	return nil
 }
 
 func (s *Standalone) purgeQuarantineCopies(ctx context.Context, databaseID core.DatabaseId) error {
@@ -265,12 +305,18 @@ func (s *Standalone) RequestErasure(ctx context.Context, tenantKey core.TenantKe
 			return nil, checkpoint, err
 		}
 		deletedRows := int64(0)
-		if options.Scope == core.ErasureScopeTenant {
-			if current.State != core.TenantErasing && current.State != core.TenantErased {
-				current, err = s.Store.CompareAndSwapTenant(opCtx, tenantKey, current.RecordVersion, core.Transition{TargetState: string(core.TenantErasing)})
-				if err != nil {
-					return nil, checkpoint, err
-				}
+		priorState := checkpointString(checkpoint, "priorTenantState")
+		if priorState == "" {
+			priorState = string(current.State)
+			checkpoint = putCheckpointString(checkpoint, "priorTenantState", priorState)
+			if err := s.updateLifecycleCheckpoint(opCtx, operation.OperationId, checkpoint); err != nil {
+				return nil, checkpoint, err
+			}
+		}
+		if current.State != core.TenantErasing && current.State != core.TenantErased {
+			current, err = s.Store.CompareAndSwapTenant(opCtx, tenantKey, current.RecordVersion, core.Transition{TargetState: string(core.TenantErasing)})
+			if err != nil {
+				return nil, checkpoint, err
 			}
 		}
 		if current.Isolation == core.IsolationSQLiteDatabase {
@@ -280,6 +326,17 @@ func (s *Standalone) RequestErasure(ctx context.Context, tenantKey core.TenantKe
 			databaseID := *current.DatabaseId
 			shardID := *current.ShardId
 			if options.Scope == core.ErasureScopeDataSubject {
+				// Stop new tenant writes before any destructive row deletion. The
+				// tenant is already durably erasing; fence/evict the current handle
+				// generation before opening the controlled maintenance lane.
+				s.Manager.MarkFenced(databaseID)
+				_, initialClose, initialEvictErr := s.Manager.Evict(opCtx, databaseID, "data-subject-erasure-write-fence", time.Now().Add(30*time.Second))
+				if initialEvictErr != nil && !core.IsCode(initialEvictErr, core.ErrorCodeOwnerNotFound) && !core.IsCode(initialEvictErr, core.ErrorCodeDatabaseClosed) {
+					return nil, checkpoint, initialEvictErr
+				}
+				if initialClose.DatabaseID != "" && !initialClose.CloseVerified {
+					return nil, checkpoint, core.NewError(core.ErrorCodeDatabaseClosed, opName, "data-subject erasure initial close was not verified", false)
+				}
 				db, _, _, err := s.openMaintenanceDatabase(opCtx, current, sqlite.LeaseMaintenance)
 				if err != nil {
 					return nil, checkpoint, err
@@ -366,7 +423,7 @@ func (s *Standalone) RequestErasure(ctx context.Context, tenantKey core.TenantKe
 		if err := s.purgeTenantArtifacts(opCtx, tenantKey, map[string]any{"erasureId": string(erasureID)}); err != nil {
 			return nil, checkpoint, err
 		}
-		propagation := completeCopyPropagation(erasureRecord.CopyPropagation, time.Now().UTC())
+		propagation := finalCopyPropagation(erasureRecord.CopyPropagation, current.Isolation, time.Now().UTC())
 		evidenceHash, err := propagationEvidenceHash(propagation)
 		if err != nil {
 			return nil, checkpoint, err
@@ -395,6 +452,20 @@ func (s *Standalone) RequestErasure(ctx context.Context, tenantKey core.TenantKe
 					TargetState: string(core.TenantErased), Evidence: map[string]any{"tenantId": nil, "reason": "privacy-erasure"},
 				})
 				if err != nil {
+					return nil, checkpoint, err
+				}
+			}
+		} else {
+			latest, err := s.Store.GetTenantByKey(opCtx, tenantKey)
+			if err != nil {
+				return nil, checkpoint, err
+			}
+			restoreState := priorState
+			if restoreState == "" || restoreState == string(core.TenantErasing) || restoreState == string(core.TenantErased) {
+				restoreState = string(core.TenantActive)
+			}
+			if latest.State == core.TenantErasing {
+				if _, err := s.Store.CompareAndSwapTenant(opCtx, tenantKey, latest.RecordVersion, core.Transition{ExpectedState: string(core.TenantErasing), TargetState: restoreState}); err != nil {
 					return nil, checkpoint, err
 				}
 			}

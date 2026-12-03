@@ -2,12 +2,12 @@ package sqlite
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
-	"encoding/csv"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -15,6 +15,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -573,26 +574,226 @@ func DeleteRowsNotMatchingDataSubject(ctx context.Context, path string, cfg Conf
 	return deleted, fsyncDir(filepath.Dir(path))
 }
 
-func logicalCSVValue(value any) string {
+type logicalCSVField struct {
+	text   string
+	quoted bool
+}
+
+func quoteLogicalCSVText(value string) string {
+	return `"` + strings.ReplaceAll(value, `"`, `""`) + `"`
+}
+
+func writeLogicalCSVRecord(w io.Writer, fields []logicalCSVField) error {
+	for i, field := range fields {
+		if i != 0 {
+			if _, err := io.WriteString(w, ","); err != nil {
+				return err
+			}
+		}
+		text := field.text
+		if field.quoted {
+			text = quoteLogicalCSVText(text)
+		}
+		if _, err := io.WriteString(w, text); err != nil {
+			return err
+		}
+	}
+	_, err := io.WriteString(w, "\r\n")
+	return err
+}
+
+func logicalCSVHeader(columns []string) []logicalCSVField {
+	fields := make([]logicalCSVField, len(columns))
+	for i, column := range columns {
+		fields[i] = logicalCSVField{text: column, quoted: true}
+	}
+	return fields
+}
+
+// logicalCSVValue encodes exactly one SQLite storage class using the portable
+// tdbtar1 CSV lexical contract. SQL NULL is the bare NULL keyword, TEXT is
+// always quoted (including empty text and the text "NULL"), numbers are
+// unquoted numeric literals, and BLOBs are X'<lowercase-hex>'. REAL values
+// always retain a fraction or exponent marker so their storage class is not
+// confused with INTEGER.
+func logicalCSVValue(value any) (logicalCSVField, error) {
 	switch v := value.(type) {
 	case nil:
-		return ""
+		return logicalCSVField{text: "NULL"}, nil
 	case string:
-		return v
+		return logicalCSVField{text: v, quoted: true}, nil
 	case []byte:
-		return "\\x" + hex.EncodeToString(v)
+		return logicalCSVField{text: "X'" + hex.EncodeToString(v) + "'"}, nil
 	case int64:
-		return fmt.Sprintf("%d", v)
+		return logicalCSVField{text: strconv.FormatInt(v, 10)}, nil
 	case float64:
-		return fmt.Sprintf("%.17g", v)
-	case bool:
-		if v {
-			return "1"
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return logicalCSVField{}, fmt.Errorf("non-finite sqlite REAL values are not portable in logical CSV")
 		}
-		return "0"
+		text := strconv.FormatFloat(v, 'g', -1, 64)
+		if !strings.ContainsAny(text, ".eE") {
+			text += ".0"
+		}
+		return logicalCSVField{text: text}, nil
 	default:
-		return fmt.Sprintf("%v", v)
+		return logicalCSVField{}, fmt.Errorf("unsupported sqlite value runtime type %T", value)
 	}
+}
+
+type logicalCSVReader struct {
+	reader *bufio.Reader
+}
+
+func newLogicalCSVReader(r io.Reader) *logicalCSVReader {
+	return &logicalCSVReader{reader: bufio.NewReader(r)}
+}
+
+func (r *logicalCSVReader) finishField(fields []logicalCSVField, field *strings.Builder, quoted bool) []logicalCSVField {
+	return append(fields, logicalCSVField{text: field.String(), quoted: quoted})
+}
+
+func (r *logicalCSVReader) consumeLineEnd(first byte) error {
+	if first == '\n' {
+		return nil
+	}
+	next, err := r.reader.ReadByte()
+	if err != nil {
+		if err == io.EOF {
+			return fmt.Errorf(" carriage return at end of CSV record is not followed by line feed")
+		}
+		return err
+	}
+	if next != '\n' {
+		return fmt.Errorf("carriage return in CSV record is not followed by line feed")
+	}
+	return nil
+}
+
+// Read reads one RFC-4180 record while preserving whether each field was
+// quoted. That distinction is part of the logical-export type contract and is
+// deliberately not delegated to encoding/csv, which discards it.
+func (r *logicalCSVReader) Read() ([]logicalCSVField, error) {
+	fields := make([]logicalCSVField, 0, 8)
+	var field strings.Builder
+	quoted := false
+	inQuotes := false
+	afterQuote := false
+	fieldStarted := false
+	recordStarted := false
+	for {
+		c, err := r.reader.ReadByte()
+		if err != nil {
+			if err != io.EOF {
+				return nil, err
+			}
+			if inQuotes {
+				return nil, fmt.Errorf("quoted CSV field is unterminated")
+			}
+			if !recordStarted {
+				return nil, io.EOF
+			}
+			fields = r.finishField(fields, &field, quoted)
+			return fields, nil
+		}
+		recordStarted = true
+		if inQuotes {
+			if c != '"' {
+				field.WriteByte(c)
+				continue
+			}
+			next, err := r.reader.ReadByte()
+			if err != nil {
+				if err == io.EOF {
+					inQuotes = false
+					afterQuote = true
+					continue
+				}
+				return nil, err
+			}
+			if next == '"' {
+				field.WriteByte('"')
+				continue
+			}
+			_ = r.reader.UnreadByte()
+			inQuotes = false
+			afterQuote = true
+			continue
+		}
+		if afterQuote {
+			switch c {
+			case ',':
+				fields = r.finishField(fields, &field, quoted)
+				field.Reset()
+				quoted = false
+				afterQuote = false
+				fieldStarted = false
+				continue
+			case '\r', '\n':
+				if err := r.consumeLineEnd(c); err != nil {
+					return nil, err
+				}
+				fields = r.finishField(fields, &field, quoted)
+				return fields, nil
+			default:
+				return nil, fmt.Errorf("quoted CSV field is followed by non-delimiter data")
+			}
+		}
+		if c == ',' {
+			fields = r.finishField(fields, &field, quoted)
+			field.Reset()
+			quoted = false
+			fieldStarted = false
+			continue
+		}
+		if c == '\r' || c == '\n' {
+			if err := r.consumeLineEnd(c); err != nil {
+				return nil, err
+			}
+			fields = r.finishField(fields, &field, quoted)
+			return fields, nil
+		}
+		if c == '"' {
+			if fieldStarted {
+				return nil, fmt.Errorf("unquoted CSV field contains a bare quote")
+			}
+			quoted = true
+			inQuotes = true
+			fieldStarted = true
+			continue
+		}
+		fieldStarted = true
+		field.WriteByte(c)
+	}
+}
+
+var (
+	logicalCSVIntegerPattern = regexp.MustCompile(`^-?(?:0|[1-9][0-9]*)$`)
+	logicalCSVRealPattern    = regexp.MustCompile(`^-?(?:0|[1-9][0-9]*)(?:(?:\.[0-9]+)(?:[eE][+-]?[0-9]+)?|(?:[eE][+-]?[0-9]+))$`)
+	logicalCSVBlobPattern    = regexp.MustCompile(`^X'[0-9a-f]*'$`)
+)
+
+func decodeLogicalCSVValue(field logicalCSVField) (any, error) {
+	if field.quoted {
+		return field.text, nil
+	}
+	text := field.text
+	if text == "NULL" {
+		return nil, nil
+	}
+	if logicalCSVBlobPattern.MatchString(text) {
+		hexText := text[2 : len(text)-1]
+		if len(hexText)%2 != 0 {
+			return nil, fmt.Errorf("blob hex length is odd")
+		}
+		return hex.DecodeString(hexText)
+	}
+	if logicalCSVIntegerPattern.MatchString(text) {
+		return strconv.ParseInt(text, 10, 64)
+	}
+	if logicalCSVRealPattern.MatchString(text) {
+		return strconv.ParseFloat(text, 64)
+	}
+	return nil, fmt.Errorf("scalar is not an unambiguous logical CSV NULL/blob/integer/real literal")
 }
 
 // ExportTenantLogicalBundle creates the deterministic portable tdbtar1 logical
@@ -695,7 +896,7 @@ func (d *Database) ExportTenantLogicalBundle(ctx context.Context, targetPath str
 			if err != nil {
 				return err
 			}
-			csvWriter := csv.NewWriter(file)
+			buffered := bufio.NewWriter(file)
 			tableHash := sha256.New()
 			tableReport := LogicalExportTableReport{Table: inventoryTable.Table, TenantKeyColumn: inventoryTable.TenantKeyColumn, SchemaSQL: schemaSQL}
 			queryErr := tx.Query(ctx, selectSQL, args, func(rows *Rows) error {
@@ -703,7 +904,7 @@ func (d *Database) ExportTenantLogicalBundle(ctx context.Context, targetPath str
 				if err != nil {
 					return err
 				}
-				if err := csvWriter.Write(columns); err != nil {
+				if err := writeLogicalCSVRecord(buffered, logicalCSVHeader(columns)); err != nil {
 					return err
 				}
 				for rows.Next() {
@@ -715,20 +916,23 @@ func (d *Database) ExportTenantLogicalBundle(ctx context.Context, targetPath str
 					if err := rows.Scan(dest...); err != nil {
 						return err
 					}
-					record := make([]string, len(values))
+					record := make([]logicalCSVField, len(values))
 					for i, value := range values {
 						checksumValue(tableHash, value)
-						record[i] = logicalCSVValue(value)
+						field, err := logicalCSVValue(value)
+						if err != nil {
+							return err
+						}
+						record[i] = field
 					}
-					if err := csvWriter.Write(record); err != nil {
+					if err := writeLogicalCSVRecord(buffered, record); err != nil {
 						return err
 					}
 					tableReport.RowCount++
 				}
 				return nil
 			})
-			csvWriter.Flush()
-			writeErr := csvWriter.Error()
+			writeErr := buffered.Flush()
 			closeErr := file.Close()
 			if queryErr != nil {
 				_ = os.Remove(memberPath)
@@ -866,69 +1070,13 @@ type logicalBundleManifest struct {
 	} `json:"tables"`
 }
 
-func decodeLogicalCSVValue(text string, declaredType string) (any, error) {
-	upper := strings.ToUpper(declaredType)
-	switch {
-	case strings.Contains(upper, "INT"):
-		if text == "" {
-			return nil, nil
-		}
-		return strconv.ParseInt(text, 10, 64)
-	case strings.Contains(upper, "REAL") || strings.Contains(upper, "FLOA") || strings.Contains(upper, "DOUB"):
-		if text == "" {
-			return nil, nil
-		}
-		return strconv.ParseFloat(text, 64)
-	case strings.Contains(upper, "BLOB"):
-		if text == "" {
-			return nil, nil
-		}
-		if !strings.HasPrefix(text, "\\x") {
-			return nil, fmt.Errorf("blob value is not tdbtar1 hex lexical form")
-		}
-		return hex.DecodeString(text[2:])
-	case strings.Contains(upper, "BOOL"):
-		if text == "" {
-			return nil, nil
-		}
-		return text == "1" || strings.EqualFold(text, "true"), nil
-	default:
-		// CSV has no distinct empty-string/NULL lexical form in this profile.
-		// Text values round-trip as text; SQL NULL is represented only for
-		// numerically/blob-typed columns above.
-		return text, nil
-	}
-}
-
 // MaterializeLogicalExportBundle converts a validated tdbtar1 logical table
-// bundle produced by ExportTenantLogicalBundle into a tenant-scoped SQLite
-// database image at the same path. Import executes the manifest's portable
-// table schema and inserts rows through SQLite typed parameters; no SQL text
-// is interpolated. The resulting image carries tenant-db identity/schema
-// metadata and is checkpointed as a normal self-contained SQLite payload.
+// bundle into a tenant-scoped SQLite database image at the same path. The
+// input bundle is copied aside before replacement for compatibility with the
+// original single-path API. Crash-safe lifecycle callers use
+// MaterializeLogicalExportBundleToPath with separate immutable input and output
+// staging paths.
 func MaterializeLogicalExportBundle(ctx context.Context, targetPath string, cfg Config, identity IdentityMetadata, schemaState SchemaStateMetadata) error {
-	op := "sqlite.query.logical-export-import"
-	ctx = contextOrBackground(ctx)
-	if err := validateIdentityMetadata(identity); err != nil {
-		return err
-	}
-	if identity.Isolation != core.IsolationSQLiteDatabase || identity.TenantKey == nil {
-		return fmt.Errorf("logical import target identity must be tenant-scoped sqlite-database metadata")
-	}
-	validated, err := os.Open(targetPath)
-	if err != nil {
-		return err
-	}
-	_, validateErr := core.ValidateTDBTAR1(validated)
-	closeValidateErr := validated.Close()
-	if validateErr != nil {
-		return validateErr
-	}
-	if closeValidateErr != nil {
-		return closeValidateErr
-	}
-	// Keep the tar bytes while replacing targetPath with the materialized SQLite
-	// image. The temporary copy is operation-local and removed in all exits.
 	tarCopy := targetPath + ".tdbtar-import.tmp"
 	in, err := os.Open(targetPath)
 	if err != nil {
@@ -950,11 +1098,47 @@ func MaterializeLogicalExportBundle(ctx context.Context, targetPath string, cfg 
 		_ = os.Remove(tarCopy)
 		return firstNonNil(copyErr, syncErr, closeOutErr, closeInErr)
 	}
+	defer os.Remove(tarCopy)
 	if err := os.Remove(targetPath); err != nil {
-		_ = os.Remove(tarCopy)
 		return err
 	}
-	defer os.Remove(tarCopy)
+	return MaterializeLogicalExportBundleToPath(ctx, tarCopy, targetPath, cfg, identity, schemaState)
+}
+
+// MaterializeLogicalExportBundleToPath materializes bundlePath into the
+// separate, previously absent targetPath. Keeping the immutable extracted tar
+// and materialized SQLite image in distinct operation staging files makes every
+// destructive transformation restartable after a process crash. Import executes
+// the manifest's portable table schema and inserts rows through SQLite typed
+// parameters; no SQL text is interpolated. The resulting image carries tenant-db
+// identity/schema metadata and is checkpointed as a normal self-contained
+// SQLite payload.
+func MaterializeLogicalExportBundleToPath(ctx context.Context, bundlePath, targetPath string, cfg Config, identity IdentityMetadata, schemaState SchemaStateMetadata) error {
+	op := "sqlite.query.logical-export-import"
+	ctx = contextOrBackground(ctx)
+	if err := validateIdentityMetadata(identity); err != nil {
+		return err
+	}
+	if identity.Isolation != core.IsolationSQLiteDatabase || identity.TenantKey == nil {
+		return fmt.Errorf("logical import target identity must be tenant-scoped sqlite-database metadata")
+	}
+	validated, err := os.Open(bundlePath)
+	if err != nil {
+		return err
+	}
+	_, validateErr := core.ValidateTDBTAR1(validated)
+	closeValidateErr := validated.Close()
+	if validateErr != nil {
+		return validateErr
+	}
+	if closeValidateErr != nil {
+		return closeValidateErr
+	}
+	if _, err := os.Lstat(targetPath); err == nil {
+		return core.NewError(core.ErrorCodeRestoreFailed, op, "logical materialization target already exists", false)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
 
 	db, err := OpenInitializedFile(ctx, targetPath, cfg, identity, schemaState)
 	if err != nil {
@@ -982,7 +1166,7 @@ func MaterializeLogicalExportBundle(ctx context.Context, targetPath string, cfg 
 		}
 	}()
 
-	tarFile, err := os.Open(tarCopy)
+	tarFile, err := os.Open(bundlePath)
 	if err != nil {
 		_ = conn.Close()
 		return cleanupImage(err)
@@ -1055,12 +1239,21 @@ func MaterializeLogicalExportBundle(ctx context.Context, targetPath string, cfg 
 			return cleanupImage(err)
 		}
 
-		reader := csv.NewReader(tr)
-		columns, err := reader.Read()
+		reader := newLogicalCSVReader(tr)
+		headerRecord, err := reader.Read()
 		if err != nil {
 			_ = tarFile.Close()
 			_ = conn.Close()
 			return cleanupImage(core.NewError(core.ErrorCodeArtifactCorrupt, op, "logical bundle table CSV header is missing", false))
+		}
+		columns := make([]string, len(headerRecord))
+		for i, field := range headerRecord {
+			if !field.quoted {
+				_ = tarFile.Close()
+				_ = conn.Close()
+				return cleanupImage(core.NewError(core.ErrorCodeArtifactCorrupt, op, "logical bundle CSV header field is not quoted text", false))
+			}
+			columns[i] = field.text
 		}
 		quotedColumns := make([]string, len(columns))
 		placeholders := make([]string, len(columns))
@@ -1080,6 +1273,7 @@ func MaterializeLogicalExportBundle(ctx context.Context, targetPath string, cfg 
 		}
 		insertSQL := "INSERT INTO " + quotedTable + "(" + strings.Join(quotedColumns, ",") + ") VALUES(" + strings.Join(placeholders, ",") + ")"
 		var inserted int64
+		importHash := sha256.New()
 		for {
 			record, err := reader.Read()
 			if err == io.EOF {
@@ -1096,13 +1290,14 @@ func MaterializeLogicalExportBundle(ctx context.Context, targetPath string, cfg 
 				return cleanupImage(core.NewError(core.ErrorCodeArtifactCorrupt, op, "logical bundle CSV row width mismatch", false))
 			}
 			values := make([]any, len(record))
-			for i, text := range record {
-				values[i], err = decodeLogicalCSVValue(text, columnTypes[columns[i]])
+			for i, field := range record {
+				values[i], err = decodeLogicalCSVValue(field)
 				if err != nil {
 					_ = tarFile.Close()
 					_ = conn.Close()
 					return cleanupImage(core.NewError(core.ErrorCodeArtifactCorrupt, op, "logical bundle CSV scalar lexical form is invalid", false))
 				}
+				checksumValue(importHash, values[i])
 			}
 			if _, err := conn.ExecContext(ctx, insertSQL, values...); err != nil {
 				_ = tarFile.Close()
@@ -1116,6 +1311,11 @@ func MaterializeLogicalExportBundle(ctx context.Context, targetPath string, cfg 
 			_ = conn.Close()
 			return cleanupImage(core.NewError(core.ErrorCodeArtifactCorrupt, op, "logical bundle row-count evidence mismatch", false))
 		}
+		if hex.EncodeToString(importHash.Sum(nil)) != table.Sha256 {
+			_ = tarFile.Close()
+			_ = conn.Close()
+			return cleanupImage(core.NewError(core.ErrorCodeArtifactCorrupt, op, "logical bundle row checksum evidence mismatch", false))
+		}
 		insertedTotal += inserted
 	}
 	if _, err := tr.Next(); err != io.EOF {
@@ -1126,10 +1326,6 @@ func MaterializeLogicalExportBundle(ctx context.Context, targetPath string, cfg 
 	if err := tarFile.Close(); err != nil {
 		_ = conn.Close()
 		return cleanupImage(err)
-	}
-	if insertedTotal < 0 {
-		_ = conn.Close()
-		return cleanupImage(fmt.Errorf("invalid logical row count"))
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		_ = conn.Close()
