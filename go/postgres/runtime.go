@@ -564,6 +564,9 @@ func (r *Runtime) Transaction(ctx context.Context, ref TenantReference, options 
 		r.cluster.runtime.metrics.LifecycleGuardFailures.Add(1)
 		return err
 	}
+	if err := r.cluster.validateObservedConnectionBudget(ctx, r.cluster.runtime); err != nil {
+		return err
+	}
 	timeout := options.Timeout
 	if timeout == 0 || timeout > 30*time.Second {
 		timeout = 30 * time.Second

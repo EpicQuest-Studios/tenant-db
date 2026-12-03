@@ -32,6 +32,7 @@ type QueryRestoreOptions struct {
 	TargetTenantState core.TenantLifecycleState
 	Inventory         core.TenantDataInventory
 	TargetTenantID    core.TenantId
+	TargetTenantKey   core.TenantKey
 	KeyProvider       core.KeyProvider
 	DataKey           []byte
 	TempDir           string
@@ -440,6 +441,17 @@ func validateCopyBundleAgainstInventory(ctx context.Context, cp *ControlPlane, i
 	return plan, nil
 }
 
+func queryRestoreTargetKey(bundle copyBundleManifest, options QueryRestoreOptions) (core.TenantKey, error) {
+	targetKey := bundle.TenantKey
+	if options.TargetTenantKey != "" {
+		if err := options.TargetTenantKey.Validate(); err != nil {
+			return "", err
+		}
+		targetKey = options.TargetTenantKey
+	}
+	return targetKey, nil
+}
+
 func prevalidateQueryRestoreTarget(ctx context.Context, cp *ControlPlane, bundle copyBundleManifest, options QueryRestoreOptions) error {
 	op := "postgres.restore.lifecycle"
 	if options.Policy == RestoreImportAsNewTenant {
@@ -456,8 +468,12 @@ func prevalidateQueryRestoreTarget(ctx context.Context, cp *ControlPlane, bundle
 		}
 		return nil
 	}
+	targetKey, err := queryRestoreTargetKey(bundle, options)
+	if err != nil {
+		return err
+	}
 	var stateText string
-	err := cp.cluster.control.pool.QueryRow(ctx, `SELECT state FROM tenantdb_control.tenant_lifecycle WHERE tenant_key=$1::uuid`, string(bundle.TenantKey)).Scan(&stateText)
+	err = cp.cluster.control.pool.QueryRow(ctx, `SELECT state FROM tenantdb_control.tenant_lifecycle WHERE tenant_key=$1::uuid`, string(targetKey)).Scan(&stateText)
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			return core.NewError(core.ErrorCodeTenantNotFound, op, "target tenant lifecycle row does not exist", false)
@@ -628,7 +644,10 @@ func repairRestoredSequences(ctx context.Context, tx pgx.Tx, plan *restorePlan) 
 
 func publishRestoredRows(ctx context.Context, cp *ControlPlane, bundle copyBundleManifest, plan *restorePlan, staging string, options QueryRestoreOptions) (core.TenantKey, error) {
 	op := "postgres.restore.publish"
-	targetKey := bundle.TenantKey
+	targetKey, err := queryRestoreTargetKey(bundle, options)
+	if err != nil {
+		return "", err
+	}
 	tx, err := cp.cluster.control.pool.Begin(ctx)
 	if err != nil {
 		return "", classifyPGError(op, err)
@@ -643,7 +662,7 @@ func publishRestoredRows(ctx context.Context, cp *ControlPlane, bundle copyBundl
 		return "", classifyPGError(op, err)
 	}
 	if options.Policy != RestoreImportAsNewTenant {
-		lockKey, err := LifecycleAdvisoryLockKey(bundle.TenantKey)
+		lockKey, err := LifecycleAdvisoryLockKey(targetKey)
 		if err != nil {
 			return "", err
 		}
@@ -652,7 +671,7 @@ func publishRestoredRows(ctx context.Context, cp *ControlPlane, bundle copyBundl
 		}
 		var stateText string
 		var version int64
-		if err := tx.QueryRow(ctx, `SELECT state, record_version FROM tenantdb_control.tenant_lifecycle WHERE tenant_key=$1::uuid FOR UPDATE`, string(bundle.TenantKey)).Scan(&stateText, &version); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT state, record_version FROM tenantdb_control.tenant_lifecycle WHERE tenant_key=$1::uuid FOR UPDATE`, string(targetKey)).Scan(&stateText, &version); err != nil {
 			if err == pgx.ErrNoRows {
 				return "", core.NewError(core.ErrorCodeTenantNotFound, op, "target tenant lifecycle row does not exist", false)
 			}
@@ -661,16 +680,24 @@ func publishRestoredRows(ctx context.Context, cp *ControlPlane, bundle copyBundl
 		if !lifecycleTransitionAllowed(core.TenantLifecycleState(stateText), core.TenantRestoring) {
 			return "", lifecycleStateError(op, core.TenantLifecycleState(stateText))
 		}
-		tag, err := tx.Exec(ctx, `UPDATE tenantdb_control.tenant_lifecycle SET state='restoring',record_version=record_version+1,updated_at=now() WHERE tenant_key=$1::uuid AND record_version=$2`, string(bundle.TenantKey), version)
+		tag, err := tx.Exec(ctx, `UPDATE tenantdb_control.tenant_lifecycle SET state='restoring',record_version=record_version+1,updated_at=now() WHERE tenant_key=$1::uuid AND record_version=$2`, string(targetKey), version)
 		if err != nil {
 			return "", classifyPGError(op, err)
 		}
 		if tag.RowsAffected() != 1 {
 			return "", core.NewError(core.ErrorCodeLifecycleOperationConflict, op, "tenant lifecycle restore CAS conflict", true)
 		}
+		if targetKey != bundle.TenantKey {
+			for _, table := range plan.InsertOrder {
+				stageQ, _ := QuoteQualifiedIdentifier(staging, table.Table)
+				if _, err := tx.Exec(ctx, "UPDATE "+stageQ+" SET "+mustQuote(table.TenantColumn)+" = $1::uuid", string(targetKey)); err != nil {
+					return "", classifyPGError(op, err)
+				}
+			}
+		}
 		var existingRows int64
 		for _, table := range plan.InsertOrder {
-			n, err := restoreRowsForTable(ctx, tx, table, bundle.TenantKey)
+			n, err := restoreRowsForTable(ctx, tx, table, targetKey)
 			if err != nil {
 				return "", classifyPGError(op, err)
 			}
@@ -682,7 +709,7 @@ func publishRestoredRows(ctx context.Context, cp *ControlPlane, bundle copyBundl
 		if options.Policy == RestoreReplaceAfterQuiescence {
 			for _, table := range plan.DeleteOrder {
 				q, _ := QuoteQualifiedIdentifier(table.Schema, table.Table)
-				if _, err := tx.Exec(ctx, "DELETE FROM "+q+" WHERE "+mustQuote(table.TenantColumn)+" = $1::uuid", string(bundle.TenantKey)); err != nil {
+				if _, err := tx.Exec(ctx, "DELETE FROM "+q+" WHERE "+mustQuote(table.TenantColumn)+" = $1::uuid", string(targetKey)); err != nil {
 					return "", classifyPGError(op, err)
 				}
 			}
@@ -812,7 +839,7 @@ func (cp *ControlPlane) RestoreQueryTenant(ctx context.Context, src io.Reader, o
 		core.RestoreKindRestoreTest:     {core.TenantArchived: true},
 	}
 	if !allowedStates[options.Kind][options.TargetTenantState] {
-		return nil, core.NewError(core.ErrorCodeRestoreFailed, op, "restore kind cannot publish the requested tenant state", false)
+		return nil, core.NewError(core.ErrorCodeTenantStateConflict, op, "restore kind cannot publish the requested tenant state", false)
 	}
 	switch options.Kind {
 	case core.RestoreKindExportImport:
@@ -906,6 +933,15 @@ func (cp *ControlPlane) RestoreQueryTenant(ctx context.Context, src io.Reader, o
 	if tombstones != 0 {
 		return nil, core.NewError(core.ErrorCodeRestoreAfterErasure, op, "restore of an erased tenant incarnation is forbidden", false)
 	}
+	targetKey, err := queryRestoreTargetKey(bundle, options)
+	if err != nil {
+		return nil, err
+	}
+	if targetKey != bundle.TenantKey {
+		if err := cp.AssertRestoreNotSuppressed(ctx, targetKey); err != nil {
+			return nil, err
+		}
+	}
 	plan, err := validateCopyBundleAgainstInventory(ctx, cp, options.Inventory, bundle)
 	if err != nil {
 		return nil, err
@@ -929,9 +965,9 @@ func (cp *ControlPlane) RestoreQueryTenant(ctx context.Context, src io.Reader, o
 	if err := validateStagedTenantKeys(ctx, cp, plan, staging, bundle.TenantKey); err != nil {
 		return nil, err
 	}
-	targetKey, err := publishRestoredRows(ctx, cp, bundle, plan, staging, options)
+	publishedTargetKey, err := publishRestoredRows(ctx, cp, bundle, plan, staging, options)
 	if err != nil {
 		return nil, err
 	}
-	return &QueryRestoreResult{SourceTenantKey: bundle.TenantKey, TargetTenantKey: targetKey, RowsRestored: rows, Policy: options.Policy, Kind: options.Kind, TargetTenantState: options.TargetTenantState}, nil
+	return &QueryRestoreResult{SourceTenantKey: bundle.TenantKey, TargetTenantKey: publishedTargetKey, RowsRestored: rows, Policy: options.Policy, Kind: options.Kind, TargetTenantState: options.TargetTenantState}, nil
 }

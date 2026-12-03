@@ -80,10 +80,10 @@ func TestQueryExportRestoreMatrixAndPrivacyErasure(t *testing.T) {
 		t.Fatalf("restore published lifecycle state %q", publishedState)
 	}
 	invalidCopy := append([]byte(nil), artifact.Bytes()...)
-	if _, err := cluster.ControlPlane().RestoreQueryTenant(ctx, bytes.NewReader(invalidCopy), QueryRestoreOptions{Policy: RestoreImportAsNewTenant, Kind: core.RestoreKindExportImport, TargetTenantState: core.TenantArchived, Inventory: inventory, TargetTenantID: "invalid-archived-import"}); !core.IsCode(err, core.ErrorCodeRestoreFailed) {
+	if _, err := cluster.ControlPlane().RestoreQueryTenant(ctx, bytes.NewReader(invalidCopy), QueryRestoreOptions{Policy: RestoreImportAsNewTenant, Kind: core.RestoreKindExportImport, TargetTenantState: core.TenantArchived, Inventory: inventory, TargetTenantID: "invalid-archived-import"}); !core.IsCode(err, core.ErrorCodeTenantStateConflict) {
 		t.Fatalf("archived export-import was not rejected: %v", err)
 	}
-	if _, err := cluster.ControlPlane().RestoreQueryTenant(ctx, bytes.NewReader(append([]byte(nil), artifact.Bytes()...)), QueryRestoreOptions{Policy: RestoreReplaceAfterQuiescence, Kind: core.RestoreKindSameOwnerRepair, TargetTenantState: core.TenantArchived, Inventory: inventory}); !core.IsCode(err, core.ErrorCodeRestoreFailed) {
+	if _, err := cluster.ControlPlane().RestoreQueryTenant(ctx, bytes.NewReader(append([]byte(nil), artifact.Bytes()...)), QueryRestoreOptions{Policy: RestoreReplaceAfterQuiescence, Kind: core.RestoreKindSameOwnerRepair, TargetTenantState: core.TenantArchived, Inventory: inventory}); !core.IsCode(err, core.ErrorCodeTenantStateConflict) {
 		t.Fatalf("archived same-owner repair was not rejected: %v", err)
 	}
 	restoreTest, err := cluster.ControlPlane().RestoreQueryTenant(ctx, bytes.NewReader(append([]byte(nil), artifact.Bytes()...)), QueryRestoreOptions{Policy: RestoreImportAsNewTenant, Kind: core.RestoreKindRestoreTest, Inventory: inventory, TargetTenantID: "restore-test-tenant"})

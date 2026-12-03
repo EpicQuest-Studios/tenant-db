@@ -122,6 +122,100 @@ func (b ConnectionBudget) ValidateAgainstServer(maxConnections, superuserReserve
 	return nil
 }
 
+// ObservedConnectionUtilization is the privacy-safe server-side utilization
+// projection exposed through the pinned security-definer control function.
+type ObservedConnectionUtilization struct {
+	Total         int
+	ByUser        map[string]int
+	ByApplication map[string]int
+	ByState       map[string]int
+}
+
+func observePostgresConnectionUtilization(ctx context.Context, pool *rolePool) (ObservedConnectionUtilization, error) {
+	out := ObservedConnectionUtilization{ByUser: map[string]int{}, ByApplication: map[string]int{}, ByState: map[string]int{}}
+	rows, err := pool.Query(ctx, `SELECT user_name, application_name, state, connection_count FROM tenantdb_control.observed_connection_utilization()`)
+	if err != nil {
+		return out, classifyPGError("postgres.budget.observe", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var user, application, state string
+		var count int
+		if err := rows.Scan(&user, &application, &state, &count); err != nil {
+			return out, err
+		}
+		out.Total += count
+		out.ByUser[user] += count
+		out.ByApplication[application] += count
+		out.ByState[state] += count
+	}
+	return out, rows.Err()
+}
+
+// ValidateAgainstObserved enforces the declared topology together with measured
+// pg_stat_activity utilization. Migration workers are especially important:
+// their live server connections must fit inside the reconciliation budget even
+// when a deployment under-declares static worker counts.
+func (b ConnectionBudget) ValidateAgainstObserved(maxConnections, superuserReserved int, observed ObservedConnectionUtilization) error {
+	declaredRequired, err := b.RequiredServerConnections()
+	if err != nil {
+		return err
+	}
+	if maxConnections < 1 || superuserReserved < 0 || superuserReserved >= maxConnections {
+		return core.NewError(core.ErrorCodeResourceExhausted, "postgres.budget.validate", "server connection configuration is invalid", false)
+	}
+	declaredReconciliation := int64(b.ReconciliationWorkers) * int64(b.ConnectionsPerReconcile)
+	measuredMigration := int64(observed.ByUser["tenantdb_migrator"])
+	reconciliation := declaredReconciliation
+	if measuredMigration > reconciliation {
+		reconciliation = measuredMigration
+	}
+	required := declaredRequired - declaredReconciliation + reconciliation
+	effectiveLimit := int64(maxConnections - superuserReserved - b.Headroom)
+	invalid := required >= effectiveLimit ||
+		measuredMigration > declaredReconciliation ||
+		int64(observed.Total) >= effectiveLimit ||
+		int64(observed.Total) > required+int64(b.Headroom)
+	if invalid {
+		return core.NewError(core.ErrorCodeResourceExhausted, "postgres.budget.validate", "declared or observed PostgreSQL topology exceeds the connection budget", false)
+	}
+	return nil
+}
+
+func postgresServerConnectionLimits(ctx context.Context, pool *rolePool) (int, int, error) {
+	var maxText, reservedText string
+	if err := pool.QueryRow(ctx, "SHOW max_connections").Scan(&maxText); err != nil {
+		return 0, 0, classifyPGError("postgres.budget.limits", err)
+	}
+	if err := pool.QueryRow(ctx, "SHOW superuser_reserved_connections").Scan(&reservedText); err != nil {
+		return 0, 0, classifyPGError("postgres.budget.limits", err)
+	}
+	maxConnections, err := strconv.Atoi(maxText)
+	if err != nil {
+		return 0, 0, fmt.Errorf("max_connections is not a strict integer: %w", err)
+	}
+	reserved, err := strconv.Atoi(reservedText)
+	if err != nil {
+		return 0, 0, fmt.Errorf("superuser_reserved_connections is not a strict integer: %w", err)
+	}
+	return maxConnections, reserved, nil
+}
+
+func (c *Cluster) validateObservedConnectionBudget(ctx context.Context, pool *rolePool) error {
+	if c == nil || c.config.Budget == nil {
+		return nil
+	}
+	maxConnections, reserved, err := postgresServerConnectionLimits(ctx, pool)
+	if err != nil {
+		return err
+	}
+	observed, err := observePostgresConnectionUtilization(ctx, pool)
+	if err != nil {
+		return err
+	}
+	return c.config.Budget.ValidateAgainstObserved(maxConnections, reserved, observed)
+}
+
 // ConnectionBudgetTelemetry is privacy-safe configured/observed utilization.
 type ConnectionBudgetTelemetry struct {
 	RequiredServerConnections  int64 `json:"requiredServerConnections"`

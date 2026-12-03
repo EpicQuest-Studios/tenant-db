@@ -29,6 +29,24 @@ var controlSchemaTables = []string{
 	"schema_worker_permits", "erasure_checkpoints", "erasure_tombstones",
 }
 
+var controlConnectionUtilizationDDL = []string{
+	`CREATE OR REPLACE FUNCTION tenantdb_control.observed_connection_utilization()
+		RETURNS TABLE(user_name text, application_name text, state text, connection_count bigint)
+		LANGUAGE sql
+		SECURITY DEFINER
+		STABLE
+		SET search_path = pg_catalog
+		AS $$
+			SELECT coalesce(usename,'')::text, coalesce(application_name,'')::text, coalesce(state,'')::text, count(*)::bigint
+			FROM pg_catalog.pg_stat_activity
+			WHERE backend_type = 'client backend'
+			GROUP BY 1,2,3
+		$$`,
+	`ALTER FUNCTION tenantdb_control.observed_connection_utilization() OWNER TO CURRENT_USER`,
+	`REVOKE ALL ON FUNCTION tenantdb_control.observed_connection_utilization() FROM PUBLIC`,
+	`GRANT EXECUTE ON FUNCTION tenantdb_control.observed_connection_utilization() TO tenantdb_runtime, tenantdb_control, tenantdb_migrator`,
+}
+
 // controlSchemaDDL is the canonical database-local enforcement schema. Every
 // statement is idempotent. The bootstrap operator first repairs schema/object
 // ownership, then executes these as tenantdb_admin in one transaction, so a
@@ -262,6 +280,11 @@ func InstallControlSchema(ctx context.Context, adminURL string) error {
 	}
 	if _, err := conn.Exec(ctx, `ALTER VIEW IF EXISTS tenantdb_control.tenant_lifecycle_guard OWNER TO tenantdb_admin`); err != nil {
 		return classifyPGError(op, err)
+	}
+	for _, statement := range controlConnectionUtilizationDDL {
+		if _, err := conn.Exec(ctx, statement); err != nil {
+			return classifyPGError(op, err)
+		}
 	}
 	tx, err := conn.Begin(ctx)
 	if err != nil {

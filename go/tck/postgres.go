@@ -4,13 +4,17 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -173,6 +177,126 @@ func cleanupPostgresTCKTenantID(ctx context.Context, conn *pgx.Conn, cp *postgre
 	return nil
 }
 
+func postgresTCKGoModuleRoot() (string, error) {
+	dir, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	for {
+		if st, statErr := os.Stat(filepath.Join(dir, "go.mod")); statErr == nil && !st.IsDir() {
+			return dir, nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	if _, file, _, ok := runtime.Caller(0); ok {
+		dir = filepath.Dir(filepath.Dir(file))
+		if st, statErr := os.Stat(filepath.Join(dir, "go.mod")); statErr == nil && !st.IsDir() {
+			return dir, nil
+		}
+	}
+	return "", fmt.Errorf("go module root not found")
+}
+
+type postgresTCKFleetProcess struct {
+	cmd    *exec.Cmd
+	stdout bytes.Buffer
+	stderr bytes.Buffer
+}
+
+func startPostgresTCKFleetProcess(binary, databaseURL string, unit core.SchemaUnitId, worker string) (*postgresTCKFleetProcess, error) {
+	proc := &postgresTCKFleetProcess{}
+	proc.cmd = exec.Command(binary, databaseURL, string(unit), worker)
+	proc.cmd.Stdout = &proc.stdout
+	proc.cmd.Stderr = &proc.stderr
+	if err := proc.cmd.Start(); err != nil {
+		return nil, err
+	}
+	return proc, nil
+}
+
+func waitPostgresTCKFleetProcess(proc *postgresTCKFleetProcess) (int, error) {
+	err := proc.cmd.Wait()
+	if err != nil {
+		return 0, fmt.Errorf("fleet worker pid %d failed: %w: %s", proc.cmd.Process.Pid, err, strings.TrimSpace(proc.stderr.String()))
+	}
+	var output struct {
+		Completions int `json:"completions"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(proc.stdout.Bytes()), &output); err != nil {
+		return 0, fmt.Errorf("fleet worker pid %d output is invalid: %w", proc.cmd.Process.Pid, err)
+	}
+	return output.Completions, nil
+}
+
+func runPostgresTCKFleetChildren(databaseURL string, unit core.SchemaUnitId) (int, bool, error) {
+	moduleRoot, err := postgresTCKGoModuleRoot()
+	if err != nil {
+		return 0, false, err
+	}
+	tmp, err := os.MkdirTemp("", "tenantdb-pg-fleet-build-")
+	if err != nil {
+		return 0, false, err
+	}
+	defer os.RemoveAll(tmp)
+	binary := filepath.Join(tmp, "postgresfleetworker")
+	build := exec.Command("go", "build", "-o", binary, "./tck/cmd/postgresfleetworker")
+	build.Dir = moduleRoot
+	if output, err := build.CombinedOutput(); err != nil {
+		return 0, false, fmt.Errorf("build postgres fleet worker: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	first, err := startPostgresTCKFleetProcess(binary, databaseURL, unit, "fleet-a")
+	if err != nil {
+		return 0, false, err
+	}
+	second, err := startPostgresTCKFleetProcess(binary, databaseURL, unit, "fleet-b")
+	if err != nil {
+		_ = first.cmd.Process.Kill()
+		_ = first.cmd.Wait()
+		return 0, false, err
+	}
+	firstCompletions, firstErr := waitPostgresTCKFleetProcess(first)
+	secondCompletions, secondErr := waitPostgresTCKFleetProcess(second)
+	if firstErr != nil {
+		return 0, false, firstErr
+	}
+	if secondErr != nil {
+		return 0, false, secondErr
+	}
+	independent := first.cmd.Process.Pid > 0 && second.cmd.Process.Pid > 0 && first.cmd.Process.Pid != second.cmd.Process.Pid
+	return firstCompletions + secondCompletions, independent, nil
+}
+
+func readPostgresTCKArtifactMembers(ctx context.Context, encoded []byte, keyProvider core.KeyProvider) (map[string][]byte, error) {
+	var payload bytes.Buffer
+	if _, err := core.ReadEnvelope(ctx, bytes.NewReader(encoded), &payload, core.EnvelopeReadOptions{KeyProvider: keyProvider}); err != nil {
+		return nil, err
+	}
+	if _, err := core.ValidateTDBTAR1(bytes.NewReader(payload.Bytes())); err != nil {
+		return nil, err
+	}
+	members := map[string][]byte{}
+	tr := tar.NewReader(bytes.NewReader(payload.Bytes()))
+	for {
+		header, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		body, err := io.ReadAll(tr)
+		if err != nil {
+			return nil, err
+		}
+		members[header.Name] = body
+	}
+	return members, nil
+}
+
 func openPostgresTCKCluster(ctx context.Context, databaseURL string, isolation core.IsolationMode) (*postgres.Cluster, error) {
 	runtimeURL, err := postgresTCKRoleURL(databaseURL, "tenantdb_runtime", "runtimepass")
 	if err != nil {
@@ -201,6 +325,8 @@ func openPostgresTCKCluster(ctx context.Context, databaseURL string, isolation c
 		IdleInTransactionSessionTimeout: 5 * time.Second,
 		PoolResetTimeout:                time.Second,
 		ConnectTimeout:                  3 * time.Second,
+		ControlPlaneBackupRetention:     time.Hour,
+		LogTraceRetention:               2 * time.Hour,
 	})
 }
 
@@ -255,6 +381,26 @@ func newPostgresTCKContext(ctx context.Context, vector Vector, databaseURL strin
 			SchemaUnitID: unit, Scope: core.SchemaUnitScopePostgresSchema, SchemaName: tenant.SchemaName,
 			DesiredSQL: postgresTCKTableSQL, TargetSchemaVersion: 1,
 		})
+		if err == nil {
+			quotedSchema := quotePostgresTCKIdentifier(tenant.SchemaName)
+			quotedType := quotedSchema + "." + quotePostgresTCKIdentifier("tck_status")
+			quotedTable := quotedSchema + "." + quotePostgresTCKIdentifier("tck_items")
+			for _, statement := range []string{
+				`CREATE TYPE ` + quotedType + ` AS ENUM ('registered','closed')`,
+				`ALTER TYPE ` + quotedType + ` OWNER TO tenantdb_owner`,
+				`ALTER TABLE ` + quotedTable + ` ADD COLUMN status ` + quotedType + ` NOT NULL DEFAULT 'registered'`,
+				`INSERT INTO ` + quotedTable + `(id,tenant_id,subject,payload,status) VALUES(1,$1::uuid,'fixture','nonempty-archive-row','closed')`,
+			} {
+				if statement[0] == 'I' {
+					_, err = admin.Exec(ctx, statement, string(tenant.TenantKey))
+				} else {
+					_, err = admin.Exec(ctx, statement)
+				}
+				if err != nil {
+					break
+				}
+			}
+		}
 	} else {
 		if _, err = admin.Exec(ctx, `DROP TABLE IF EXISTS public.tck_items`); err == nil {
 			unit := core.SchemaUnitId("postgres-query/tck-setup-" + strings.ToLower(vector.ID))
@@ -550,10 +696,67 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 		closed.ReleaseMode = postgres.ReleaseControlled
 		closed.ClosedProfileProof = true
 		closedControlledSupported := closed.Validate() == nil
+		if _, err := c.admin.Exec(ctx, `SET tenantdb.pooler_probe = 'session-value'`); err != nil {
+			return nil, err
+		}
+		sessionLockHeld := false
+		xactProbeLockHeld := false
+		defer func() {
+			if xactProbeLockHeld {
+				_, _ = c.admin.Exec(context.Background(), `SELECT pg_advisory_unlock(93173002)`)
+			}
+			if sessionLockHeld {
+				_, _ = c.admin.Exec(context.Background(), `SELECT pg_advisory_unlock(93173001)`)
+			}
+			_, _ = c.admin.Exec(context.Background(), `RESET tenantdb.pooler_probe`)
+		}()
+		if _, err := c.admin.Exec(ctx, `BEGIN`); err != nil {
+			return nil, err
+		}
+		if _, err := c.admin.Exec(ctx, `SET LOCAL tenantdb.pooler_probe = 'local-value'`); err != nil {
+			return nil, err
+		}
+		var inside string
+		if err := c.admin.QueryRow(ctx, `SELECT current_setting('tenantdb.pooler_probe')`).Scan(&inside); err != nil {
+			return nil, err
+		}
+		if _, err := c.admin.Exec(ctx, `COMMIT`); err != nil {
+			return nil, err
+		}
+		var after string
+		if err := c.admin.QueryRow(ctx, `SELECT current_setting('tenantdb.pooler_probe')`).Scan(&after); err != nil {
+			return nil, err
+		}
+		if err := c.admin.QueryRow(ctx, `SELECT pg_try_advisory_lock(93173001)`).Scan(&sessionLockHeld); err != nil {
+			return nil, err
+		}
+		if _, err := c.admin.Exec(ctx, `BEGIN`); err != nil {
+			return nil, err
+		}
+		var xactLockAcquired bool
+		if err := c.admin.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(93173002)`).Scan(&xactLockAcquired); err != nil {
+			return nil, err
+		}
+		if _, err := c.admin.Exec(ctx, `COMMIT`); err != nil {
+			return nil, err
+		}
+		if err := c.admin.QueryRow(ctx, `SELECT pg_try_advisory_lock(93173002)`).Scan(&xactProbeLockHeld); err != nil {
+			return nil, err
+		}
+		sessionSetPersisted := after == "session-value"
+		localSetVisibleInTransaction := inside == "local-value"
+		localSetReset := after == "session-value"
+		xactAdvisoryReleased := xactLockAcquired && xactProbeLockHeld
+		transactionBoundaryEvidence := sessionSetPersisted && localSetVisibleInTransaction && localSetReset && xactAdvisoryReleased
 		return map[string]any{
 			"migratorTransactionSupported": migratorTransactionSupported,
 			"rawTransactionSupported":      rawTransactionSupported,
 			"closedControlledSupported":    closedControlledSupported,
+			"sessionSetPersisted":          sessionSetPersisted,
+			"localSetVisibleInTransaction": localSetVisibleInTransaction,
+			"localSetReset":                localSetReset,
+			"xactAdvisoryReleased":         xactAdvisoryReleased,
+			"transactionBoundaryEvidence":  transactionBoundaryEvidence,
 		}, nil
 
 	case "lifecycle-guard":
@@ -626,7 +829,54 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 		}
 		valid := budget.ValidateAgainstServer(100, 3) == nil
 		remaining := int64(100-3-10) - required
-		return map[string]any{"valid": valid, "required": int(required), "remainingHeadroom": int(remaining)}, nil
+		exceeded := postgres.ConnectionBudget{
+			Version: 1,
+			Pools: []postgres.PoolConnectionDeclaration{{
+				Application: "api", Pool: "runtime", Instances: 1, MaxServerConnections: 4,
+			}},
+			ReconciliationWorkers: 0, ConnectionsPerReconcile: 1, BackgroundJobs: 1,
+			Migrations: 0, BackupOperatorConnections: 0, OtherApplications: 0, Headroom: 10,
+		}
+		migratorURL, err := postgresTCKRoleURL(c.databaseURL, "tenantdb_migrator", "migratorpass")
+		if err != nil {
+			return nil, err
+		}
+		heldMigrator, err := pgx.Connect(ctx, migratorURL)
+		if err != nil {
+			return nil, err
+		}
+		defer heldMigrator.Close(context.Background())
+		if _, err := heldMigrator.Exec(ctx, `SELECT 1`); err != nil {
+			return nil, err
+		}
+		runtimeURL, err := postgresTCKRoleURL(c.databaseURL, "tenantdb_runtime", "runtimepass")
+		if err != nil {
+			return nil, err
+		}
+		controlURL, err := postgresTCKRoleURL(c.databaseURL, "tenantdb_control", "controlpass")
+		if err != nil {
+			return nil, err
+		}
+		budgeted, err := postgres.OpenCluster(ctx, postgres.Config{
+			RuntimeURL: runtimeURL, ControlURL: controlURL, MigratorURL: migratorURL, AdminURL: c.databaseURL,
+			Isolation: c.isolation, ReleaseMode: postgres.ReleaseStrict, PoolerMode: postgres.PoolerDirect,
+			ApplicationName: "tenantdb-pg-tck-budget", MaxConns: 2, Budget: &exceeded,
+		})
+		if err != nil {
+			return nil, err
+		}
+		defer budgeted.Close()
+		runtimeErr := budgeted.Runtime().Transaction(ctx, c.tenantRef(), postgres.TenantTxOptions{ReadOnly: true}, func(tx *postgres.Tx) error {
+			return tx.QueryRow(ctx, `SELECT 1`, nil, new(int))
+		})
+		runtimeObservedRejected := core.IsCode(runtimeErr, core.ErrorCodeResourceExhausted)
+		scheduler, err := budgeted.ControlPlane().NewSchemaScheduler(postgres.SchemaSchedulerConfig{WorkerID: "budget-worker", LeaseDuration: 5 * time.Second, PermitCount: 1})
+		if err != nil {
+			return nil, err
+		}
+		_, schedulerErr := scheduler.RunOnce(ctx)
+		schedulerObservedRejected := core.IsCode(schedulerErr, core.ErrorCodeResourceExhausted)
+		return map[string]any{"valid": valid, "required": int(required), "remainingHeadroom": int(remaining), "runtimeObservedRejected": runtimeObservedRejected, "schedulerObservedRejected": schedulerObservedRejected}, nil
 
 	case "export-restore":
 		if err := runtime.Transaction(ctx, c.tenantRef(), postgres.TenantTxOptions{}, func(tx *postgres.Tx) error {
@@ -640,10 +890,40 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 			return nil, err
 		}
 		var artifact bytes.Buffer
-		exported, err := control.ExportQueryTenant(ctx, c.tenantKey, &artifact, postgres.QueryExportOptions{Inventory: c.inventory, KeyProvider: keyProvider, KeyID: "pg-tck-artifact-key"})
+		exportOptions := postgres.QueryExportOptions{Inventory: c.inventory, KeyProvider: keyProvider, KeyID: "pg-tck-artifact-key"}
+		exported, err := control.ExportQueryTenant(ctx, c.tenantKey, &artifact, exportOptions)
 		if err != nil {
 			return nil, err
 		}
+		var repeated bytes.Buffer
+		if _, err := control.ExportQueryTenant(ctx, c.tenantKey, &repeated, exportOptions); err != nil {
+			return nil, err
+		}
+		csvDigest := func(encoded []byte) (string, error) {
+			var payload bytes.Buffer
+			if _, err := core.ReadEnvelope(ctx, bytes.NewReader(encoded), &payload, core.EnvelopeReadOptions{KeyProvider: keyProvider}); err != nil {
+				return "", err
+			}
+			members, err := core.ValidateTDBTAR1(bytes.NewReader(payload.Bytes()))
+			if err != nil {
+				return "", err
+			}
+			for _, member := range members {
+				if member.Name == "tables/000001.csv" {
+					return member.Sha256, nil
+				}
+			}
+			return "", nil
+		}
+		firstDigest, err := csvDigest(artifact.Bytes())
+		if err != nil {
+			return nil, err
+		}
+		repeatedDigest, err := csvDigest(repeated.Bytes())
+		if err != nil {
+			return nil, err
+		}
+		deterministicArtifactDigest := firstDigest != "" && firstDigest == repeatedDigest
 		if _, err := c.admin.Exec(ctx, `DELETE FROM public.tck_items WHERE id=30`); err != nil {
 			return nil, err
 		}
@@ -654,11 +934,12 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 			return nil, err
 		}
 		return map[string]any{
-			"artifactBytesPositive": artifact.Len() > 0,
-			"encrypted":             exported.Manifest.Encryption != nil,
-			"manifestTables":        len(exported.Bundle.Tables),
-			"restoredTables":        len(exported.Bundle.Tables),
-			"rowsInserted":          restored.RowsRestored,
+			"artifactBytesPositive":       artifact.Len() > 0,
+			"encrypted":                   exported.Manifest.Encryption != nil,
+			"manifestTables":              len(exported.Bundle.Tables),
+			"restoredTables":              len(exported.Bundle.Tables),
+			"rowsInserted":                restored.RowsRestored,
+			"deterministicArtifactDigest": deterministicArtifactDigest,
 		}, nil
 
 	case "erasure-suppression":
@@ -926,50 +1207,19 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 	case "simultaneous-starts":
 		unit := core.SchemaUnitId(fmt.Sprintf("postgres-query/tck-simultaneous-%d", time.Now().UnixNano()))
 		cleanupPostgresTCKSchemaUnit(ctx, c.admin, unit)
-		_, _ = c.admin.Exec(ctx, `DROP TABLE IF EXISTS public.tck_simultaneous`)
-		inventory := core.TenantDataInventory{
-			InventoryVersion: "pg-tck-simultaneous-v1",
-			Tables: []core.TenantDataInventoryTable{{
-				Table: "tck_simultaneous", TenantKeyColumn: "tenant_id", Ownership: core.InventoryOwnershipTenant,
-				IncludeInTenantExport: true, ExportOrder: 1, EraseOrder: 1, ForeignKeys: []core.JSONObject{},
-			}},
-		}
+		desired := `CREATE TABLE tck_simultaneous(id integer, tenant_id uuid NOT NULL);`
 		if err := control.UpsertSchemaUnit(ctx, postgres.SchemaReconcileRequest{
 			SchemaUnitID: unit, Scope: core.SchemaUnitScopePostgresQueryShared, SchemaName: "public",
-			DesiredSQL: `CREATE TABLE tck_simultaneous(id integer, tenant_id uuid);`, TargetSchemaVersion: 5, MinimumToleratedSchemaVersion: 1,
+			DesiredSQL: desired, TargetSchemaVersion: 1,
 		}); err != nil {
 			return nil, err
 		}
 		defer cleanupPostgresTCKSchemaUnit(context.Background(), c.admin, unit)
-		defer func() { _, _ = c.admin.Exec(context.Background(), `DROP TABLE IF EXISTS public.tck_simultaneous`) }()
-		type runResult struct {
-			ran bool
-			err error
+		completions, independentProcesses, err := runPostgresTCKFleetChildren(c.databaseURL, unit)
+		if err != nil {
+			return nil, err
 		}
-		results := make(chan runResult, 2)
-		for _, workerID := range []string{"worker-a", "worker-b"} {
-			workerID := workerID
-			go func() {
-				worker, err := control.NewSchemaScheduler(postgres.SchemaSchedulerConfig{
-					WorkerID: workerID, LeaseDuration: time.Second, MaximumRunTime: 10 * time.Second, RetryBackoff: 100 * time.Millisecond,
-					PermitCount: 1, InventoryBySchemaUnit: map[core.SchemaUnitId]core.TenantDataInventory{unit: inventory},
-				})
-				if err != nil {
-					results <- runResult{err: err}
-					return
-				}
-				ran, err := worker.RunOnce(ctx)
-				results <- runResult{ran: ran, err: err}
-			}()
-		}
-		completions := 0
-		for i := 0; i < 2; i++ {
-			result := <-results
-			if result.err == nil && result.ran {
-				completions++
-			}
-		}
-		return map[string]any{"completions": completions, "bounded": completions <= 1}, nil
+		return map[string]any{"bounded": completions <= 1, "completions": completions, "independentProcesses": independentProcesses}, nil
 
 	case "migration-backoff":
 		unit := core.SchemaUnitId(fmt.Sprintf("postgres-query/tck-backoff-%d", time.Now().UnixNano()))
@@ -1009,6 +1259,50 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 		exported, err := control.ExportSchemaTenant(ctx, &artifact, postgres.SchemaExportOptions{TenantKey: c.tenantKey, SchemaName: c.schemaName})
 		if err != nil {
 			return nil, err
+		}
+		members, err := readPostgresTCKArtifactMembers(ctx, artifact.Bytes(), nil)
+		if err != nil {
+			return nil, err
+		}
+		var dependencyEvidence struct {
+			Types []struct {
+				Name       string   `json:"name"`
+				EnumLabels []string `json:"enumLabels"`
+			} `json:"types"`
+			Tables []struct {
+				Table    string          `json:"table"`
+				RowCount json.RawMessage `json:"rowCount"`
+			} `json:"tables"`
+		}
+		if err := json.Unmarshal(members["shared-dependencies.json"], &dependencyEvidence); err != nil {
+			return nil, err
+		}
+		enumLabels := []string{}
+		for _, object := range dependencyEvidence.Types {
+			if object.Name == "tck_status" {
+				enumLabels = object.EnumLabels
+			}
+		}
+		enumLabelsExported := strings.Join(enumLabels, ",")
+		exportedRows := int64(0)
+		for _, table := range dependencyEvidence.Tables {
+			if table.Table != "tck_items" {
+				continue
+			}
+			var numeric int64
+			if err := json.Unmarshal(table.RowCount, &numeric); err == nil {
+				exportedRows = numeric
+				continue
+			}
+			var text string
+			if err := json.Unmarshal(table.RowCount, &text); err != nil {
+				return nil, err
+			}
+			parsed, err := strconv.ParseInt(text, 10, 64)
+			if err != nil {
+				return nil, err
+			}
+			exportedRows = parsed
 		}
 		stagingID, err := core.NewUUIDv7()
 		if err != nil {
@@ -1058,11 +1352,24 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 		if err := c.admin.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname='tck_items' AND c.relkind IN ('r','p'))`, c.schemaName).Scan(&schemaRestored); err != nil {
 			return nil, err
 		}
+		var rowsRestored int64
+		quotedRestoredTable := quotePostgresTCKTable(c.schemaName, "tck_items")
+		if err := c.admin.QueryRow(ctx, "SELECT count(*) FROM "+quotedRestoredTable).Scan(&rowsRestored); err != nil {
+			return nil, err
+		}
+		var enumLabelsRestored string
+		if err := c.admin.QueryRow(ctx, `SELECT string_agg(e.enumlabel, ',' ORDER BY e.enumsortorder) FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace JOIN pg_enum e ON e.enumtypid=t.oid WHERE n.nspname=$1 AND t.typname='tck_status'`, c.schemaName).Scan(&enumLabelsRestored); err != nil {
+			return nil, err
+		}
 		return map[string]any{
 			"artifactBytesPositive": artifact.Len() > 0,
 			"dependencyManifest":    exported.SharedDependencies != nil,
 			"tablesRestored":        len(objects),
 			"schemaRestored":        schemaRestored,
+			"nonEmptyTableEvidence": exportedRows > 0 && rowsRestored > 0,
+			"rowsRestored":          rowsRestored,
+			"enumLabelsExported":    enumLabelsExported,
+			"enumLabelsRestored":    enumLabelsRestored,
 		}, nil
 
 	case "erasure-resume":
@@ -1338,56 +1645,77 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 		corrupted := append([]byte(nil), artifact.Bytes()...)
 		corrupted[len(corrupted)-1] ^= 1
 		corruption := restoreWith(corrupted)
-		var payload bytes.Buffer
-		read, err := core.ReadEnvelope(ctx, bytes.NewReader(artifact.Bytes()), &payload, core.EnvelopeReadOptions{})
-		if err != nil {
-			return nil, err
-		}
-		members := map[string][]byte{}
-		tr := tar.NewReader(bytes.NewReader(payload.Bytes()))
-		for {
-			h, err := tr.Next()
-			if err == io.EOF {
-				break
-			}
+		rebuildDependencyArtifact := func(mutate func(map[string]any)) ([]byte, error) {
+			var payload bytes.Buffer
+			read, err := core.ReadEnvelope(ctx, bytes.NewReader(artifact.Bytes()), &payload, core.EnvelopeReadOptions{})
 			if err != nil {
 				return nil, err
 			}
-			data, err := io.ReadAll(tr)
+			members := map[string][]byte{}
+			tr := tar.NewReader(bytes.NewReader(payload.Bytes()))
+			for {
+				header, err := tr.Next()
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					return nil, err
+				}
+				data, err := io.ReadAll(tr)
+				if err != nil {
+					return nil, err
+				}
+				members[header.Name] = data
+			}
+			var dependencies map[string]any
+			if err := core.UnmarshalCanonical(members["shared-dependencies.json"], &dependencies); err != nil {
+				return nil, err
+			}
+			mutate(dependencies)
+			dependencyBytes, err := core.MarshalCanonical(dependencies)
 			if err != nil {
 				return nil, err
 			}
-			members[h.Name] = data
+			members["shared-dependencies.json"] = dependencyBytes
+			names := make([]string, 0, len(members))
+			for name := range members {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			inputs := make([]core.TDBTAR1InputMember, 0, len(names))
+			for _, name := range names {
+				data := members[name]
+				inputs = append(inputs, core.TDBTAR1InputMember{Name: name, Size: int64(len(data)), Reader: bytes.NewReader(data)})
+			}
+			var rebuiltPayload bytes.Buffer
+			if err := core.WriteTDBTAR1(ctx, &rebuiltPayload, inputs); err != nil {
+				return nil, err
+			}
+			var rebuilt bytes.Buffer
+			if _, err := core.WriteEnvelope(ctx, &rebuilt, read.Manifest, bytes.NewReader(rebuiltPayload.Bytes()), core.EnvelopeWriteOptions{}); err != nil {
+				return nil, err
+			}
+			return rebuilt.Bytes(), nil
 		}
-		var dep map[string]any
-		if err := core.UnmarshalCanonical(members["shared-dependencies.json"], &dep); err != nil {
-			return nil, err
-		}
-		dep["schemaName"] = "t_00000000000000000000000000000000"
-		depBytes, err := core.MarshalCanonical(dep)
+		dependencyArtifact, err := rebuildDependencyArtifact(func(dependencies map[string]any) {
+			dependencies["schemaName"] = "t_00000000000000000000000000000000"
+		})
 		if err != nil {
 			return nil, err
 		}
-		members["shared-dependencies.json"] = depBytes
-		names := make([]string, 0, len(members))
-		for name := range members {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		inputs := make([]core.TDBTAR1InputMember, 0, len(names))
-		for _, name := range names {
-			data := members[name]
-			inputs = append(inputs, core.TDBTAR1InputMember{Name: name, Size: int64(len(data)), Reader: bytes.NewReader(data)})
-		}
-		var rebuiltPayload bytes.Buffer
-		if err := core.WriteTDBTAR1(ctx, &rebuiltPayload, inputs); err != nil {
+		dependencyMismatch := restoreWith(dependencyArtifact)
+		unsafeArtifact, err := rebuildDependencyArtifact(func(dependencies map[string]any) {
+			if types, ok := dependencies["types"].([]any); ok && len(types) != 0 {
+				if object, ok := types[0].(map[string]any); ok {
+					object["definition"] = "DROP SCHEMA public CASCADE;"
+				}
+			}
+		})
+		if err != nil {
 			return nil, err
 		}
-		var rebuilt bytes.Buffer
-		if _, err := core.WriteEnvelope(ctx, &rebuilt, read.Manifest, bytes.NewReader(rebuiltPayload.Bytes()), core.EnvelopeWriteOptions{}); err != nil {
-			return nil, err
-		}
-		return map[string]any{"corruption": corruption, "dependencyMismatch": restoreWith(rebuilt.Bytes())}, nil
+		unsafeDefinition := restoreWith(unsafeArtifact)
+		return map[string]any{"corruption": corruption, "dependencyMismatch": dependencyMismatch, "unsafeDefinition": unsafeDefinition}, nil
 
 	case "observability-privacy-scan":
 		victimSecret := string(c.tenantID) + "-victim-row"
@@ -1500,51 +1828,83 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 		if err != nil {
 			return nil, err
 		}
-		var rowsRestored int64
-		if err := c.admin.QueryRow(ctx, `SELECT count(*) FROM public.tck_items WHERE tenant_id=$1::uuid AND payload='restore-publication-row'`, string(c.tenantKey)).Scan(&rowsRestored); err != nil {
-			return nil, err
-		}
 		tenant, err := control.GetTenantByKey(ctx, c.tenantKey)
 		if err != nil {
 			return nil, err
 		}
-		_ = rowsRestored
-		return map[string]any{"publicationState": string(restored.TargetTenantState), "lifecycleState": string(tenant.State), "restoreKind": string(restored.Kind)}, nil
+		rejected := func(kind core.RestoreKind, state core.TenantLifecycleState) bool {
+			_, err := control.RestoreQueryTenant(ctx, bytes.NewReader(artifact.Bytes()), postgres.QueryRestoreOptions{Policy: postgres.RestoreReplaceAfterQuiescence, Kind: kind, TargetTenantState: state, Inventory: c.inventory})
+			return core.IsCode(err, core.ErrorCodeTenantStateConflict)
+		}
+		sameOwnerArchivedRejected := rejected(core.RestoreKindSameOwnerRepair, core.TenantArchived)
+		restoreTestActiveRejected := rejected(core.RestoreKindRestoreTest, core.TenantActive)
+		restoreTestID := core.TenantId(string(c.tenantID) + "-restore-test")
+		if err := cleanupPostgresTCKTenantID(ctx, c.admin, control, restoreTestID); err != nil {
+			return nil, err
+		}
+		testTenant, err := control.ProvisionTenant(ctx, postgres.ProvisionRequest{TenantID: restoreTestID, Isolation: core.IsolationPostgresQuery})
+		if err != nil {
+			return nil, err
+		}
+		c.provisionedKeys = append(c.provisionedKeys, testTenant.TenantKey)
+		defer func() {
+			_, _ = c.admin.Exec(context.Background(), `DELETE FROM public.tck_items WHERE tenant_id=$1::uuid`, string(testTenant.TenantKey))
+		}()
+		testRestored, err := control.RestoreQueryTenant(ctx, bytes.NewReader(artifact.Bytes()), postgres.QueryRestoreOptions{Policy: postgres.RestoreReplaceAfterQuiescence, Kind: core.RestoreKindRestoreTest, TargetTenantState: core.TenantArchived, TargetTenantKey: testTenant.TenantKey, Inventory: c.inventory})
+		if err != nil {
+			return nil, err
+		}
+		testLifecycle, err := control.GetTenantByKey(ctx, testTenant.TenantKey)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"publicationState":            string(restored.TargetTenantState),
+			"lifecycleState":              string(tenant.State),
+			"restoreKind":                 string(restored.Kind),
+			"restoreTestPublicationState": string(testRestored.TargetTenantState),
+			"restoreTestLifecycleState":   string(testLifecycle.State),
+			"restoreTestNeverActivated":   testRestored.TargetTenantState == core.TenantArchived && testLifecycle.State == core.TenantArchived,
+			"sameOwnerArchivedRejected":   sameOwnerArchivedRejected,
+			"restoreTestActiveRejected":   restoreTestActiveRejected,
+		}, nil
 
 	case "erasure-propagation-gate":
 		var artifact bytes.Buffer
 		if _, err := control.ExportQueryTenant(ctx, c.tenantKey, &artifact, postgres.QueryExportOptions{Inventory: c.inventory}); err != nil {
 			return nil, err
 		}
-		erased, err := control.EraseTenant(ctx, postgres.ErasureOptions{TenantKey: c.tenantKey, Inventory: c.inventory})
-		if err != nil && !core.IsCode(err, core.ErrorCodeTenantStateConflict) {
+		erasureID, err := core.NewUUIDv7()
+		if err != nil {
 			return nil, err
 		}
-		stateOf := func(class string) string {
-			if erased != nil {
-				if raw, ok := erased.Receipt.CopyPropagation[class]; ok {
-					if entry, ok := raw.(map[string]any); ok {
-						state, _ := entry["state"].(string)
-						return state
-					}
-				}
-			}
-			if class == "control-plane" {
-				return "completed"
-			}
-			if class == "export-artifact" {
-				state := ""
-				if queryErr := c.admin.QueryRow(ctx, `SELECT state FROM tenantdb_control.artifact_catalog WHERE tenant_key=$1::uuid AND purpose='export' ORDER BY created_at DESC LIMIT 1`, string(c.tenantKey)).Scan(&state); queryErr == nil {
-					if state == "purge-pending" {
-						return "pending"
-					}
-					if state == "purged" {
-						return "completed"
-					}
-				}
-			}
-			return ""
+		_, eraseErr := control.EraseTenant(ctx, postgres.ErasureOptions{TenantKey: c.tenantKey, Inventory: c.inventory, OperationID: erasureID, SuppressionRequiredUntil: time.Now().UTC().Add(time.Hour)})
+		if eraseErr != nil && !core.IsCode(eraseErr, core.ErrorCodeTenantStateConflict) {
+			return nil, eraseErr
 		}
+		type propagationObservation struct {
+			state  string
+			expiry *time.Time
+		}
+		observations := map[string]propagationObservation{}
+		receiptRows, err := c.admin.Query(ctx, `SELECT copy_class,state,retention_exception_expires_at FROM tenantdb_control.erasure_propagation_receipt WHERE erasure_id=$1::uuid AND tenant_key=$2::uuid`, erasureID, string(c.tenantKey))
+		if err != nil {
+			return nil, err
+		}
+		for receiptRows.Next() {
+			var class, state string
+			var expiry *time.Time
+			if err := receiptRows.Scan(&class, &state, &expiry); err != nil {
+				receiptRows.Close()
+				return nil, err
+			}
+			observations[class] = propagationObservation{state: state, expiry: expiry}
+		}
+		receiptRows.Close()
+		if err := receiptRows.Err(); err != nil {
+			return nil, err
+		}
+		stateOf := func(class string) string { return observations[class].state }
 		var lifecycleState string
 		if err := c.admin.QueryRow(ctx, `SELECT state FROM tenantdb_control.tenant_lifecycle WHERE tenant_key=$1::uuid`, string(c.tenantKey)).Scan(&lifecycleState); err != nil {
 			return nil, err
@@ -1553,7 +1913,33 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 		if err := c.admin.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tenantdb_control.privacy_tombstone WHERE tenant_key=$1::uuid)`, string(c.tenantKey)).Scan(&tombstone); err != nil {
 			return nil, err
 		}
-		return map[string]any{"controlPlaneState": stateOf("control-plane"), "exportArtifactState": stateOf("export-artifact"), "lifecycleState": lifecycleState, "tombstoneRegistered": tombstone}, nil
+		now := time.Now().UTC()
+		retentionValid := func(class string) bool {
+			observation := observations[class]
+			return observation.state == string(core.CopyPropagationRetentionException) && observation.expiry != nil && observation.expiry.After(now)
+		}
+		if err := control.RecordErasurePropagationReceipt(ctx, postgres.ErasurePropagationReceiptOptions{ErasureID: erasureID, TenantKey: c.tenantKey, CopyClass: core.CopyClassExportArtifact, State: core.CopyPropagationCompleted, EvidenceRef: "external-verifier:export-artifact-bytes-destroyed"}); err != nil {
+			return nil, err
+		}
+		pass, err := control.CompleteErasurePropagation(ctx, erasureID)
+		if err != nil {
+			return nil, err
+		}
+		var finalLifecycleState string
+		if err := c.admin.QueryRow(ctx, `SELECT state FROM tenantdb_control.tenant_lifecycle WHERE tenant_key=$1::uuid`, string(c.tenantKey)).Scan(&finalLifecycleState); err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"controlPlaneState":             stateOf("control-plane"),
+			"exportArtifactState":           stateOf("export-artifact"),
+			"lifecycleState":                lifecycleState,
+			"tombstoneRegistered":           tombstone,
+			"controlPlaneBackupState":       stateOf("control-plane-backup"),
+			"logTraceState":                 stateOf("log-trace"),
+			"configuredRetentionExceptions": retentionValid("control-plane-backup") && retentionValid("log-trace"),
+			"propagationPassTransitioned":   pass.Completed && finalLifecycleState == string(core.TenantErased),
+			"finalLifecycleState":           finalLifecycleState,
+		}, nil
 
 	default:
 		return nil, fmt.Errorf("unknown postgres vector operation %q", name)

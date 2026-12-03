@@ -283,6 +283,9 @@ func (s *SchemaScheduler) RunOnce(ctx context.Context) (bool, error) {
 	if err := ValidateMigratorPooler(s.control.cluster.config.MigratorPoolerMode); err != nil {
 		return false, err
 	}
+	if err := s.control.cluster.validateObservedConnectionBudget(ctx, s.control.cluster.control); err != nil {
+		return false, err
+	}
 	permitToken, permitID, err := s.acquirePermit(ctx)
 	if err != nil {
 		if core.IsCode(err, core.ErrorCodeResourceExhausted) {
