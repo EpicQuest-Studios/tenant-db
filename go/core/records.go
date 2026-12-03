@@ -273,20 +273,22 @@ func (v ArtifactState) Validate() error {
 
 // ArtifactRecord is catalog metadata. The object bytes are immutable once published.
 type ArtifactRecord struct {
-	ArtifactId     ArtifactId      `json:"artifactId"`
-	TenantKey      *TenantKey      `json:"tenantKey,omitempty"`
-	DatabaseId     *DatabaseId     `json:"databaseId,omitempty"`
-	Purpose        ArtifactPurpose `json:"purpose"`
-	State          ArtifactState   `json:"state"`
-	Locator        ArtifactLocator `json:"locator"`
-	ManifestSha256 string          `json:"manifestSha256"`
-	RetentionClass string          `json:"retentionClass"`
-	RetainUntil    *time.Time      `json:"retainUntil,omitempty"`
-	LegalHoldId    *string         `json:"legalHoldId,omitempty"`
-	CreatedAt      time.Time       `json:"createdAt"`
-	ValidatedAt    *time.Time      `json:"validatedAt,omitempty"`
-	PurgedAt       *time.Time      `json:"purgedAt,omitempty"`
-	RecordVersion  int64           `json:"recordVersion"`
+	ArtifactId       ArtifactId      `json:"artifactId"`
+	TenantKey        *TenantKey      `json:"tenantKey,omitempty"`
+	DatabaseId       *DatabaseId     `json:"databaseId,omitempty"`
+	Purpose          ArtifactPurpose `json:"purpose"`
+	State            ArtifactState   `json:"state"`
+	Locator          ArtifactLocator `json:"locator"`
+	ManifestSha256   string          `json:"manifestSha256"`
+	StoredByteLength int64           `json:"storedByteLength,omitempty"`
+	StoredSha256     string          `json:"storedSha256,omitempty"`
+	RetentionClass   string          `json:"retentionClass"`
+	RetainUntil      *time.Time      `json:"retainUntil,omitempty"`
+	LegalHoldId      *string         `json:"legalHoldId,omitempty"`
+	CreatedAt        time.Time       `json:"createdAt"`
+	ValidatedAt      *time.Time      `json:"validatedAt,omitempty"`
+	PurgedAt         *time.Time      `json:"purgedAt,omitempty"`
+	RecordVersion    int64           `json:"recordVersion"`
 }
 
 func (r ArtifactRecord) Validate() error {

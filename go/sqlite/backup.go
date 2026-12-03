@@ -377,6 +377,70 @@ func (d *Database) BackupToStaging(ctx context.Context, stagingPath string, opti
 	}, nil
 }
 
+// VacuumRebuildStagedSQLiteImage rebuilds an already closed operation-owned
+// staging image into a fresh target file. VACUUM reconstructs the logical
+// database pages and therefore excludes deleted-row freelist/unallocated bytes
+// from the target. The source is left untouched; callers decide when to discard
+// it after validating the fresh image.
+func VacuumRebuildStagedSQLiteImage(ctx context.Context, sourcePath, targetPath string, cfg Config, level IntegrityLevel) (*BackupReport, error) {
+	op := "sqlite.vacuum-rebuild"
+	ctx = contextOrBackground(ctx)
+	started := time.Now()
+	if level == "" {
+		level = IntegrityQuick
+	}
+	if err := level.Validate(); err != nil {
+		return nil, err
+	}
+	if sourcePath == "" || targetPath == "" || filepath.Clean(sourcePath) == filepath.Clean(targetPath) {
+		return nil, fmt.Errorf("vacuum rebuild requires distinct source and target paths")
+	}
+	if _, err := os.Lstat(targetPath); err == nil {
+		return nil, core.NewError(core.ErrorCodeBackupFailed, op, "vacuum rebuild target already exists", false)
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0o700); err != nil {
+		return nil, err
+	}
+	cleanup := func(err error) (*BackupReport, error) {
+		_ = os.Remove(targetPath)
+		_ = os.Remove(targetPath + "-wal")
+		_ = os.Remove(targetPath + "-shm")
+		return nil, err
+	}
+	db, err := openSQLDB(sourcePath, cfg.withDefaults())
+	if err != nil {
+		return nil, err
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		_ = db.Close()
+		return nil, classifyDriverError(op+".conn", err)
+	}
+	if _, err := conn.ExecContext(ctx, "VACUUM INTO "+quoteSQLiteString(targetPath)); err != nil {
+		_ = conn.Close()
+		_ = db.Close()
+		return cleanup(classifyDriverError(op+".vacuum", err))
+	}
+	if err := conn.Close(); err != nil {
+		_ = db.Close()
+		return cleanup(err)
+	}
+	if err := db.Close(); err != nil {
+		return cleanup(err)
+	}
+	validation, length, digest, err := FinalizeStagedSQLiteImage(ctx, targetPath, cfg, nil, level)
+	if err != nil {
+		return cleanup(err)
+	}
+	identity, schemaState, err := ReadMetadataFile(ctx, targetPath, cfg)
+	if err != nil {
+		return cleanup(err)
+	}
+	return &BackupReport{OutputPath: targetPath, Method: BackupMethodVacuumInto, ByteLength: length, Sha256: digest, Validation: *validation, Identity: identity, SchemaState: schemaState, DurationMS: time.Since(started).Milliseconds()}, nil
+}
+
 // ReadMetadataFile reads identity and schema singleton metadata without making
 // the file serviceable.
 func ReadMetadataFile(ctx context.Context, path string, cfg Config) (IdentityMetadata, SchemaStateMetadata, error) {

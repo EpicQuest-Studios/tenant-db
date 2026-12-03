@@ -64,6 +64,28 @@ func OpenStandalone(ctx context.Context, cfg StandaloneConfig) (*Standalone, err
 	if err != nil {
 		return nil, err
 	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	namespace, nsErr := store.GetPlacementNamespace(ctx, cfg.NamespaceID)
+	if nsErr != nil {
+		if !core.IsCode(nsErr, core.ErrorCodeOwnerNotFound) {
+			_ = store.Close(ctx)
+			return nil, nsErr
+		}
+		namespace, err = store.CreatePlacementNamespace(ctx, core.PlacementNamespace{
+			NamespaceId: cfg.NamespaceID, VirtualShardCount: int(cfg.VirtualShardCount),
+			QueryPhysicalShardGroupSize: core.DefaultQueryPhysicalShardGroupSize,
+			HashAlgorithm:               core.PlacementHashSHA256First8BEModV, HashVersion: 1,
+			State: core.PlacementNamespaceActive, CreatedAt: now, RecordVersion: 1,
+		}, "placement-namespace:"+cfg.NamespaceID)
+		if err != nil {
+			_ = store.Close(ctx)
+			return nil, err
+		}
+	}
+	if namespace.VirtualShardCount != int(cfg.VirtualShardCount) || namespace.HashAlgorithm != core.PlacementHashSHA256First8BEModV || namespace.HashVersion != 1 {
+		_ = store.Close(ctx)
+		return nil, core.NewError(core.ErrorCodeLifecycleOperationConflict, "controlplane.open", "placement namespace hashing policy conflicts with standalone configuration", false)
+	}
 	manager := sqlite.NewManager(cfg.Manager)
 	if err := manager.Start(ctx); err != nil {
 		_ = store.Close(ctx)

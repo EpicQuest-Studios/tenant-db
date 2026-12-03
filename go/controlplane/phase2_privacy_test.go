@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"os"
@@ -168,6 +169,13 @@ func TestPhase2DataSubjectExportContainsOnlySubjectRows(t *testing.T) {
 	}
 	_ = out.Close()
 	_ = stream.Close()
+	payloadBytes, err := os.ReadFile(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(payloadBytes, []byte("b-secret")) {
+		t.Fatal("data-subject export artifact retains deleted subject bytes")
+	}
 	sqlDB, err := sql.Open("sqlite", payload)
 	if err != nil {
 		t.Fatal(err)

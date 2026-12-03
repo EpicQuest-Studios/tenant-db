@@ -300,16 +300,6 @@ func (t *LocalFSTransferTransport) VerifyArtifact(ctx context.Context, locator c
 		return nil, err
 	}
 	verified := manifest.ArtifactId == expected.ArtifactId && length == expected.StoredByteLength && digest == expected.StoredSha256
-	if expected.StoredByteLength == 0 && expected.StoredSha256 == "" {
-		verified = false
-		if sidecar, readErr := os.ReadFile(path + ".sha256"); readErr == nil {
-			var expectedLength int64
-			var expectedDigest string
-			if count, scanErr := fmt.Sscanf(string(sidecar), "%d %s", &expectedLength, &expectedDigest); scanErr == nil && count == 2 {
-				verified = manifest.ArtifactId == expected.ArtifactId && expectedLength == length && expectedDigest == digest
-			}
-		}
-	}
 	result := &core.ArtifactVerificationResult{
 		Verified: verified, StoredByteLength: length, StoredSha256: digest,
 		ManifestSha256:       manifestDigest,

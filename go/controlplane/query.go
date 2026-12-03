@@ -68,7 +68,12 @@ func (s *Standalone) ProvisionQueryTenant(ctx context.Context, req QueryProvisio
 	if err != nil {
 		return nil, err
 	}
-	physicalIndex, firstShard, sharedDatabaseID, err := queryPhysicalMapping(shardID, req.GroupSize)
+	namespace, err := s.Store.GetPlacementNamespace(ctx, s.cfg.NamespaceID)
+	if err != nil {
+		return nil, err
+	}
+	groupSize := uint32(namespace.QueryPhysicalShardGroupSize)
+	physicalIndex, firstShard, sharedDatabaseID, err := queryPhysicalMapping(shardID, groupSize)
 	if err != nil {
 		return nil, err
 	}
@@ -99,11 +104,11 @@ func (s *Standalone) ProvisionQueryTenant(ctx context.Context, req QueryProvisio
 		_, _ = s.Store.PutSchemaUnit(ctx, unit)
 		physicalRecord := core.PhysicalShardRecord{
 			NamespaceId: s.cfg.NamespaceID, PhysicalShardIndex: int(physicalIndex), DatabaseId: sharedDatabaseID,
-			FirstShardId: int(firstShard), ShardCount: int(req.GroupSize), State: core.PhysicalShardActive,
+			FirstShardId: int(firstShard), ShardCount: int(groupSize), State: core.PhysicalShardActive,
 			SchemaUnitId: sharedSchemaUnit, CreatedAt: now, UpdatedAt: now, RecordVersion: 1,
 		}
 		if physicalRecord.ShardCount == 0 {
-			physicalRecord.ShardCount = core.DefaultQueryPhysicalShardGroupSize
+			physicalRecord.ShardCount = int(groupSize)
 		}
 		physical, err = s.Store.CreatePhysicalShard(ctx, physicalRecord, "physical-shard:"+string(sharedDatabaseID))
 		if err != nil {

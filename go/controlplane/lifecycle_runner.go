@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
+	"github.com/EpicQuest-Studios/tenant-db/go/sqlite"
 )
 
 func checkpointString(checkpoint core.JSONObject, key string) string {
@@ -255,45 +256,241 @@ func (s *Standalone) CancelLifecycleOperation(ctx context.Context, operationID c
 	return updated, nil
 }
 
-// RecoverInterruptedOperations fails every durable non-terminal lifecycle
-// operation after a process restart. Recovery is deliberately conservative:
-// an interrupted archive/export is backup evidence failure, an interrupted
-// restore is restore failure, and all other lifecycle kinds use the generic
-// tenant-state conflict code. Retrying the original idempotency key remains
-// possible after this terminal failure evidence is installed.
+// RecoverInterruptedOperations performs state-specific recovery for durable
+// lifecycle operations after a process restart. Recovery is evidence-driven:
+// deletion/quarantine and purge work is resumed when it is deterministic,
+// artifact operations are completed only after their cataloged immutable artifact
+// is validated, and restore/erasure windows that cannot be proven safe fail closed
+// (with erasure tombstones left suppressing). Operations without enough durable
+// checkpoint evidence fail with a kind-specific stable error rather than being
+// incorrectly completed.
 func (s *Standalone) RecoverInterruptedOperations(ctx context.Context) ([]core.LifecycleOperationRecord, error) {
-	page, err := s.Store.ListLifecycleOperations(ctx, core.LifecycleOperationFilter{
-		States: []core.LifecycleOperationState{
-			core.LifecycleOperationPending, core.LifecycleOperationRunning,
-			core.LifecycleOperationBlocked, core.LifecycleOperationWaitingApproval,
-		},
-	}, core.PageRequest{Limit: ptr(500)})
-	if err != nil {
+	recovered := make([]core.LifecycleOperationRecord, 0)
+	cursor := ""
+	for {
+		page, err := s.Store.ListLifecycleOperations(ctx, core.LifecycleOperationFilter{
+			States: []core.LifecycleOperationState{
+				core.LifecycleOperationPending, core.LifecycleOperationRunning,
+				core.LifecycleOperationBlocked, core.LifecycleOperationWaitingApproval,
+			},
+		}, core.PageRequest{Cursor: cursor, Limit: ptr(500)})
+		if err != nil {
+			return nil, err
+		}
+		for _, operation := range page.Items {
+			updated, err := s.recoverInterruptedOperation(ctx, operation)
+			if err != nil {
+				return recovered, err
+			}
+			recovered = append(recovered, *updated)
+		}
+		if page.NextCursor == "" {
+			return recovered, nil
+		}
+		cursor = page.NextCursor
+	}
+}
+
+func (s *Standalone) finishRecoveredOperation(ctx context.Context, operation core.LifecycleOperationRecord, state core.LifecycleOperationState, checkpoint core.JSONObject, code core.ErrorCode) (*core.LifecycleOperationRecord, error) {
+	evidence := map[string]any{"checkpoint": checkpoint}
+	if code != "" {
+		evidence["errorCode"] = string(code)
+	}
+	updated, err := s.Store.CompareAndSwapLifecycleOperation(ctx, operation.OperationId, operation.RecordVersion, core.Transition{
+		ExpectedState: string(operation.State), TargetState: string(state), Evidence: evidence,
+	})
+	if err == nil {
+		return updated, nil
+	}
+	reloaded, loadErr := s.Store.GetLifecycleOperation(ctx, operation.OperationId)
+	if loadErr != nil {
 		return nil, err
 	}
-	recovered := make([]core.LifecycleOperationRecord, 0, len(page.Items))
-	for _, operation := range page.Items {
-		code := core.ErrorCodeTenantStateConflict
-		switch operation.Kind {
-		case core.LifecycleOperationArchive, core.LifecycleOperationExport:
-			code = core.ErrorCodeBackupFailed
-		case core.LifecycleOperationRestore:
-			code = core.ErrorCodeRestoreFailed
-		}
-		updated, err := s.Store.CompareAndSwapLifecycleOperation(ctx, operation.OperationId, operation.RecordVersion, core.Transition{
-			ExpectedState: string(operation.State), TargetState: string(core.LifecycleOperationFailed),
-			Evidence: map[string]any{"errorCode": string(code)},
-		})
-		if err != nil {
-			reloaded, loadErr := s.Store.GetLifecycleOperation(ctx, operation.OperationId)
-			if loadErr != nil {
-				return nil, err
-			}
-			updated = reloaded
-		}
-		recovered = append(recovered, *updated)
+	return reloaded, nil
+}
+
+func (s *Standalone) failRecoveredOperation(ctx context.Context, operation core.LifecycleOperationRecord, code core.ErrorCode) (*core.LifecycleOperationRecord, error) {
+	checkpoint := operation.Checkpoint
+	if checkpoint == nil {
+		checkpoint = core.JSONObject{}
 	}
-	return recovered, nil
+	return s.finishRecoveredOperation(ctx, operation, core.LifecycleOperationFailed, checkpoint, code)
+}
+
+func (s *Standalone) completeRecoveredOperation(ctx context.Context, operation core.LifecycleOperationRecord) (*core.LifecycleOperationRecord, error) {
+	checkpoint := operation.Checkpoint
+	if checkpoint == nil {
+		checkpoint = core.JSONObject{}
+	}
+	return s.finishRecoveredOperation(ctx, operation, core.LifecycleOperationCompleted, checkpoint, "")
+}
+
+func (s *Standalone) recoverInterruptedOperation(ctx context.Context, operation core.LifecycleOperationRecord) (*core.LifecycleOperationRecord, error) {
+	checkpoint := operation.Checkpoint
+	if checkpoint == nil {
+		checkpoint = core.JSONObject{}
+	}
+	switch operation.Kind {
+	case core.LifecycleOperationDelete:
+		tenantKey := operation.TenantKey
+		if targetKey := checkpointString(checkpoint, "targetTenantKey"); targetKey != "" {
+			tenantKey = core.TenantKey(targetKey)
+		}
+		tenant, err := s.Store.GetTenantByKey(ctx, tenantKey)
+		if err != nil {
+			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeTenantStateConflict)
+		}
+		if tenant.Isolation != core.IsolationSQLiteDatabase {
+			// QUERY row deletion requires the application inventory, which is not
+			// durable control-plane data and therefore cannot be guessed after a crash.
+			return s.failRecoveredOperation(ctx, operation, core.ErrorCodePrivacyInventoryMissing)
+		}
+		if _, err := s.deleteTenantFileSetInternal(ctx, operation.TenantKey, operation.Reason); err != nil {
+			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeTenantStateConflict)
+		}
+		return s.completeRecoveredOperation(ctx, operation)
+
+	case core.LifecycleOperationPurge:
+		if err := s.purgeTenantArtifacts(ctx, operation.TenantKey, map[string]any{"operationId": string(operation.OperationId), "recovery": true}); err != nil {
+			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeTenantStateConflict)
+		}
+		tenant, err := s.Store.GetTenantByKey(ctx, operation.TenantKey)
+		if err == nil && tenant.DatabaseId != nil {
+			if err := s.purgeQuarantineCopies(ctx, *tenant.DatabaseId); err != nil {
+				return s.failRecoveredOperation(ctx, operation, core.ErrorCodeTenantStateConflict)
+			}
+		}
+		if err == nil && operation.TargetTenantState != nil && *operation.TargetTenantState == core.TenantPurged && tenant.State != core.TenantPurged {
+			if tenant.State != core.TenantPurging {
+				if tenant, err = s.Store.CompareAndSwapTenant(ctx, tenant.TenantKey, tenant.RecordVersion, core.Transition{TargetState: string(core.TenantPurging)}); err != nil {
+					return s.failRecoveredOperation(ctx, operation, core.ErrorCodeTenantStateConflict)
+				}
+			}
+			if _, err := s.Store.CompareAndSwapTenant(ctx, tenant.TenantKey, tenant.RecordVersion, core.Transition{TargetState: string(core.TenantPurged), Evidence: map[string]any{}}); err != nil {
+				return s.failRecoveredOperation(ctx, operation, core.ErrorCodeTenantStateConflict)
+			}
+		}
+		return s.completeRecoveredOperation(ctx, operation)
+
+	case core.LifecycleOperationArchive, core.LifecycleOperationExport:
+		artifactID := core.ArtifactId(checkpointString(checkpoint, "artifactId"))
+		if artifactID == "" || checkpointString(checkpoint, "artifactCataloged") != "true" {
+			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeBackupFailed)
+		}
+		artifact, err := s.Store.GetArtifactRecord(ctx, artifactID)
+		if err != nil || artifact.State != core.ArtifactStateAvailable || artifact.StoredByteLength == 0 || artifact.StoredSha256 == "" {
+			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeBackupFailed)
+		}
+		header, artifactStream, getErr := s.Artifacts.GetArtifact(ctx, artifact.Locator)
+		if getErr != nil {
+			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeBackupFailed)
+		}
+		_ = artifactStream.Close()
+		header.StoredByteLength = artifact.StoredByteLength
+		header.StoredSha256 = artifact.StoredSha256
+		if _, verifyErr := s.Artifacts.VerifyArtifact(ctx, artifact.Locator, *header); verifyErr != nil {
+			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeBackupFailed)
+		}
+		if operation.Kind == core.LifecycleOperationExport {
+			return s.completeRecoveredOperation(ctx, operation)
+		}
+		tenant, err := s.Store.GetTenantByKey(ctx, operation.TenantKey)
+		if err != nil {
+			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeBackupFailed)
+		}
+		if tenant.State == core.TenantActive || tenant.State == core.TenantSuspended {
+			if tenant, err = s.Store.CompareAndSwapTenant(ctx, tenant.TenantKey, tenant.RecordVersion, core.Transition{TargetState: string(core.TenantArchiving), Evidence: map[string]any{"recovery": true}}); err != nil {
+				return s.failRecoveredOperation(ctx, operation, core.ErrorCodeBackupFailed)
+			}
+		}
+		if tenant.State == core.TenantArchiving {
+			if checkpointString(checkpoint, "primaryPolicy") == "quarantine-primary" && tenant.DatabaseId != nil && tenant.ShardId != nil {
+				s.Manager.MarkDeleting(*tenant.DatabaseId)
+				_, closeReport, evictErr := s.Manager.Evict(ctx, *tenant.DatabaseId, "archive-recovery-primary-quarantine", time.Now().Add(30*time.Second))
+				if evictErr != nil && !core.IsCode(evictErr, core.ErrorCodeOwnerNotFound) && !core.IsCode(evictErr, core.ErrorCodeDatabaseClosed) {
+					return s.failRecoveredOperation(ctx, operation, core.ErrorCodeBackupFailed)
+				}
+				if closeReport.DatabaseID != "" && !closeReport.CloseVerified {
+					return s.failRecoveredOperation(ctx, operation, core.ErrorCodeDatabaseClosed)
+				}
+				if _, err := sqlite.DeletePublishedFileSet(s.cfg.StorageRoot, *tenant.ShardId, *tenant.DatabaseId, &operation.OperationId); err != nil {
+					return s.failRecoveredOperation(ctx, operation, core.ErrorCodeBackupFailed)
+				}
+				if placement, placementErr := s.Store.ResolvePlacement(ctx, *tenant.DatabaseId); placementErr == nil && placement.State != core.PlacementQuarantined {
+					_, _ = s.Store.CompareAndSwapPlacement(ctx, *tenant.DatabaseId, placement.RecordVersion, core.Transition{TargetState: string(core.PlacementQuarantined)})
+				}
+			}
+			if _, err := s.Store.CompareAndSwapTenant(ctx, tenant.TenantKey, tenant.RecordVersion, core.Transition{ExpectedState: string(core.TenantArchiving), TargetState: string(core.TenantArchived)}); err != nil {
+				return s.failRecoveredOperation(ctx, operation, core.ErrorCodeBackupFailed)
+			}
+		} else if tenant.State != core.TenantArchived {
+			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeBackupFailed)
+		}
+		return s.completeRecoveredOperation(ctx, operation)
+
+	case core.LifecycleOperationErase:
+		if erasureID := checkpointString(checkpoint, "erasureId"); erasureID != "" {
+			if record, err := s.Store.GetErasureRecord(ctx, core.ErasureId(erasureID)); err == nil {
+				if record.State == core.ErasureCompleted {
+					return s.completeRecoveredOperation(ctx, operation)
+				}
+				if record.State != core.ErasureFailed && record.State != core.ErasureCancelled {
+					_, _ = s.Store.CompareAndSwapErasure(ctx, record.ErasureId, record.RecordVersion, core.Transition{TargetState: string(core.ErasureFailed), Evidence: map[string]any{"recovery": "interrupted-erasure-failed-closed"}})
+				}
+			}
+		}
+		return s.failRecoveredOperation(ctx, operation, core.ErrorCodeTenantStateConflict)
+
+	case core.LifecycleOperationRestore:
+		// Once publication and schema reconciliation are both durable, recovery can
+		// independently revalidate the committed image and finish placement/tenant
+		// activation. Earlier extraction/materialization/rewrite windows lack enough
+		// durable option evidence to resume safely and therefore fail closed.
+		if checkpointString(checkpoint, "published") != "true" || checkpointString(checkpoint, "schemaReconciled") != "true" {
+			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeRestoreFailed)
+		}
+		tenant, err := s.Store.GetTenantByKey(ctx, operation.TenantKey)
+		if err != nil || tenant.DatabaseId == nil || tenant.ShardId == nil {
+			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeRestoreFailed)
+		}
+		finalPath, pathErr := sqlite.CanonicalDatabasePath(s.cfg.StorageRoot, *tenant.ShardId, *tenant.DatabaseId)
+		if pathErr != nil {
+			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeRestoreFailed)
+		}
+		identity, _, metaErr := sqlite.ReadMetadataFile(ctx, finalPath, s.Manager.Config())
+		if metaErr != nil {
+			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeRestoreFailed)
+		}
+		if _, validateErr := sqlite.ValidateSQLiteImageIntegrity(ctx, finalPath, s.Manager.Config(), &identity, sqlite.IntegrityQuick); validateErr != nil {
+			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeRestoreFailed)
+		}
+		placement, placementErr := s.Store.ResolvePlacement(ctx, *tenant.DatabaseId)
+		if placementErr != nil {
+			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeRestoreFailed)
+		}
+		if placement.State != core.PlacementActive {
+			if _, err := s.Store.CompareAndSwapPlacement(ctx, *tenant.DatabaseId, placement.RecordVersion, core.Transition{TargetState: string(core.PlacementActive), Evidence: map[string]any{"ownerEpoch": placement.OwnerEpoch, "dataReadiness": string(core.DataReadinessLocalReady)}}); err != nil {
+				return s.failRecoveredOperation(ctx, operation, core.ErrorCodeRestoreFailed)
+			}
+		}
+		if err := s.checkErasureSuppression(ctx, tenant.TenantKey); err != nil {
+			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeRestoreFailed)
+		}
+		latest, err := s.Store.GetTenantByKey(ctx, tenant.TenantKey)
+		if err != nil {
+			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeRestoreFailed)
+		}
+		if latest.State == core.TenantRestoring || latest.State == core.TenantArchived {
+			if _, err := s.Store.CompareAndSwapTenant(ctx, tenant.TenantKey, latest.RecordVersion, core.Transition{TargetState: string(core.TenantActive), Evidence: map[string]any{"databaseId": string(*tenant.DatabaseId), "recovery": true}}); err != nil {
+				return s.failRecoveredOperation(ctx, operation, core.ErrorCodeRestoreFailed)
+			}
+		}
+		return s.completeRecoveredOperation(ctx, operation)
+	case core.LifecycleOperationProvision:
+		return s.failRecoveredOperation(ctx, operation, core.ErrorCodeProvisioningFailed)
+	default:
+		return s.failRecoveredOperation(ctx, operation, core.ErrorCodeTenantStateConflict)
+	}
 }
 
 func (s *Standalone) emitAudit(ctx context.Context, eventType, actorRef string, outcome core.AuditOutcome, privacyClass core.AuditPrivacyClass, evidence map[string]any) error {

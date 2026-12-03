@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
+	"sync"
 	"time"
 
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
@@ -122,6 +124,20 @@ func (s *Standalone) ExportTenant(ctx context.Context, tenantKey core.TenantKey,
 			if _, err := sqlite.DeleteRowsNotMatchingDataSubject(opCtx, payloadPath, s.Manager.Config(), *options.Inventory, options.DataSubjectRef, options.SubjectColumns); err != nil {
 				return nil, checkpoint, err
 			}
+			// Ordinary DELETE leaves other subjects' bytes in SQLite freelist and
+			// unallocated pages. Rebuild the scoped staging image through VACUUM INTO
+			// and publish only the fresh compacted file, never the original copy.
+			rebuiltPath := payloadPath + ".vacuumed.db"
+			_ = os.Remove(rebuiltPath)
+			rebuilt, err := sqlite.VacuumRebuildStagedSQLiteImage(opCtx, payloadPath, rebuiltPath, s.Manager.Config(), options.IntegrityLevel)
+			if err != nil {
+				return nil, checkpoint, err
+			}
+			_ = os.Remove(payloadPath)
+			_ = os.Remove(payloadPath + "-wal")
+			_ = os.Remove(payloadPath + "-shm")
+			payloadPath = rebuilt.OutputPath
+			schemaState = rebuilt.SchemaState
 		}
 		var base core.TenantArtifactManifest
 		if current.Isolation == core.IsolationSQLiteQuery {
@@ -286,6 +302,86 @@ func (s *Standalone) OpenArtifactDownload(ctx context.Context, grantID core.Gran
 	if err != nil {
 		return nil, nil, err
 	}
+	completion := newArtifactDownloadCompletionStream(stream, s.Keys, func() error {
+		return s.completeArtifactDownload(context.Background(), grantID)
+	})
+	return manifest, completion, nil
+}
+
+// artifactDownloadCompletionStream is a pass-through tdba1 stream validator.
+// Bytes returned to the caller are simultaneously fed through core.ReadEnvelope
+// into io.Discard. Grant completion is therefore committed only after the raw
+// stream reaches EOF *and* the envelope's compression/digest/authentication
+// checks have succeeded. Closing early or truncating/corrupting bytes never
+// consumes a grant.
+type artifactDownloadCompletionStream struct {
+	inner      io.ReadCloser
+	pipeReader *io.PipeReader
+	pipeWriter *io.PipeWriter
+	validated  chan error
+	once       sync.Once
+	complete   func() error
+	err        error
+}
+
+func newArtifactDownloadCompletionStream(inner io.ReadCloser, keys core.KeyProvider, complete func() error) *artifactDownloadCompletionStream {
+	pipeReader, pipeWriter := io.Pipe()
+	validated := make(chan error, 1)
+	go func() {
+		_, err := core.ReadEnvelope(context.Background(), pipeReader, io.Discard, core.EnvelopeReadOptions{KeyProvider: keys})
+		validated <- err
+	}()
+	return &artifactDownloadCompletionStream{inner: inner, pipeReader: pipeReader, pipeWriter: pipeWriter, validated: validated, complete: complete}
+}
+
+func (s *artifactDownloadCompletionStream) Read(p []byte) (int, error) {
+	if s.err != nil {
+		return 0, s.err
+	}
+	n, readErr := s.inner.Read(p)
+	if n > 0 {
+		if _, err := s.pipeWriter.Write(p[:n]); err != nil {
+			s.err = err
+			return 0, err
+		}
+	}
+	if readErr == io.EOF {
+		_ = s.pipeWriter.Close()
+		validationErr := <-s.validated
+		if validationErr != nil {
+			s.err = validationErr
+			return n, validationErr
+		}
+		s.once.Do(func() { s.err = s.complete() })
+		if s.err != nil {
+			return n, s.err
+		}
+	}
+	return n, readErr
+}
+
+func (s *artifactDownloadCompletionStream) Close() error {
+	_ = s.pipeWriter.Close()
+	_ = s.pipeReader.Close()
+	return s.inner.Close()
+}
+
+// completeArtifactDownload commits grant consumption only after the caller has
+// consumed the immutable envelope through EOF. Envelope authentication failures
+// before EOF therefore never consume grants or produce false success audit.
+func (s *Standalone) completeArtifactDownload(ctx context.Context, grantID core.GrantId) error {
+	op := "controlplane.artifact.download.complete"
+	grant, err := s.Store.GetDownloadGrant(ctx, grantID)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if grant.State != core.DownloadGrantActive {
+		return core.NewError(core.ErrorCodeArtifactAccessDenied, op, "download grant became inactive before completion", false)
+	}
+	if !now.Before(grant.ExpiresAt) {
+		return core.NewError(core.ErrorCodeDownloadGrantExpired, op, "download grant expired before completion", false)
+	}
 	count := grant.DownloadCount + 1
 	target := core.DownloadGrantActive
 	if grant.MaxDownloads != nil && count >= *grant.MaxDownloads {
@@ -293,9 +389,8 @@ func (s *Standalone) OpenArtifactDownload(ctx context.Context, grantID core.Gran
 	}
 	evidence := map[string]any{"downloadCount": count, "lastDownloadedAt": now.Format("2006-01-02T15:04:05.000Z")}
 	if _, err := s.Store.CompareAndSwapDownloadGrant(ctx, grantID, grant.RecordVersion, core.Transition{ExpectedState: string(core.DownloadGrantActive), TargetState: string(target), Evidence: evidence}); err != nil {
-		_ = stream.Close()
-		return nil, nil, err
+		return err
 	}
 	_ = s.emitAudit(ctx, "artifact.download.completed", grant.RequesterRef, core.AuditOutcomeSuccess, core.AuditPrivacyPrivileged, map[string]any{"tenantKey": string(grant.TenantKey)})
-	return manifest, stream, nil
+	return nil
 }
