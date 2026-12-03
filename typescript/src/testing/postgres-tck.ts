@@ -1,4 +1,5 @@
 import { readdir, readFile, writeFile } from "node:fs/promises";
+import diagnosticsChannel from "node:diagnostics_channel";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { canonicalJson, parseJsonWithDuplicateDetection, type JsonObject, type JsonValue } from "../core/canonical-json.js";
@@ -486,6 +487,115 @@ async function operation(name: string, vector: ConformanceVector, context: PgCon
         const transaction=await captureError(async()=>validatePostgresConnectionConfig({url:migratorUrl(context.baseUrl),applicationName:"x",poolerMode:"transaction"},"migrator"));
         const explicit=await captureError(async()=>validatePostgresMigratorPoolerMode("transaction"));
         return ok({direct,transaction,explicit});
+      }
+      case "schema-export-restore-encrypted": {
+        return await context.operator.withConnection(async (c) => {
+          const keyProvider = new LocalKeyProvider({ masterKey: new Uint8Array(32).fill(7) });
+          const encryption = await preparePostgresTdba1Encryption(keyProvider, "pg-schema-tck-key");
+          const exported = await exportPostgresSchemaDump(c, { url: context.baseUrl, applicationName: "pgdump-encrypted-tck" }, { tenantKey: context.tenantKey! as never, schemaName: context.schemaName!, quiesce: true, encryption: encryption.encryption, encryptionMaterial: encryption.material });
+          const lifecycle = await readPostgresTenantLifecycle(c, context.tenantKey! as never);
+          const missingKey = await captureError(() => restorePostgresSchemaDump(c, { artifact: exported.artifact, config: { url: context.baseUrl, applicationName: "pgrestore-missing-key" }, targetTenantKey: context.tenantKey! as never, targetSchemaName: context.schemaName! }));
+          const wrongKeyProvider = new LocalKeyProvider({ masterKey: new Uint8Array(32).fill(8) });
+          const wrongKey = await captureError(() => restorePostgresSchemaDump(c, { artifact: exported.artifact, config: { url: context.baseUrl, applicationName: "pgrestore-wrong-key" }, targetTenantKey: context.tenantKey! as never, targetSchemaName: context.schemaName!, keyProvider: wrongKeyProvider }));
+          const restored = await restorePostgresSchemaDump(c, { artifact: exported.artifact, config: { url: context.baseUrl, applicationName: "pgrestore-encrypted-tck" }, targetTenantKey: context.tenantKey! as never, targetSchemaName: context.schemaName!, keyProvider });
+          return ok({ artifactBytesPositive: exported.artifact.length > 0, encrypted: exported.manifest.encryption !== undefined, lifecycleRestored: lifecycle?.state === "active", missingKey, wrongKey, tablesRestored: restored.tablesRestored, schemaRestored: restored.schemaName === context.schemaName, publicationState: restored.publicationState, validationEvidence: restored.validationEvidenceHash.length === 64, rollbackEvidence: restored.rollbackEvidence.length > 0 });
+        });
+      }
+      case "schema-restore-refusal-negative": {
+        return await context.operator.withConnection(async (c) => {
+          const exported = await exportPostgresSchemaDump(c, { url: context.baseUrl, applicationName: "pgdump-negative-tck" }, { tenantKey: context.tenantKey! as never, schemaName: context.schemaName!, quiesce: false });
+          const restoreWith = async (artifact: Uint8Array) => captureError(() => restorePostgresSchemaDump(c, { artifact, config: { url: context.baseUrl, applicationName: "pgrestore-negative-tck" }, targetTenantKey: context.tenantKey! as never, targetSchemaName: context.schemaName! }));
+          const corrupted = new Uint8Array(exported.artifact);
+          corrupted[corrupted.length - 1] = corrupted[corrupted.length - 1]! ^ 1;
+          const corruption = await restoreWith(corrupted);
+          const decoded = decodeTdba1Envelope(exported.artifact);
+          const tarValidation = validateTdbtar1Archive(decoded.payload);
+          const members = new Map(tarValidation.entries.map((entry) => [entry.name, decoded.payload.slice(entry.dataOffset, entry.dataOffset + entry.byteLength)]));
+          const dependencyBytes = new Uint8Array(members.get("shared-dependencies.json")!);
+          const dependencyDocument = JSON.parse(new TextDecoder().decode(dependencyBytes)) as Record<string, unknown>;
+          dependencyDocument.schemaName = `${String(dependencyDocument.schemaName)}_evil`;
+          const tar = buildTdbtar1Archive([
+            { name: "schema.dump", data: new Uint8Array(members.get("schema.dump")!) },
+            { name: "shared-dependencies.json", data: new TextEncoder().encode(JSON.stringify(dependencyDocument)) },
+          ]);
+          const header = { ...decoded.header, payloadByteLength: BigInt(tar.length), payloadSha256: createHash("sha256").update(tar).digest("hex") };
+          const dependencyMismatch = await restoreWith(encodeTdba1Envelope(header, tar).bytes);
+          return ok({ corruption, dependencyMismatch });
+        });
+      }
+      case "observability-privacy-scan": {
+        const events: unknown[] = [];
+        const collect = (message: unknown) => { events.push(message); };
+        const queryChannel = diagnosticsChannel.tracingChannel("tenantdb:postgres:query");
+        queryChannel.start.subscribe(collect as never);
+        queryChannel.end.subscribe(collect as never);
+        queryChannel.asyncStart.subscribe(collect as never);
+        queryChannel.asyncEnd.subscribe(collect as never);
+        queryChannel.error.subscribe(collect as never);
+        try {
+          await context.runtime.withTenant(tenantContext(context), async (db) => db.query(`SELECT $1::text AS probe`, ["victim-secret"]));
+        } finally {
+          queryChannel.start.unsubscribe(collect as never);
+          queryChannel.end.unsubscribe(collect as never);
+          queryChannel.asyncStart.unsubscribe(collect as never);
+          queryChannel.asyncEnd.unsubscribe(collect as never);
+          queryChannel.error.unsubscribe(collect as never);
+        }
+        const serialize = (value: unknown) => JSON.stringify(value, (_key, item) => typeof item === "bigint" ? item.toString() : item) ?? "";
+        const diagnosticsText = serialize(events);
+        const telemetryText = serialize(context.runtime.pool.telemetry());
+        const forbidden = [String(context.tenantId), "victim-secret", "runtimepass", "controlpass", "migratorpass", "auditorpass"];
+        const auditRows = await context.control.withConnection(async (c) => c.query<Record<string, unknown>>(`SELECT event_id,event_type,actor_ref,operation_id,artifact_id,outcome,reason,evidence_hash,privacy_class FROM tenantdb_control.control_audit_event`));
+        const auditText = serialize(auditRows);
+        const leaks = (text: string) => forbidden.filter((needle) => text.includes(needle));
+        return ok({
+          diagnosticsObserved: events.length > 0,
+          auditRowsWithoutLeaks: leaks(auditText).length === 0,
+          diagnosticsWithoutLeaks: leaks(diagnosticsText).length === 0,
+          metricsWithoutLeaks: leaks(telemetryText).length === 0,
+          tenantIdRawScanClean: !auditText.includes(String(context.tenantId)) && !diagnosticsText.includes(String(context.tenantId)) && !telemetryText.includes(String(context.tenantId)),
+        });
+      }
+      case "object-governance-shared": {
+        return await context.operator.withConnection(async (c) => {
+          const schema = context.schemaName!;
+          await c.execute(`DROP EXTENSION IF EXISTS citext CASCADE`).catch(() => 0n);
+          await c.execute(`DROP FUNCTION IF EXISTS public.tck_shared_probe_fn() CASCADE`).catch(() => 0n);
+          await c.execute(`DROP SEQUENCE IF EXISTS public.tck_shared_probe_seq CASCADE`).catch(() => 0n);
+          await c.execute(`CREATE SEQUENCE public.tck_shared_probe_seq`);
+          await c.execute(`CREATE FUNCTION public.tck_shared_probe_fn() RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT 1'`);
+          const baseline = await verifyPostgresObjectGovernance(c, { schemaNames: [schema] });
+          await c.execute(`ALTER SEQUENCE public.tck_shared_probe_seq OWNER TO tenantdb_runtime`);
+          await c.execute(`ALTER FUNCTION public.tck_shared_probe_fn() OWNER TO tenantdb_runtime`);
+          const sharedViolated = await verifyPostgresObjectGovernance(c, { schemaNames: [schema] });
+          await c.execute(`DROP FUNCTION public.tck_shared_probe_fn() CASCADE`);
+          await c.execute(`DROP SEQUENCE public.tck_shared_probe_seq CASCADE`);
+          await c.execute(`CREATE EXTENSION citext SCHEMA ${schema}`);
+          const extensionViolated = await verifyPostgresObjectGovernance(c, { schemaNames: [schema] });
+          await c.execute(`DROP EXTENSION citext CASCADE`);
+          const restored = await verifyPostgresObjectGovernance(c, { schemaNames: [schema] });
+          return ok({ extensionDetected: extensionViolated.extensionViolations.length > 0 && !extensionViolated.valid, sharedObjectsDetected: sharedViolated.sharedObjectViolations.length >= 2 && !sharedViolated.valid, restoredValid: restored.valid, sharedObjectsCheckedPositive: baseline.sharedObjectsChecked > 0 });
+        });
+      }
+      case "restore-publication-state": {
+        await context.runtime.withTenant(tenantContext(context), async (db) => db.execute(`INSERT INTO tck_items(id,tenant_id,payload) VALUES(31,$1,'publication')`, [context.tenantKey as never]));
+        return await context.control.withConnection(async (c) => {
+          const isolation = vector.mode === "postgres-schema" ? "postgres-schema" as const : "postgres-query" as const;
+          const exported = await exportPostgresTenantBundle(c, { tenantKey: context.tenantKey! as never, isolation, inventory: inventoryFor(vector, context), ...(context.schemaName === undefined ? {} : { schemaName: context.schemaName }) });
+          await c.execute(`DELETE FROM public.tck_items WHERE id=31`);
+          const restored = await restorePostgresTenantBundle(c, { artifact: exported.artifact, expectedTenantKey: context.tenantKey! as never, targetTenantKey: context.tenantKey! as never, isolation, inventory: inventoryFor(vector, context), conflictPolicy: "replace-tenant-after-quiescence", publicationState: "suspended" });
+          const lifecycle = await readPostgresTenantLifecycle(c, context.tenantKey! as never);
+          return ok({ publicationState: restored.publicationState, lifecycleState: lifecycle?.state ?? null, restoreKind: restored.restoreKind });
+        });
+      }
+      case "erasure-propagation-gate": {
+        return await context.control.withConnection(async (c) => {
+          const isolation = vector.mode === "postgres-schema" ? "postgres-schema" as const : "postgres-query" as const;
+          await exportPostgresTenantBundle(c, { tenantKey: context.tenantKey! as never, isolation, inventory: inventoryFor(vector, context), ...(context.schemaName === undefined ? {} : { schemaName: context.schemaName }) });
+          const erased = await erasePostgresTenantData(c, { tenantKey: context.tenantKey! as never, isolation, inventory: inventoryFor(vector, context), ...(context.schemaName === undefined ? {} : { schemaName: context.schemaName }) });
+          const lifecycle = await readPostgresTenantLifecycle(c, context.tenantKey! as never);
+          return ok({ lifecycleState: lifecycle?.state ?? null, exportArtifactState: erased.copyPropagation?.["export-artifact"]?.state ?? null, controlPlaneState: erased.copyPropagation?.["control-plane"]?.state ?? null, tombstoneRegistered: erased.tombstoneRegistered });
+        });
       }
       default:
         return err(new Error(`unknown operation ${name}`));

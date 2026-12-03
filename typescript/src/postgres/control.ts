@@ -26,6 +26,7 @@ export const POSTGRES_CONTROL_SCHEMA_SQL = [
   `ALTER TABLE IF EXISTS tenantdb_control.schema_migration_catalog OWNER TO tenantdb_admin`,
   `ALTER TABLE IF EXISTS tenantdb_control.migration_permit OWNER TO tenantdb_admin`,
   `ALTER TABLE IF EXISTS tenantdb_control.erasure_checkpoint OWNER TO tenantdb_admin`,
+  `ALTER TABLE IF EXISTS tenantdb_control.erasure_propagation_receipt OWNER TO tenantdb_admin`,
   `ALTER TABLE IF EXISTS tenantdb_control.privacy_tombstone OWNER TO tenantdb_admin`,
   `ALTER TABLE IF EXISTS tenantdb_control.control_audit_event OWNER TO tenantdb_admin`,
   `ALTER TABLE IF EXISTS tenantdb_control.artifact_catalog OWNER TO tenantdb_admin`,
@@ -63,7 +64,6 @@ export const POSTGRES_CONTROL_SCHEMA_SQL = [
     last_error text,
     updated_at timestamptz NOT NULL DEFAULT now()
   )`,
-  `ALTER TABLE tenantdb_control.tenant_schema_state DROP COLUMN IF EXISTS next_retry_at`,
   `CREATE TABLE IF NOT EXISTS tenantdb_control.schema_migration_catalog (
     schema_unit_id text PRIMARY KEY REFERENCES tenantdb_control.tenant_schema_state(schema_unit_id) ON DELETE CASCADE,
     desired_sql text NOT NULL,
@@ -146,6 +146,19 @@ export const POSTGRES_CONTROL_SCHEMA_SQL = [
         ALTER COLUMN immutable DROP NOT NULL;
     END IF;
   END $$`,
+  `CREATE TABLE IF NOT EXISTS tenantdb_control.erasure_propagation_receipt (
+    erasure_id uuid NOT NULL,
+    tenant_key uuid NOT NULL,
+    copy_class text NOT NULL,
+    state text NOT NULL CHECK (state IN ('pending','in-progress','completed','blocked','not-applicable','retention-exception')),
+    evidence_ref text NOT NULL,
+    receipt_hash text NOT NULL CHECK (receipt_hash ~ '^[0-9a-f]{64}$'),
+    retention_exception_expires_at timestamptz,
+    verified_at timestamptz NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (erasure_id, copy_class)
+  )`,
+  `ALTER TABLE IF EXISTS tenantdb_control.erasure_propagation_receipt OWNER TO tenantdb_admin`,
   `CREATE TABLE IF NOT EXISTS tenantdb_control.download_grants (
     grant_id text PRIMARY KEY,
     artifact_id text NOT NULL,

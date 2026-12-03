@@ -2,7 +2,7 @@ import { assertOperationCanStart, type CallOptions } from "../core/call-options.
 import { parseTenantId, parseTenantKey, type TenantKey } from "../core/ids.js";
 import type { ExecuteResult, SqlBindParameters, TenantDatabase, TenantTransaction, TransactionOptions } from "../core/tenant-api.js";
 import type { TenantContext } from "../core/ports.js";
-import { assertPostgresConnectionBudget } from "./budget.js";
+import { assertPostgresConnectionBudget, observePostgresConnectionUtilization } from "./budget.js";
 import { createPostgresJsPool, type PostgresLowLevelConnection } from "./driver.js";
 import { admitPostgresTenantTransaction } from "./control.js";
 import { mapPostgresError } from "./errors.js";
@@ -257,7 +257,7 @@ export class PostgresTenantRuntime {
     validatePostgresConnectionConfig(options.connection, "runtime", { profile: validated.profile, releaseMode: validated.releaseMode, closedProfileProof: options.closedProfileProof === true });
     this.strongSql = strongIsolation;
     this.releaseMode = validated.releaseMode;
-    this.pool = new PostgresPool(createPostgresJsPool(options.connection), options.connection, this.releaseMode, options.expectedSearchPath);
+    this.pool = new PostgresPool(createPostgresJsPool(options.connection, { purpose: "runtime", profile: validated.profile, releaseMode: validated.releaseMode, closedProfileProof: options.closedProfileProof === true }), options.connection, this.releaseMode, options.expectedSearchPath);
   }
 
   private validateContext(context: TenantContext | PostgresTenantContext, op: string): PostgresTenantContext {
@@ -313,6 +313,17 @@ export class PostgresTenantRuntime {
     assertOperationCanStart(options, op);
     const validated = this.validateContext(context, op);
     return await callback(new PostgresTenantDatabaseFacade(this, validated));
+  }
+
+  /** Runtime connection-budget feedback check. Construction performs the
+   * synchronous declared-topology check; this async check adds measured
+   * pg_stat_activity utilization, including tenantdb_migrator use, before a
+   * production runtime starts serving or while it is running. */
+  async assertObservedConnectionBudget(): Promise<void> {
+    if (this.options.connectionBudget === undefined) return;
+    await this.pool.withConnection(async (connection) => {
+      assertPostgresConnectionBudget(this.options.connectionBudget!, await observePostgresConnectionUtilization(connection));
+    }, "postgres.runtime.budget");
   }
 
   async close(options?: CallOptions): Promise<void> {

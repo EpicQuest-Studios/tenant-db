@@ -1,6 +1,6 @@
 [
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -31,7 +31,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -63,7 +63,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -97,7 +97,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -130,7 +130,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -182,7 +182,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -227,7 +227,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -264,7 +264,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -298,7 +298,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -331,7 +331,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -364,7 +364,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -395,7 +395,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -440,7 +440,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -472,7 +472,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -506,7 +506,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -541,7 +541,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -575,7 +575,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -609,7 +609,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -665,7 +665,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -700,7 +700,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -733,7 +733,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -775,7 +775,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -809,7 +809,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -861,7 +861,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -899,7 +899,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -938,7 +938,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -977,7 +977,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md §11",
+    "specRef": "SPEC-PG.md \u00a711",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -1006,6 +1006,200 @@
             "unlockAllResult": {
               "unexpected": true
             }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "specRef": "SPEC-PG.md \u00a711",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "id": "TDB-PG3-MAND-028",
+    "mode": "postgres-schema",
+    "setup": {
+      "tenantId": "tdb-pg3-mand-028"
+    },
+    "operations": [
+      {
+        "op": "schema-export-restore-encrypted"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "artifactBytesPositive": true,
+            "encrypted": true,
+            "lifecycleRestored": true,
+            "missingKey": {
+              "code": "ARTIFACT_ACCESS_DENIED"
+            },
+            "wrongKey": {
+              "code": "ARTIFACT_CORRUPT"
+            },
+            "tablesRestored": 1,
+            "schemaRestored": true,
+            "publicationState": "active",
+            "validationEvidence": true,
+            "rollbackEvidence": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "specRef": "SPEC-PG.md \u00a711",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "id": "TDB-PG3-MAND-029",
+    "mode": "postgres-schema",
+    "setup": {
+      "tenantId": "tdb-pg3-mand-029"
+    },
+    "operations": [
+      {
+        "op": "schema-restore-refusal-negative"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "corruption": {
+              "code": "ARTIFACT_CORRUPT"
+            },
+            "dependencyMismatch": {
+              "code": "ARTIFACT_CORRUPT"
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "specRef": "SPEC-PG.md \u00a711",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "id": "TDB-PG3-MAND-030",
+    "mode": "postgres-query",
+    "setup": {
+      "tenantId": "tdb-pg3-mand-030"
+    },
+    "operations": [
+      {
+        "op": "observability-privacy-scan"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "diagnosticsObserved": true,
+            "auditRowsWithoutLeaks": true,
+            "diagnosticsWithoutLeaks": true,
+            "metricsWithoutLeaks": true,
+            "tenantIdRawScanClean": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "specRef": "SPEC-PG.md \u00a711",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "id": "TDB-PG3-MAND-031",
+    "mode": "postgres-schema",
+    "setup": {
+      "tenantId": "tdb-pg3-mand-031"
+    },
+    "operations": [
+      {
+        "op": "object-governance-shared"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "extensionDetected": true,
+            "restoredValid": true,
+            "sharedObjectsCheckedPositive": true,
+            "sharedObjectsDetected": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "specRef": "SPEC-PG.md \u00a711",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "id": "TDB-PG3-MAND-032",
+    "mode": "postgres-query",
+    "setup": {
+      "tenantId": "tdb-pg3-mand-032"
+    },
+    "operations": [
+      {
+        "op": "restore-publication-state"
+      },
+      {
+        "op": "erasure-propagation-gate"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "publicationState": "suspended",
+            "lifecycleState": "suspended",
+            "restoreKind": "same-owner-repair"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "lifecycleState": "erasing",
+            "exportArtifactState": "pending",
+            "controlPlaneState": "completed",
+            "tombstoneRegistered": true
           }
         }
       ]

@@ -32,6 +32,8 @@ export interface PostgresTableExportSpec {
 interface InventoryResolvedTable extends PostgresTableExportSpec { readonly logicalName: string; readonly include: boolean }
 type ArtifactInput = Uint8Array | AsyncIterable<Uint8Array>;
 export type PostgresQueryRestoreConflictPolicy = "fail-on-existing" | "replace-tenant-after-quiescence" | "import-as-new-tenant";
+export type PostgresRestoreKind = "same-owner-repair" | "restore-failover" | "archive-restore" | "export-import" | "restore-test";
+export type PostgresRestorePublicationState = "active" | "suspended" | "archived";
 
 const sha256Stream = async (file: string): Promise<{ bytes: number; hex: string }> => {
   const hash = createHash("sha256");
@@ -276,15 +278,32 @@ function resolveConflictPolicy(input: { conflictPolicy?: PostgresQueryRestoreCon
   throw postgresError("TENANT_UNAUTHORIZED", "postgres.restore.policy", "an explicit restore conflict policy is required");
 }
 
+function resolveRestorePublication(input: { conflictPolicy: PostgresQueryRestoreConflictPolicy; restoreKind?: PostgresRestoreKind; publicationState?: PostgresRestorePublicationState }): { kind: PostgresRestoreKind; state: PostgresRestorePublicationState } {
+  const kind = input.restoreKind ?? (input.conflictPolicy === "import-as-new-tenant" ? "export-import" : "same-owner-repair");
+  const requested = input.publicationState ?? (kind === "restore-test" ? "archived" : "active");
+  const allowed: Readonly<Record<PostgresRestoreKind, readonly PostgresRestorePublicationState[]>> = {
+    "same-owner-repair": ["active", "suspended"],
+    "restore-failover": ["active", "suspended"],
+    "archive-restore": ["active", "suspended", "archived"],
+    "export-import": ["active", "suspended"],
+    "restore-test": ["archived"],
+  };
+  if (!allowed[kind].includes(requested)) {
+    throw postgresError("TENANT_STATE_CONFLICT", "postgres.restore.policy", `restore kind ${kind} cannot publish tenant state ${requested}`);
+  }
+  return { kind, state: requested };
+}
+
 export async function restorePostgresTenantBundle(
   connection: PostgresLowLevelConnection,
   input: {
     readonly artifact: ArtifactInput; readonly isolation: PostgresIsolationMode; readonly targetTenantKey: TenantKey; readonly targetSchemaName?: string; readonly expectedTenantKey?: TenantKey;
-    readonly inventory?: TenantDataInventory; readonly conflictPolicy?: PostgresQueryRestoreConflictPolicy; readonly importAsNewTenant?: boolean; readonly encryptionMaterial?: Tdba1EncryptionMaterial; readonly keyProvider?: KeyProvider; readonly tempDir?: string;
+    readonly inventory?: TenantDataInventory; readonly conflictPolicy?: PostgresQueryRestoreConflictPolicy; readonly importAsNewTenant?: boolean; readonly restoreKind?: PostgresRestoreKind; readonly publicationState?: PostgresRestorePublicationState; readonly encryptionMaterial?: Tdba1EncryptionMaterial; readonly keyProvider?: KeyProvider; readonly tempDir?: string;
   },
-): Promise<{ readonly restoredTables: readonly string[]; readonly rowsInserted: bigint; readonly artifactTenantKey: TenantKey; readonly policy: PostgresQueryRestoreConflictPolicy }> {
+): Promise<{ readonly restoredTables: readonly string[]; readonly rowsInserted: bigint; readonly artifactTenantKey: TenantKey; readonly policy: PostgresQueryRestoreConflictPolicy; readonly restoreKind: PostgresRestoreKind; readonly publicationState: PostgresRestorePublicationState }> {
   const op = "postgres.restore.copy-bundle";
   const policy = resolveConflictPolicy(input);
+  const publication = resolveRestorePublication({ ...input, conflictPolicy: policy });
   if (input.inventory === undefined) throw postgresError("PRIVACY_INVENTORY_MISSING", op, "restore requires the mandatory tenant data inventory");
   const dir = await mkdtemp(path.join(input.tempDir ?? tmpdir(), "tenantdb-pg-restore-"));
   try {
@@ -405,7 +424,7 @@ export async function restorePostgresTenantBundle(
         }
         restored.push(targetName);
       }
-      await connection.execute(`UPDATE tenantdb_control.tenant_lifecycle SET state='active',lifecycle_generation=CASE WHEN $2 THEN lifecycle_generation+1 ELSE lifecycle_generation END,record_version=record_version+1,updated_at=now() WHERE tenant_key=$1::uuid`, [targetTenantKey, policy === "import-as-new-tenant"]);
+      await connection.execute(`UPDATE tenantdb_control.tenant_lifecycle SET state=$2,lifecycle_generation=CASE WHEN $3 THEN lifecycle_generation+1 ELSE lifecycle_generation END,record_version=record_version+1,updated_at=now() WHERE tenant_key=$1::uuid`, [targetTenantKey, publication.state, policy === "import-as-new-tenant"]);
       await connection.execute(`DROP SCHEMA ${quotePostgresIdentifier(stage)} CASCADE`);
       await connection.execute("COMMIT");
       await emitPostgresControlAuditEvent(connection, { eventType: "postgres.restore.copy-bundle", actorRef: "postgres-control-plane", outcome: "success", tenantKey: targetTenantKey, artifactId: first.header.artifactId });
@@ -413,6 +432,6 @@ export async function restorePostgresTenantBundle(
       await connection.execute("ROLLBACK").catch(() => 0n);
       throw error;
     }
-    return { restoredTables: restored, rowsInserted, artifactTenantKey, policy };
+    return { restoredTables: restored, rowsInserted, artifactTenantKey, policy, restoreKind: publication.kind, publicationState: publication.state };
   } finally { await rm(dir, { recursive: true, force: true }); }
 }

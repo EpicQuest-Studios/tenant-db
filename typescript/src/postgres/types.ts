@@ -134,6 +134,9 @@ export interface PostgresObjectGovernanceReport {
   readonly ownerViolations: readonly string[];
   readonly securityDefinerFunctions: readonly string[];
   readonly defaultPrivilegesPresent: boolean;
+  readonly extensionViolations: readonly string[];
+  readonly sharedObjectViolations: readonly string[];
+  readonly sharedObjectsChecked: number;
 }
 
 export interface PostgresLifecycleOperationRow {

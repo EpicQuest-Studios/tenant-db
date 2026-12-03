@@ -1,9 +1,41 @@
+import { createHash } from "node:crypto";
+import diagnosticsChannel from "node:diagnostics_channel";
 import type { Readable, Writable } from "node:stream";
 import { Readable as NodeReadable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import postgres, { type ReservedSql, type Sql } from "postgres";
 import type { PostgresConnectionConfig } from "./types.js";
 import { postgresError } from "./keys.js";
+import { validatePostgresConnectionConfig } from "./pool-validation.js";
+
+const tenantDbQueryChannel = diagnosticsChannel.tracingChannel("tenantdb:postgres:query");
+
+function publishSanitizedQueryStart(operation: string, text: string, parameterCount: number): Record<string, unknown> {
+  const event = {
+    operation,
+    queryHash: createHash("sha256").update(text).digest("hex"),
+    queryByteLength: new TextEncoder().encode(text).length,
+    parameterCount,
+    startedAt: new Date().toISOString(),
+  };
+  tenantDbQueryChannel.start.publish(event);
+  return event;
+}
+
+function publishSanitizedQueryEnd(event: Record<string, unknown>, outcome: { rowCount?: number; command?: string }): void {
+  const completed = { ...event, completedAt: new Date().toISOString(), ...(outcome.rowCount === undefined ? {} : { rowCount: outcome.rowCount }), ...(outcome.command === undefined ? {} : { command: outcome.command }) };
+  tenantDbQueryChannel.end.publish(completed);
+  tenantDbQueryChannel.asyncStart.publish(completed);
+  tenantDbQueryChannel.asyncEnd.publish(completed);
+}
+
+function publishSanitizedQueryError(event: Record<string, unknown>, error: unknown): void {
+  const failed = { ...event, completedAt: new Date().toISOString(), errorCode: typeof error === "object" && error !== null && "code" in error ? String((error as { code?: unknown }).code) : "unknown" };
+  tenantDbQueryChannel.end.publish(failed);
+  tenantDbQueryChannel.asyncStart.publish(failed);
+  tenantDbQueryChannel.error.publish(failed);
+  tenantDbQueryChannel.asyncEnd.publish(failed);
+}
 
 export interface PostgresRows<T> extends Array<T> {
   readonly count?: number;
@@ -18,6 +50,8 @@ export interface PostgresLowLevelConnection {
   cursor<T = Record<string, unknown>>(text: string, params: readonly unknown[] | undefined, batchSize: number): AsyncIterable<T>;
   cursorBatches<T = Record<string, unknown>>(text: string, params: readonly unknown[] | undefined, batchSize: number): AsyncIterable<readonly T[]>;
   release(): void;
+  /** Close this backend through driver-supported pool semantics instead of self-terminating it. */
+  close(): Promise<void>;
 }
 
 export interface PostgresLowLevelPool {
@@ -40,14 +74,28 @@ class PostgresJsReservedConnection implements PostgresLowLevelConnection {
 
   async query<T = Record<string, unknown>>(text: string, params: readonly unknown[] = []): Promise<readonly T[]> {
     this.assertOpen();
-    const rows = await this.reserved.unsafe(text, params as never[]);
-    return rows as unknown as readonly T[];
+    const event = publishSanitizedQueryStart("query", text, params.length);
+    try {
+      const rows = await this.reserved.unsafe(text, params as never[]);
+      publishSanitizedQueryEnd(event, { rowCount: rows.length, command: rows.command });
+      return rows as unknown as readonly T[];
+    } catch (error) {
+      publishSanitizedQueryError(event, error);
+      throw error;
+    }
   }
 
   async execute(text: string, params: readonly unknown[] = []): Promise<bigint> {
     this.assertOpen();
-    const rows = await this.reserved.unsafe(text, params as never[]);
-    return BigInt(rows.count ?? rows.length ?? 0);
+    const event = publishSanitizedQueryStart("execute", text, params.length);
+    try {
+      const rows = await this.reserved.unsafe(text, params as never[]);
+      publishSanitizedQueryEnd(event, { rowCount: rows.count ?? rows.length ?? 0, command: rows.command });
+      return BigInt(rows.count ?? rows.length ?? 0);
+    } catch (error) {
+      publishSanitizedQueryError(event, error);
+      throw error;
+    }
   }
 
   async copyToStdout(text: string): Promise<Readable> {
@@ -84,13 +132,36 @@ class PostgresJsReservedConnection implements PostgresLowLevelConnection {
       this.reserved.release();
     }
   }
+
+  /** postgres.js deliberately closes a reserved backend rather than reusing it
+   * when release observes a non-idle transaction status.  We await BEGIN so the
+   * ReadyForQuery status is visible to the driver, then release; this uses the
+   * driver's own connection lifecycle instead of pg_terminate_backend(). */
+  async close(): Promise<void> {
+    if (this.released) return;
+    try {
+      await this.reserved.unsafe("BEGIN");
+    } catch {
+      // A broken backend is already being closed by the driver; release below is idempotent.
+    }
+    this.release();
+  }
 }
 
 export class PostgresJsPool implements PostgresLowLevelPool {
   private readonly sql: Sql<Record<string, never>>;
   private ended = false;
 
-  constructor(config: PostgresConnectionConfig) {
+  constructor(
+    config: PostgresConnectionConfig,
+    validation: {
+      readonly purpose?: "runtime" | "control" | "migrator" | "operator";
+      readonly profile?: "closed-tenant-api" | "arbitrary-raw-sql" | "benchmark-trusted";
+      readonly releaseMode?: "strict" | "controlled" | "unsafe-no-reset";
+      readonly closedProfileProof?: boolean;
+    } = {},
+  ) {
+    validatePostgresConnectionConfig(config, validation.purpose ?? config.purpose ?? "runtime", validation);
     const startup: Record<string, string | number | boolean> = {
       application_name: config.applicationName,
       ...(config.statementTimeoutMs === undefined ? {} : { statement_timeout: config.statementTimeoutMs }),
@@ -135,6 +206,14 @@ export class PostgresJsPool implements PostgresLowLevelPool {
   }
 }
 
-export function createPostgresJsPool(config: PostgresConnectionConfig): PostgresJsPool {
-  return new PostgresJsPool(config);
+export function createPostgresJsPool(
+  config: PostgresConnectionConfig,
+  validation: {
+    readonly purpose?: "runtime" | "control" | "migrator" | "operator";
+    readonly profile?: "closed-tenant-api" | "arbitrary-raw-sql" | "benchmark-trusted";
+    readonly releaseMode?: "strict" | "controlled" | "unsafe-no-reset";
+    readonly closedProfileProof?: boolean;
+  } = {},
+): PostgresJsPool {
+  return new PostgresJsPool(config, validation);
 }

@@ -30,8 +30,8 @@ export function evaluatePostgresConnectionBudget(declaration: PostgresConnection
   return { valid: findings.length === 0, serverConnectionsRequired, effectiveServerLimit, remainingHeadroom, applicationConnections, reconciliationConnections, findings };
 }
 
-export function assertPostgresConnectionBudget(declaration: PostgresConnectionBudgetDeclaration): PostgresConnectionBudgetEvaluation {
-  const evaluation = evaluatePostgresConnectionBudget(declaration);
+export function assertPostgresConnectionBudget(declaration: PostgresConnectionBudgetDeclaration, observedUtilization?: PostgresObservedConnectionUtilization): PostgresConnectionBudgetEvaluation {
+  const evaluation = evaluatePostgresConnectionBudget(declaration, observedUtilization);
   if (!evaluation.valid) {
     throw postgresError("RESOURCE_EXHAUSTED", "postgres.budget.validate", "declared PostgreSQL topology exceeds the connection budget", false, { findings: [...evaluation.findings] });
   }

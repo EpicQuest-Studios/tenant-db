@@ -218,7 +218,43 @@ export async function verifyPostgresObjectGovernance(
     const name = `${String(row.schema_name)}.${String(row.function_name)}(${String(row.args ?? "")})`;
     if (row.runtime_execute === true && !allow.has(name)) findings.push(`runtime-function-execute-unapproved:${name}`);
   }
+  const extensionRows = await connection.query<Record<string, unknown>>(
+    `SELECT e.extname,e.extversion,n.nspname AS schema_name,pg_get_userbyid(e.extowner) AS owner
+     FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace WHERE e.extname<>'plpgsql' ORDER BY e.extname`);
+  const extensionViolations: string[] = [];
+  for (const row of extensionRows) {
+    const label = `${String(row.extname)}@${String(row.schema_name)}:${String(row.extversion)}`;
+    const inTenantSchema = String(row.schema_name).match(/^t_[0-9a-f]{32}$/) !== null || schemas.includes(String(row.schema_name));
+    if (inTenantSchema) {
+      extensionViolations.push(label);
+      findings.push(`extension-inside-tenant-schema:${label}`);
+    }
+    if (["tenantdb_runtime","tenantdb_owner","tenantdb_control","tenantdb_migrator"].includes(String(row.owner))) {
+      extensionViolations.push(label);
+      findings.push(`extension-owner:${label}:${String(row.owner)}`);
+    }
+  }
+  const sharedRows = await connection.query<Record<string, unknown>>(
+    `SELECT 'type' AS kind,n.nspname AS schema_name,t.typname AS object_name,pg_get_userbyid(t.typowner) AS owner
+     FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
+     WHERE n.nspname='public' AND t.typtype IN ('e','c','d') AND NOT EXISTS(SELECT 1 FROM pg_class c WHERE c.reltype=t.oid)
+     UNION ALL
+     SELECT 'function',n.nspname,p.proname,pg_get_userbyid(p.proowner) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.prokind IN ('f','p')
+     UNION ALL
+     SELECT 'sequence',n.nspname,c.relname,pg_get_userbyid(c.relowner) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='S'`);
+  const sharedObjectViolations: string[] = [];
+  for (const row of sharedRows) {
+    const label = `${String(row.kind)}:${String(row.schema_name)}.${String(row.object_name)}`;
+    if (String(row.owner) === "tenantdb_runtime") {
+      sharedObjectViolations.push(label);
+      findings.push(`shared-object-runtime-owner:${label}`);
+    }
+    if (String(row.owner) === "tenantdb_control") {
+      sharedObjectViolations.push(label);
+      findings.push(`shared-object-control-owner:${label}`);
+    }
+  }
   const defaultPrivilegesPresent = defaults[0]?.present === true;
   if (!defaultPrivilegesPresent) findings.push("tenant-owner-default-privileges-missing");
-  return { valid: findings.length === 0, findings, objectsChecked: rows.length, ownerViolations, securityDefinerFunctions, defaultPrivilegesPresent };
+  return { valid: findings.length === 0, findings, objectsChecked: rows.length, ownerViolations, securityDefinerFunctions, defaultPrivilegesPresent, extensionViolations, sharedObjectViolations, sharedObjectsChecked: extensionRows.length + sharedRows.length };
 }
