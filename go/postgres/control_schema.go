@@ -1,0 +1,411 @@
+package postgres
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/EpicQuest-Studios/tenant-db/go/core"
+	"github.com/jackc/pgx/v5"
+)
+
+func connectDirect(ctx context.Context, connURL string) (*pgx.Conn, error) {
+	conn, err := pgx.Connect(ctx, connURL)
+	if err != nil {
+		return nil, classifyPGError("postgres.connect", err)
+	}
+	return conn, nil
+}
+
+const controlSchemaName = "tenantdb_control"
+
+// controlSchemaDDL is the database-local enforcement schema. tenant_lifecycle
+// and tenant_schema_state intentionally match SPEC-PG exactly; supplementary
+// tables store only control metadata and privacy-minimized evidence.
+var controlSchemaDDL = []string{
+	`CREATE SCHEMA IF NOT EXISTS tenantdb_control AUTHORIZATION tenantdb_admin`,
+	`SET ROLE tenantdb_admin`,
+	`CREATE TABLE IF NOT EXISTS tenantdb_control.tenant_identity (
+		tenant_key uuid PRIMARY KEY,
+		tenant_id text NOT NULL UNIQUE,
+		isolation text NOT NULL CHECK (isolation IN ('postgres-query','postgres-schema')),
+		idempotency_key text,
+		created_at timestamptz NOT NULL DEFAULT now()
+	)`,
+	`CREATE TABLE IF NOT EXISTS tenantdb_control.tenant_lifecycle (
+		tenant_key uuid PRIMARY KEY,
+		state text NOT NULL CHECK (state IN (
+			'provisioning','active','suspended','archiving','archived','restoring',
+			'deleting','deleted','purging','purged','erasing','erased'
+		)),
+		lifecycle_generation bigint NOT NULL,
+		schema_name text CHECK (schema_name IS NULL OR schema_name ~ '^t_[0-9a-f]{32}$'),
+		record_version bigint NOT NULL,
+		updated_at timestamptz NOT NULL DEFAULT now()
+	)`,
+	`CREATE TABLE IF NOT EXISTS tenantdb_control.tenant_schema_state (
+		schema_unit_id text PRIMARY KEY,
+		scope text NOT NULL CHECK (scope IN ('postgres-query-shared','postgres-schema')),
+		schema_name text NOT NULL,
+		target_version bigint NOT NULL,
+		applied_version bigint,
+		minimum_tolerated_version bigint NOT NULL,
+		status text NOT NULL CHECK (status IN (
+			'pending','claimed','reconciling','verifying','current',
+			'failed-retryable','failed-final','blocked'
+		)),
+		schema_fingerprint text,
+		claimed_by text,
+		claim_token uuid,
+		claim_expires_at timestamptz,
+		lease_renewed_at timestamptz,
+		attempts integer NOT NULL DEFAULT 0,
+		last_error text,
+		updated_at timestamptz NOT NULL DEFAULT now()
+	)`,
+	`CREATE TABLE IF NOT EXISTS tenantdb_control.schema_migration_catalog (
+		schema_unit_id text PRIMARY KEY REFERENCES tenantdb_control.tenant_schema_state(schema_unit_id) ON DELETE CASCADE,
+		desired_sql text NOT NULL,
+		updated_at timestamptz NOT NULL DEFAULT now()
+	)`,
+	`CREATE TABLE IF NOT EXISTS tenantdb_control.migration_permit (
+		permit_id smallint PRIMARY KEY CHECK (permit_id BETWEEN 1 AND 8),
+		leased_by text,
+		lease_token uuid,
+		lease_expires_at timestamptz,
+		updated_at timestamptz NOT NULL DEFAULT now()
+	)`,
+	`INSERT INTO tenantdb_control.migration_permit(permit_id)
+		SELECT generate_series(1, 8) ON CONFLICT (permit_id) DO NOTHING`,
+	`CREATE TABLE IF NOT EXISTS tenantdb_control.erasure_checkpoint (
+		erasure_id uuid NOT NULL,
+		tenant_key uuid NOT NULL,
+		table_name text NOT NULL,
+		scope text NOT NULL CHECK (scope IN ('tenant','data-subject')),
+		state text NOT NULL CHECK (state IN ('completed')),
+		rows_affected bigint NOT NULL,
+		updated_at timestamptz NOT NULL DEFAULT now(),
+		PRIMARY KEY (erasure_id, table_name, scope)
+	)`,
+	`CREATE TABLE IF NOT EXISTS tenantdb_control.privacy_tombstone (
+		erasure_id uuid PRIMARY KEY,
+		tenant_key uuid,
+		data_subject_ref_hash text,
+		scope text NOT NULL CHECK (scope IN ('tenant','data-subject')),
+		suppression_required_until timestamptz NOT NULL,
+		evidence_hash text NOT NULL CHECK (evidence_hash ~ '^[0-9a-f]{64}$'),
+		completed_at timestamptz NOT NULL,
+		record_version bigint NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS privacy_tombstone_tenant_idx ON tenantdb_control.privacy_tombstone(tenant_key)`,
+	`CREATE TABLE IF NOT EXISTS tenantdb_control.control_audit_event (
+		event_id text PRIMARY KEY,
+		event_type text NOT NULL,
+		actor_ref text NOT NULL,
+		tenant_key uuid,
+		operation_id text,
+		artifact_id text,
+		outcome text NOT NULL,
+		reason text,
+		evidence_hash text,
+		created_at timestamptz NOT NULL,
+		privacy_class text NOT NULL
+	)`,
+	`GRANT USAGE ON SCHEMA tenantdb_control TO tenantdb_runtime, tenantdb_migrator, tenantdb_control, tenantdb_auditor`,
+	`GRANT SELECT ON tenantdb_control.tenant_lifecycle TO tenantdb_runtime, tenantdb_migrator, tenantdb_auditor`,
+	`GRANT SELECT, INSERT, UPDATE, DELETE ON tenantdb_control.tenant_lifecycle TO tenantdb_control`,
+	`GRANT SELECT, INSERT, UPDATE ON tenantdb_control.tenant_schema_state TO tenantdb_migrator`,
+	`GRANT SELECT, INSERT, UPDATE, DELETE ON tenantdb_control.tenant_schema_state TO tenantdb_control`,
+	`GRANT SELECT ON tenantdb_control.tenant_schema_state TO tenantdb_auditor`,
+	`GRANT SELECT, INSERT, UPDATE ON tenantdb_control.schema_migration_catalog TO tenantdb_migrator`,
+	`GRANT SELECT, INSERT, UPDATE, DELETE ON tenantdb_control.schema_migration_catalog TO tenantdb_control`,
+	`GRANT SELECT, UPDATE ON tenantdb_control.migration_permit TO tenantdb_migrator`,
+	`GRANT SELECT, INSERT, UPDATE, DELETE ON tenantdb_control.migration_permit TO tenantdb_control`,
+	`GRANT SELECT, INSERT, UPDATE, DELETE ON tenantdb_control.tenant_identity TO tenantdb_control`,
+	`GRANT SELECT ON tenantdb_control.tenant_identity TO tenantdb_auditor`,
+	`GRANT SELECT, INSERT, UPDATE, DELETE ON tenantdb_control.erasure_checkpoint TO tenantdb_control`,
+	`GRANT SELECT ON tenantdb_control.erasure_checkpoint TO tenantdb_auditor`,
+	`GRANT SELECT, INSERT, UPDATE, DELETE ON tenantdb_control.privacy_tombstone TO tenantdb_control`,
+	`GRANT SELECT ON tenantdb_control.privacy_tombstone TO tenantdb_auditor`,
+	`GRANT SELECT, INSERT ON tenantdb_control.control_audit_event TO tenantdb_control`,
+	`GRANT SELECT ON tenantdb_control.control_audit_event TO tenantdb_auditor`,
+	`RESET ROLE`,
+}
+
+// InstallControlSchema installs the database-local enforcement schema using a
+// migration/admin connection. It is idempotent and transactional where
+// PostgreSQL permits transactional DDL.
+func InstallControlSchema(ctx context.Context, adminURL string) error {
+	conn, err := connectDirect(ctx, adminURL)
+	if err != nil {
+		return err
+	}
+	defer conn.Close(context.Background())
+	for _, statement := range controlSchemaDDL {
+		if _, err := conn.Exec(ctx, statement); err != nil {
+			return classifyPGError("postgres.control-schema.install", err)
+		}
+	}
+	return nil
+}
+
+// BootstrapPostgreSQL applies roles and the control schema in the correct order.
+// The URL must be an out-of-band operator/superuser URL and is never persisted.
+func BootstrapPostgreSQL(ctx context.Context, adminURL string) error {
+	if err := ApplyRoleMigration(ctx, adminURL); err != nil {
+		return err
+	}
+	return InstallControlSchema(ctx, adminURL)
+}
+
+type Tenant struct {
+	TenantID            core.TenantId
+	TenantKey           core.TenantKey
+	Isolation           core.IsolationMode
+	State               core.TenantLifecycleState
+	SchemaName          string
+	LifecycleGeneration int64
+	RecordVersion       int64
+	UpdatedAt           time.Time
+}
+
+type ProvisionRequest struct {
+	TenantID                      core.TenantId
+	Isolation                     core.IsolationMode
+	IdempotencyKey                string
+	DesiredSchemaSQL              string
+	TargetSchemaVersion           int64
+	MinimumToleratedSchemaVersion int64
+	ClusterDatabaseRef            string
+}
+
+// ControlPlane is the privileged lifecycle/control facade. It never exposes
+// tenant traffic APIs and uses the tightly controlled tenantdb_control pool.
+type ControlPlane struct {
+	cluster *Cluster
+}
+
+func (c *Cluster) ControlPlane() *ControlPlane {
+	return &ControlPlane{cluster: c}
+}
+
+func scanTenantLifecycle(row pgx.Row) (*Tenant, error) {
+	var tenant Tenant
+	var schemaName *string
+	if err := row.Scan(&tenant.TenantKey, &tenant.State, &tenant.LifecycleGeneration, &schemaName, &tenant.RecordVersion, &tenant.UpdatedAt); err != nil {
+		return nil, err
+	}
+	if schemaName != nil {
+		tenant.SchemaName = *schemaName
+	}
+	return &tenant, nil
+}
+
+// GetTenantByKey reads control-plane tenant state. It does not emit the raw
+// external TenantId into logs/metrics.
+func (cp *ControlPlane) GetTenantByKey(ctx context.Context, key core.TenantKey) (*Tenant, error) {
+	op := "postgres.control.tenant.get"
+	if err := cp.cluster.validateOpen(op); err != nil {
+		return nil, err
+	}
+	if err := key.Validate(); err != nil {
+		return nil, err
+	}
+	tenant, err := scanTenantLifecycle(cp.cluster.control.pool.QueryRow(ctx, `SELECT tenant_key, state, lifecycle_generation, schema_name, record_version, updated_at
+		FROM tenantdb_control.tenant_lifecycle WHERE tenant_key = $1::uuid`, string(key)))
+	if err != nil {
+		if err.Error() == "no rows in result set" {
+			return nil, core.NewError(core.ErrorCodeTenantNotFound, op, "tenant lifecycle row does not exist", false)
+		}
+		return nil, classifyPGError(op, err)
+	}
+	var tenantID string
+	var isolation string
+	if err := cp.cluster.control.pool.QueryRow(ctx, `SELECT tenant_id, isolation FROM tenantdb_control.tenant_identity WHERE tenant_key = $1::uuid`, string(key)).Scan(&tenantID, &isolation); err == nil {
+		tenant.TenantID = core.TenantId(tenantID)
+		tenant.Isolation = core.IsolationMode(isolation)
+	}
+	return tenant, nil
+}
+
+func (cp *ControlPlane) ResolveTenantKey(ctx context.Context, tenantID core.TenantId) (core.TenantKey, error) {
+	op := "postgres.control.tenant.resolve"
+	if err := tenantID.Validate(); err != nil {
+		return "", err
+	}
+	if err := cp.cluster.validateOpen(op); err != nil {
+		return "", err
+	}
+	var key string
+	if err := cp.cluster.control.pool.QueryRow(ctx, `SELECT tenant_key FROM tenantdb_control.tenant_identity WHERE tenant_id = $1`, string(tenantID)).Scan(&key); err != nil {
+		if err.Error() == "no rows in result set" {
+			return "", core.NewError(core.ErrorCodeTenantNotFound, op, "tenant identity mapping does not exist", false)
+		}
+		return "", classifyPGError(op, err)
+	}
+	return core.ParseTenantKey(key)
+}
+
+func schemaUnitForTenant(tenantKey core.TenantKey, schemaName string) (core.SchemaUnitId, error) {
+	if err := ValidateSchemaName(schemaName); err != nil {
+		return "", err
+	}
+	return core.SchemaUnitId("postgres-schema/" + schemaName), nil
+}
+
+// ProvisionTenant performs control registration and synchronous initial schema
+// reconciliation before activation. Re-provisioning the same external TenantId
+// is idempotent only when the isolation mode matches; erasure recreation is a
+// separate explicitly approved operation so a tombstone can never be bypassed accidentally.
+func (cp *ControlPlane) ProvisionTenant(ctx context.Context, req ProvisionRequest) (*Tenant, error) {
+	op := "postgres.control.tenant.provision"
+	if err := cp.cluster.validateOpen(op); err != nil {
+		return nil, err
+	}
+	if err := req.TenantID.Validate(); err != nil {
+		return nil, err
+	}
+	if req.Isolation != core.IsolationPostgresQuery && req.Isolation != core.IsolationPostgresSchema {
+		return nil, fmt.Errorf("isolation must be postgres-query or postgres-schema")
+	}
+	if req.TargetSchemaVersion < 0 || req.MinimumToleratedSchemaVersion < 0 || req.MinimumToleratedSchemaVersion > req.TargetSchemaVersion {
+		return nil, fmt.Errorf("invalid schema version bounds")
+	}
+	if existing, err := cp.ResolveTenantKey(ctx, req.TenantID); err == nil {
+		tenant, getErr := cp.GetTenantByKey(ctx, existing)
+		if getErr != nil {
+			return nil, getErr
+		}
+		if tenant.Isolation != req.Isolation {
+			return nil, core.NewError(core.ErrorCodeProvisioningBlocked, op, "tenant identity already exists with a different isolation mode", false)
+		}
+		return tenant, nil
+	} else if !core.IsCode(err, core.ErrorCodeTenantNotFound) {
+		return nil, err
+	}
+	key, err := core.NewTenantKey()
+	if err != nil {
+		return nil, err
+	}
+	schemaName := ""
+	if req.Isolation == core.IsolationPostgresSchema {
+		schemaName, err = SchemaNameForTenantKey(key)
+		if err != nil {
+			return nil, err
+		}
+	}
+	tx, err := cp.cluster.control.pool.Begin(ctx)
+	if err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(context.Background())
+		}
+	}()
+	if _, err := tx.Exec(ctx, `INSERT INTO tenantdb_control.tenant_identity(tenant_key, tenant_id, isolation, idempotency_key)
+		VALUES($1::uuid, $2, $3, $4)`, string(key), string(req.TenantID), string(req.Isolation), nullIfEmpty(req.IdempotencyKey)); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO tenantdb_control.tenant_lifecycle(tenant_key, state, lifecycle_generation, schema_name, record_version)
+		VALUES($1::uuid, 'provisioning', 1, $2, 1)`, string(key), nullableString(schemaName)); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	committed = true
+	if req.Isolation == core.IsolationPostgresSchema {
+		if err := cp.EnsureSchemaNamespace(ctx, schemaName); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(req.DesiredSchemaSQL) != "" {
+			unit, _ := schemaUnitForTenant(key, schemaName)
+			_, err = cp.ReconcileSchemaUnit(ctx, SchemaReconcileRequest{
+				SchemaUnitID: unit, Scope: core.SchemaUnitScopePostgresSchema, SchemaName: schemaName,
+				DesiredSQL: req.DesiredSchemaSQL, TargetSchemaVersion: maxInt64(1, req.TargetSchemaVersion),
+				MinimumToleratedSchemaVersion: req.MinimumToleratedSchemaVersion,
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else if strings.TrimSpace(req.DesiredSchemaSQL) != "" {
+		ref := req.ClusterDatabaseRef
+		if ref == "" {
+			ref = "tenantdb"
+		}
+		_, err = cp.ReconcileSchemaUnit(ctx, SchemaReconcileRequest{
+			SchemaUnitID: core.SchemaUnitId("postgres-query/" + ref), Scope: core.SchemaUnitScopePostgresQueryShared,
+			SchemaName: "public", DesiredSQL: req.DesiredSchemaSQL,
+			TargetSchemaVersion: maxInt64(1, req.TargetSchemaVersion), MinimumToleratedSchemaVersion: req.MinimumToleratedSchemaVersion,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return cp.transitionWithoutDrain(ctx, key, core.TenantActive)
+}
+
+func nullableString(value string) any {
+	if value == "" {
+		return nil
+	}
+	return value
+}
+
+func nullIfEmpty(value string) any { return nullableString(value) }
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// EnsureSchemaNamespace creates the centrally provisioned tenant schema owned
+// by tenantdb_owner and grants only namespace usage to runtime/control. This is
+// namespace isolation, not a hard runtime privilege boundary.
+func (cp *ControlPlane) EnsureSchemaNamespace(ctx context.Context, schemaName string) error {
+	op := "postgres.control.schema.ensure"
+	if err := ValidateSchemaName(schemaName); err != nil {
+		return err
+	}
+	quoted, err := QuoteIdentifier(schemaName)
+	if err != nil {
+		return err
+	}
+	conn, err := cp.cluster.migrator.pool.Acquire(ctx)
+	if err != nil {
+		return classifyPGError(op, err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS "+quoted+" AUTHORIZATION tenantdb_owner"); err != nil {
+		return classifyPGError(op, err)
+	}
+	if _, err := conn.Exec(ctx, "GRANT USAGE ON SCHEMA "+quoted+" TO tenantdb_runtime, tenantdb_control, tenantdb_migrator"); err != nil {
+		return classifyPGError(op, err)
+	}
+	for _, statement := range []string{
+		"ALTER DEFAULT PRIVILEGES FOR ROLE tenantdb_owner IN SCHEMA " + quoted + " GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO tenantdb_runtime",
+		"ALTER DEFAULT PRIVILEGES FOR ROLE tenantdb_owner IN SCHEMA " + quoted + " GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLES TO tenantdb_control",
+		"ALTER DEFAULT PRIVILEGES FOR ROLE tenantdb_owner IN SCHEMA " + quoted + " GRANT SELECT ON SEQUENCES TO tenantdb_runtime",
+	} {
+		if _, err := conn.Exec(ctx, statement); err != nil {
+			return classifyPGError(op, err)
+		}
+	}
+	return nil
+}
+
+func (cp *ControlPlane) transitionWithoutDrain(ctx context.Context, key core.TenantKey, target core.TenantLifecycleState) (*Tenant, error) {
+	op := "postgres.control.tenant.activate"
+	if _, err := cp.cluster.control.pool.Exec(ctx, `UPDATE tenantdb_control.tenant_lifecycle
+		SET state = $2, record_version = record_version + 1, updated_at = now()
+		WHERE tenant_key = $1::uuid`, string(key), string(target)); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	return cp.GetTenantByKey(ctx, key)
+}
