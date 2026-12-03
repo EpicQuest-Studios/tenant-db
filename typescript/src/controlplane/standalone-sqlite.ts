@@ -8,6 +8,8 @@ import { EmbeddedTenantDirectory } from "./embedded-tenant-directory.js";
 import { SqliteTenantRuntime, type SqliteTenantRuntimeOptions } from "../sqlite/runtime.js";
 import { SqliteEmbeddedRegistryPersistence } from "../sqlite/embedded-registry.js";
 import type { SqliteEngineOptions } from "../sqlite/types.js";
+import { LocalFileArtifactTransport } from "../transfer/local-artifact-transport.js";
+import type { AuditSink, KeyProvider, TransferTransport } from "../core/ports.js";
 
 export interface StandaloneSqliteRuntimeOptions extends SqliteEngineOptions {
   readonly storageRoot: string;
@@ -16,6 +18,10 @@ export interface StandaloneSqliteRuntimeOptions extends SqliteEngineOptions {
   readonly virtualShardCount?: number;
   readonly replicationAdapter?: Pick<ReplicationAdapter, "ownedObjects">;
   readonly replicationTechnologyVersion?: string;
+  readonly artifactTransport?: TransferTransport;
+  readonly keyProvider?: KeyProvider;
+  readonly auditSink?: AuditSink;
+  readonly defaultEncryptionKeyId?: string;
 }
 
 export interface StandaloneSqliteRuntime {
@@ -51,6 +57,10 @@ export function createStandaloneSqliteRuntime(options: StandaloneSqliteRuntimeOp
     virtualShardCount,
     tenantDirectory,
     ownershipStore,
+    artifactTransport: options.artifactTransport ?? new LocalFileArtifactTransport({ root: path.join(options.storageRoot, "artifacts") }),
+    ...(options.keyProvider === undefined ? {} : { keyProvider: options.keyProvider }),
+    ...(options.auditSink === undefined ? {} : { auditSink: options.auditSink }),
+    ...(options.defaultEncryptionKeyId === undefined ? {} : { defaultEncryptionKeyId: options.defaultEncryptionKeyId }),
   };
   const runtime = new SqliteTenantRuntime(runtimeOptions);
   const closeRuntime = runtime.close.bind(runtime);

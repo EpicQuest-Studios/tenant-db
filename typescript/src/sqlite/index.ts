@@ -6,4 +6,9 @@ export * from "./path-safety.js";
 export * from "./runtime.js";
 export * from "./types.js";
 
+export { FileTdba1StagingSink, hashFile, readFileByteStream, writeByteStreamToFile, byteLengthOfFile, removePublishableSidecars, fsyncFile } from "./artifact-files.js";
+export * from "./artifact-factory.js";
+export * from "./image-validation.js";
+export * from "./lifecycle.js";
+
 export const SQLITE_BACKEND = "sqlite" as const;

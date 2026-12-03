@@ -1,10 +1,11 @@
+import { statSync } from "node:fs";
 import type { DatabaseMetadata, ObjectId, SqlConnection, SqlDataSource } from "@epicquest-studios/schema-reconciler-core";
 import { DesiredState, Duration, SchemaReconciler } from "@epicquest-studios/schema-reconciler-core";
 import { SqliteDialect } from "@epicquest-studios/schema-reconciler-sqlite";
 import { TenantDbError } from "../core/errors.js";
 import type { ExecuteResult, SqlBindParameters } from "../core/tenant-api.js";
 import { mapSqliteDriverError } from "./error-mapping.js";
-import type { NodeSqliteAdapter, RawSqliteDatabase, RawSqliteStatement } from "./adapter.js";
+import type { NodeSqliteAdapter, NodeSqliteBackupFunction, RawSqliteDatabase, RawSqliteStatement } from "./adapter.js";
 import {
   SQLITE_DEFAULTS,
   type SqliteCheckpointWorkerResult,
@@ -14,6 +15,8 @@ import {
   type SqliteOpenDatabaseResult,
   type SqliteReconcileRequest,
   type SqliteReconcileWorkerResult,
+  type SqliteBackupWorkerResult,
+  type SqliteVacuumIntoWorkerResult,
   type SqliteStreamNextResult,
   type TenantDbSchemaStateRow,
 } from "./types.js";
@@ -202,6 +205,7 @@ export class SqliteConnectionState {
     private readonly statementCachePerDatabase: number,
     private readonly cacheBudget: StatementCacheBudget,
     sqliteVersion: string,
+    private readonly backupFunction: NodeSqliteBackupFunction | undefined,
   ) {
     this.sqliteVersion = sqliteVersion;
   }
@@ -230,6 +234,7 @@ export class SqliteConnectionState {
         request.statementCachePerDatabase,
         cacheBudget ?? new StatementCacheBudget(SQLITE_DEFAULTS.processStatementCacheCap),
         scalarString(database, "SELECT sqlite_version() AS v", "v"),
+        adapter.backup,
       );
       if (request.initializeMetadata !== undefined) state.initializeMetadata(request.initializeMetadata);
       if (request.validateMetadata !== undefined) state.validateMetadata(request.validateMetadata);
@@ -407,6 +412,64 @@ export class SqliteConnectionState {
         this.queryOnly = false;
       }
       throw mapSqliteDriverError(error, "sqlite.transactionControl");
+    }
+  }
+
+  async backupToPath(destinationPath: string, rate?: number): Promise<SqliteBackupWorkerResult> {
+    const op = "sqlite.backup";
+    if (this.inTransaction) {
+      throw new TenantDbError("DATABASE_BUSY", { op, backend: "sqlite", retryable: true, message: "online backup cannot start inside an application transaction on the owner connection" });
+    }
+    if (this.backupFunction === undefined) {
+      throw new TenantDbError("BACKUP_FAILED", { op, backend: "sqlite", retryable: false, message: "node:sqlite online Backup API is unavailable" });
+    }
+    if (destinationPath.length === 0 || destinationPath.includes("\0")) {
+      throw new TenantDbError("BACKUP_FAILED", { op, backend: "sqlite", retryable: false, message: "backup destination path is invalid" });
+    }
+    let steps = 0;
+    let lastTotal = 0;
+    let restarted = false;
+    try {
+      const totalPages = await this.backupFunction(this.database, destinationPath, {
+        ...(rate === undefined ? {} : { rate: Math.max(1, Math.floor(rate)) }),
+        progress: ({ remainingPages, totalPages: total }) => {
+          steps += 1;
+          if (lastTotal !== 0 && total > lastTotal) restarted = true;
+          lastTotal = total;
+          if (remainingPages < 0 || total < 0) {
+            throw new Error("SQLite backup progress was negative");
+          }
+        },
+      });
+      return { destinationPath, totalPages: BigInt(totalPages), steps, restarted };
+    } catch (error) {
+      throw mapSqliteDriverError(error, op);
+    }
+  }
+
+  vacuumInto(destinationPath: string): SqliteVacuumIntoWorkerResult {
+    const op = "sqlite.vacuumInto";
+    if (this.inTransaction) {
+      throw new TenantDbError("DATABASE_BUSY", { op, backend: "sqlite", retryable: true, message: "VACUUM INTO cannot run inside an application transaction" });
+    }
+    if (destinationPath.length === 0 || destinationPath.includes("\0")) {
+      throw new TenantDbError("BACKUP_FAILED", { op, backend: "sqlite", retryable: false, message: "VACUUM INTO destination path is invalid" });
+    }
+    const started = performance.now();
+    try {
+      const before = bigintValue(this.scalar("PRAGMA page_count", "page_count"), "page_count");
+      const escaped = destinationPath.replaceAll("'", "''");
+      this.database.exec(`VACUUM INTO '${escaped}'`);
+      const stat = statSync(destinationPath);
+      return {
+        destinationPath,
+        byteLength: BigInt(stat.size),
+        pageCountBefore: before,
+        pageCountAfter: BigInt(Math.max(0, Math.floor(stat.size / SQLITE_DEFAULTS.pageSize))),
+        durationMs: performance.now() - started,
+      };
+    } catch (error) {
+      throw mapSqliteDriverError(error, op);
     }
   }
 

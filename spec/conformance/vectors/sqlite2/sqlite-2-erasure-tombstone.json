@@ -1,0 +1,77 @@
+[
+  {
+    "id": "TDB-SQLITE2-ERASURE-TOMBSTONE-SUPPRESSION",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-erasure-suppression",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "sqlite2-erasure",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert"
+      },
+      {
+        "op": "export"
+      },
+      {
+        "op": "erase"
+      },
+      {
+        "op": "export-import"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "artifact": {
+              "state": "available",
+              "purpose": "export",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "tenant": "erased",
+            "erasure": "completed"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "code": "RESTORE_AFTER_ERASURE"
+          }
+        }
+      ]
+    }
+  }
+]

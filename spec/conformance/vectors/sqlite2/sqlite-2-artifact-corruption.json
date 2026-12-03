@@ -1,0 +1,77 @@
+[
+  {
+    "id": "TDB-SQLITE2-ARTIFACT-CORRUPTION-REJECTION",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-artifact-integrity",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "sqlite2-corrupt",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert"
+      },
+      {
+        "op": "export"
+      },
+      {
+        "op": "corrupt-artifact",
+        "artifact": "export"
+      },
+      {
+        "op": "restore-test",
+        "artifact": "export"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "artifact": {
+              "state": "available",
+              "purpose": "export",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "corrupted": true
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "code": "ARTIFACT_CORRUPT"
+          }
+        }
+      ]
+    }
+  }
+]

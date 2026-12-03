@@ -18,6 +18,22 @@ export interface RawSqliteStatement {
   setReadBigInts(enabled: boolean): void;
 }
 
+export interface SqliteBackupProgress {
+  readonly remainingPages: number;
+  readonly totalPages: number;
+}
+
+export type NodeSqliteBackupFunction = (
+  sourceDatabase: RawSqliteDatabase,
+  path: string,
+  options?: {
+    readonly source?: string;
+    readonly target?: string;
+    readonly rate?: number;
+    readonly progress?: (progress: SqliteBackupProgress) => void;
+  },
+) => Promise<number>;
+
 export interface NodeSqliteModuleLike {
   readonly DatabaseSync?: new (path: string) => RawSqliteDatabase;
   readonly Database?: new (path: string) => RawSqliteDatabase;
@@ -68,7 +84,7 @@ export function detectNodeSqliteFeatures(module_: NodeSqliteModuleLike = moduleL
 export class NodeSqliteAdapter {
   readonly features: SqliteDriverFeatureReport;
   private readonly constructor_: new (path: string) => RawSqliteDatabase;
-  readonly backup: unknown;
+  readonly backup: NodeSqliteBackupFunction | undefined;
 
   constructor(module_: NodeSqliteModuleLike = moduleLike) {
     this.features = detectNodeSqliteFeatures(module_);
@@ -76,7 +92,7 @@ export class NodeSqliteAdapter {
       throw new Error("node:sqlite does not expose DatabaseSync or Database");
     }
     this.constructor_ = (this.features.databaseSyncAvailable ? module_.DatabaseSync : module_.Database)!;
-    this.backup = module_.backup;
+    this.backup = typeof module_.backup === "function" ? module_.backup as NodeSqliteBackupFunction : undefined;
   }
 
   open(path: string): RawSqliteDatabase {

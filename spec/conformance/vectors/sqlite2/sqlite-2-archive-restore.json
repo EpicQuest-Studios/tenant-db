@@ -1,0 +1,100 @@
+[
+  {
+    "id": "TDB-SQLITE2-ARCHIVE-RESTORE",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-artifacts",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "sqlite2-archive",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert",
+        "value": "mine"
+      },
+      {
+        "op": "archive"
+      },
+      {
+        "op": "restore-test"
+      },
+      {
+        "op": "archive-restore"
+      },
+      {
+        "op": "rows"
+      },
+      {
+        "op": "audit-scan"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "tenant": "archived",
+            "artifact": {
+              "state": "available",
+              "purpose": "archive",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "tenant": "archived"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "tenant": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "rows": [
+              "mine"
+            ]
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "events": true,
+            "privacyClean": true
+          }
+        }
+      ]
+    }
+  }
+]

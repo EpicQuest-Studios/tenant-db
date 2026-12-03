@@ -70,6 +70,10 @@ export class LocalSqliteBackendCore {
         return undefined;
       case "checkpoint":
         return state.checkpoint(request.mode) satisfies SqliteCheckpointWorkerResult;
+      case "backup-database":
+        return await state.backupToPath(request.destinationPath, request.rate);
+      case "vacuum-into":
+        return state.vacuumInto(request.destinationPath);
       case "reconcile":
         return state.reconcile(request);
       case "read-schema-state":

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 export type TenantId = string & { readonly __tenantDbBrand: "TenantId" };
 export type TenantKey = string & { readonly __tenantDbBrand: "TenantKey" };
@@ -54,6 +54,25 @@ export function parseTenantKey(value: unknown): TenantKey {
     throw new IdentifierValidationError("TenantKey must be lowercase canonical UUIDv7 text");
   }
   return value;
+}
+
+/** Generate lowercase canonical RFC-9562 UUIDv7 text using the current Unix millisecond clock. */
+export function createUuidV7(nowMilliseconds: number | bigint = Date.now()): string {
+  const now = typeof nowMilliseconds === "bigint" ? nowMilliseconds : BigInt(Math.floor(nowMilliseconds));
+  if (now < 0n || now >= (1n << 48n)) {
+    throw new IdentifierValidationError("UUIDv7 Unix millisecond timestamp must fit the unsigned 48-bit field");
+  }
+  const bytes = randomBytes(16);
+  bytes[0] = Number((now >> 40n) & 0xffn);
+  bytes[1] = Number((now >> 32n) & 0xffn);
+  bytes[2] = Number((now >> 24n) & 0xffn);
+  bytes[3] = Number((now >> 16n) & 0xffn);
+  bytes[4] = Number((now >> 8n) & 0xffn);
+  bytes[5] = Number(now & 0xffn);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x70;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 export function parseUuidV7<T extends string>(value: unknown, label: string): T {

@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { assertOperationCanStart, checkInvocation, createOperationDeadline, type CallOptions } from "../core/call-options.js";
 import { TenantDbError } from "../core/errors.js";
 import { computeVirtualShard, isGeneratedSqliteDatabaseId, isTenantKey, parseDatabaseId, parseSchemaFingerprint, parseSchemaUnitId, parseTenantId, parseUuidV7, type DatabaseId, type InstanceId, type TenantId, type TenantKey, type VirtualShardId } from "../core/ids.js";
-import type { OwnershipStore, ReplicationAdapter, TenantDbRuntime, TenantDirectory } from "../core/ports.js";
+import type { AuditSink, KeyProvider, OwnershipStore, ReplicationAdapter, TenantDbRuntime, TenantDirectory, TransferTransport } from "../core/ports.js";
 import { tenantRecordCodec, type LifecycleOperationRecord, type PlacementRecord, type SchemaUnitRecord, type TenantRecord } from "../core/records.js";
 import { epochMillisecondsToTimestamp } from "../core/timestamps.js";
 import type { ExecuteResult, SqlBindParameters, TenantDatabase, TenantTransaction, TransactionOptions } from "../core/index.js";
@@ -13,6 +13,7 @@ import { assertTenantLifecycleAdmission, assertPlacementActivation, assertOwnerE
 import { assertCanonicalExistingFileSet, canonicalDatabaseFileSet, prepareCanonicalFileSet, publishStagedFileSet, quarantineFileSet, stagingDatabaseFileSet, type SqliteFileSetPaths } from "./path-safety.js";
 import type { SqliteBackend, SqliteBackendRequest, SqliteEngineOptions, SqliteReconcileWorkerResult, SqliteStreamNextResult, TenantDbSchemaStateRow } from "./types.js";
 import { SQLITE_DEFAULTS } from "./types.js";
+import { SqliteLifecycleService } from "./lifecycle.js";
 
 export interface SqliteTenantRuntimeOptions extends SqliteEngineOptions {
   readonly storageRoot: string;
@@ -24,6 +25,10 @@ export interface SqliteTenantRuntimeOptions extends SqliteEngineOptions {
   readonly backend?: SqliteBackend;
   readonly replicationAdapter?: Pick<ReplicationAdapter, "ownedObjects">;
   readonly replicationTechnologyVersion?: string;
+  readonly artifactTransport?: TransferTransport;
+  readonly keyProvider?: KeyProvider;
+  readonly auditSink?: AuditSink;
+  readonly defaultEncryptionKeyId?: string;
 }
 
 export interface ProvisionSqliteTenantRequest {
@@ -101,6 +106,7 @@ export class SqliteTenantRuntime implements TenantDbRuntime {
   readonly ownership: OwnershipStore;
   readonly backend: SqliteBackend;
   readonly handles: SqliteHandleManager;
+  readonly lifecycle: SqliteLifecycleService | undefined;
   private readonly mutexes = new Map<string, Mutex>();
   private readonly provisionMutex = new Mutex();
   private starting: Promise<void> | undefined;
@@ -114,6 +120,13 @@ export class SqliteTenantRuntime implements TenantDbRuntime {
     this.ownership = options.ownershipStore;
     this.backend = options.backend ?? createSqliteBackend(options);
     this.handles = new SqliteHandleManager(this.backend, options);
+    this.lifecycle = options.artifactTransport === undefined ? undefined : new SqliteLifecycleService({
+      runtime: this,
+      transport: options.artifactTransport,
+      ...(options.keyProvider === undefined ? {} : { keyProvider: options.keyProvider }),
+      ...(options.auditSink === undefined ? {} : { auditSink: options.auditSink }),
+      ...(options.defaultEncryptionKeyId === undefined ? {} : { defaultEncryptionKeyId: options.defaultEncryptionKeyId }),
+    });
   }
 
   get started(): boolean { return this.startedFlag; }

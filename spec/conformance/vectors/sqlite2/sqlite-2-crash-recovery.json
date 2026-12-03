@@ -1,0 +1,58 @@
+[
+  {
+    "id": "TDB-SQLITE2-CRASH-RECOVERY",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-crash-recovery",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "sqlite2-crash",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "simulate-interrupted"
+      },
+      {
+        "op": "recover-interrupted"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "simulated": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "count": 1,
+            "states": [
+              "failed"
+            ],
+            "errorCodes": [
+              "BACKUP_FAILED"
+            ]
+          }
+        }
+      ]
+    }
+  }
+]

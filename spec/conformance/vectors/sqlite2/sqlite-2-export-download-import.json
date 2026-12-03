@@ -1,0 +1,103 @@
+[
+  {
+    "id": "TDB-SQLITE2-EXPORT-DOWNLOAD-IMPORT",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-export-download-restore",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "sqlite2-export",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert",
+        "value": "mine"
+      },
+      {
+        "op": "export",
+        "method": "vacuum-into",
+        "encrypted": true
+      },
+      {
+        "op": "download-grant"
+      },
+      {
+        "op": "export-import"
+      },
+      {
+        "op": "rows",
+        "tenantId": "sqlite2-export-imported"
+      },
+      {
+        "op": "audit-scan"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "artifact": {
+              "state": "available",
+              "purpose": "export",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "delivery": "application-mediated",
+            "count": 1,
+            "second": "ARTIFACT_ACCESS_DENIED"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "tenant": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "rows": [
+              "mine"
+            ]
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "events": true,
+            "privacyClean": true
+          }
+        }
+      ]
+    }
+  }
+]

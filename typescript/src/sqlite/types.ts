@@ -226,6 +226,17 @@ export interface SqliteCloseDatabaseRequest extends DatabaseRequestBase {
   readonly kind: "close-database";
 }
 
+export interface SqliteBackupDatabaseRequest extends DatabaseRequestBase {
+  readonly kind: "backup-database";
+  readonly destinationPath: string;
+  readonly rate?: number;
+}
+
+export interface SqliteVacuumIntoRequest extends DatabaseRequestBase {
+  readonly kind: "vacuum-into";
+  readonly destinationPath: string;
+}
+
 export interface SqliteReconcileRequest extends DatabaseRequestBase {
   readonly kind: "reconcile";
   readonly desiredSql: string;
@@ -255,6 +266,8 @@ export type SqliteBackendRequest =
   | SqliteStreamCloseRequest
   | SqliteTransactionControlRequest
   | SqliteCheckpointRequest
+  | SqliteBackupDatabaseRequest
+  | SqliteVacuumIntoRequest
   | SqliteReconcileRequest
   | SqliteReadSchemaStateRequest
   | SqliteCloseDatabaseRequest;
@@ -273,6 +286,21 @@ export interface SqliteReconcileWorkerResult {
 export interface SqliteStreamNextResult {
   readonly rows: readonly Record<string, unknown>[];
   readonly done: boolean;
+}
+
+export interface SqliteBackupWorkerResult {
+  readonly destinationPath: string;
+  readonly totalPages: bigint;
+  readonly steps: number;
+  readonly restarted: boolean;
+}
+
+export interface SqliteVacuumIntoWorkerResult {
+  readonly destinationPath: string;
+  readonly byteLength: bigint;
+  readonly pageCountBefore: bigint;
+  readonly pageCountAfter: bigint;
+  readonly durationMs: number;
 }
 
 export interface SqliteCheckpointWorkerResult {

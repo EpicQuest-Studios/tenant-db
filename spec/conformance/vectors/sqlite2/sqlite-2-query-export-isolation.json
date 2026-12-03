@@ -1,0 +1,70 @@
+[
+  {
+    "id": "TDB-SQLITE2-QUERY-EXPORT-TENANT-ISOLATION",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-query-logical-export",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "sqlite2-query",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "seed-query-shared"
+      },
+      {
+        "op": "export"
+      },
+      {
+        "op": "export-import"
+      },
+      {
+        "op": "rows",
+        "tenantId": "sqlite2-query-imported"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "seeded": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "artifact": {
+              "state": "available",
+              "purpose": "export",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "tenant": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "rows": [
+              "mine"
+            ]
+          }
+        }
+      ]
+    }
+  }
+]
