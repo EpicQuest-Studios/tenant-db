@@ -71,10 +71,22 @@ func ApplyRoleMigration(ctx context.Context, adminURL string) error {
 	return nil
 }
 
+// RolePrivilegeSet is the privacy-safe boolean privilege evidence for one
+// control table and role.
+type RolePrivilegeSet struct {
+	Select bool `json:"select"`
+	Insert bool `json:"insert"`
+	Update bool `json:"update"`
+	Delete bool `json:"delete"`
+}
+
 // RoleVerificationReport is privacy-safe evidence about the canonical matrix.
 type RoleVerificationReport struct {
-	RolesPresent []string `json:"rolesPresent"`
-	Findings     []string `json:"findings,omitempty"`
+	RolesPresent                 []string         `json:"rolesPresent"`
+	Findings                     []string         `json:"findings,omitempty"`
+	MigratorInheritsOwner        bool             `json:"migratorInheritsOwner"`
+	RuntimeLifecyclePrivileges   RolePrivilegeSet `json:"runtimeLifecyclePrivileges"`
+	RuntimeSchemaStatePrivileges RolePrivilegeSet `json:"runtimeSchemaStatePrivileges"`
 }
 
 func (r RoleVerificationReport) OK() bool { return len(r.Findings) == 0 }
@@ -154,6 +166,7 @@ func (c *Cluster) VerifyRolesAndGrants(ctx context.Context) (*RoleVerificationRe
 	if err := c.control.pool.QueryRow(ctx, "SELECT pg_has_role('tenantdb_migrator', 'tenantdb_owner', 'MEMBER')").Scan(&migratorOwner); err != nil {
 		return nil, classifyPGError(op, err)
 	}
+	report.MigratorInheritsOwner = migratorOwner
 	if !migratorOwner {
 		report.Findings = append(report.Findings, "tenantdb_migrator: missing controlled tenantdb_owner inheritance")
 	}
@@ -166,6 +179,9 @@ func (c *Cluster) VerifyRolesAndGrants(ctx context.Context) (*RoleVerificationRe
 		{"tenantdb_runtime", "tenantdb_control.tenant_lifecycle", "INSERT", false},
 		{"tenantdb_runtime", "tenantdb_control.tenant_lifecycle", "DELETE", false},
 		{"tenantdb_runtime", "tenantdb_control.tenant_schema_state", "SELECT", false},
+		{"tenantdb_runtime", "tenantdb_control.tenant_schema_state", "INSERT", false},
+		{"tenantdb_runtime", "tenantdb_control.tenant_schema_state", "UPDATE", false},
+		{"tenantdb_runtime", "tenantdb_control.tenant_schema_state", "DELETE", false},
 		{"tenantdb_migrator", "tenantdb_control.tenant_schema_state", "SELECT", true},
 		{"tenantdb_migrator", "tenantdb_control.tenant_schema_state", "INSERT", true},
 		{"tenantdb_migrator", "tenantdb_control.tenant_schema_state", "UPDATE", true},
@@ -175,6 +191,22 @@ func (c *Cluster) VerifyRolesAndGrants(ctx context.Context) (*RoleVerificationRe
 		var has bool
 		if err := c.control.pool.QueryRow(ctx, "SELECT has_table_privilege($1::text, $2::text, $3::text)", check.role, check.table, check.privileges).Scan(&has); err != nil {
 			return nil, classifyPGError(op, err)
+		}
+		if check.role == "tenantdb_runtime" {
+			target := &report.RuntimeSchemaStatePrivileges
+			if check.table == "tenantdb_control.tenant_lifecycle" {
+				target = &report.RuntimeLifecyclePrivileges
+			}
+			switch check.privileges {
+			case "SELECT":
+				target.Select = has
+			case "INSERT":
+				target.Insert = has
+			case "UPDATE":
+				target.Update = has
+			case "DELETE":
+				target.Delete = has
+			}
 		}
 		if has != check.want {
 			report.Findings = append(report.Findings, check.role+": privilege "+check.privileges+" mismatch on "+check.table)

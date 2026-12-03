@@ -205,3 +205,47 @@ jobs:
         run: go run ./tck/cmd/sqlite2report -out /tmp/go-sqlite2-report.json ../spec/conformance/vectors/sqlite2
       - name: Diff normalized reports
         run: node .github/scripts/compare-sqlite2-reports.mjs /tmp/ts-sqlite2-report.json /tmp/go-sqlite2-report.json /tmp/ts-sqlite2-normalized.json /tmp/go-sqlite2-normalized.json
+
+  postgres-cross-language-tck:
+    name: Cross-language postgres-3 TCK report diff
+    runs-on: ubuntu-latest
+    env:
+      TENANTDB_PG_URL: postgres://postgres:postgres@127.0.0.1:55433/tenantdb
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: tenantdb
+        ports:
+          - 55433:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d tenantdb"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.15.0'
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache-dependency-path: go/go.sum
+      - name: Install and build TypeScript
+        working-directory: typescript
+        run: |
+          npm ci
+          npm run build
+      - name: Emit Go postgres-3 report
+        working-directory: go
+        run: go run ./tck/cmd/postgresreport -out /tmp/go-postgres-report.json ../spec/conformance/vectors/postgres
+      - name: Emit TypeScript postgres-3 report
+        run: |
+          node --input-type=module -e "import { writeFile } from 'node:fs/promises'; import { runPostgresVectorDirectory, postgresMachineReadableReportJson } from './typescript/dist/testing/index.js'; const report = await runPostgresVectorDirectory('spec/conformance/vectors/postgres', process.env.TENANTDB_PG_URL); await writeFile('/tmp/ts-postgres-report.json', postgresMachineReadableReportJson(report)); if (report.failed !== 0 || report.skipped !== 0) process.exit(1);"
+      - name: Diff normalized reports
+        run: node .github/scripts/compare-postgres-reports.mjs /tmp/ts-postgres-report.json /tmp/go-postgres-report.json /tmp/ts-postgres-normalized.json /tmp/go-postgres-normalized.json

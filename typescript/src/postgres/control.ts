@@ -32,8 +32,21 @@ export const POSTGRES_CONTROL_SCHEMA_SQL = [
   `CREATE TABLE IF NOT EXISTS tenantdb_control.tenant_identity (
     tenant_key uuid PRIMARY KEY REFERENCES tenantdb_control.tenant_lifecycle(tenant_key) ON DELETE CASCADE,
     tenant_id text NOT NULL UNIQUE,
+    isolation text NOT NULL CHECK (isolation IN ('postgres-query','postgres-schema')),
     created_at timestamptz NOT NULL DEFAULT now()
   )`,
+  `ALTER TABLE tenantdb_control.tenant_identity ADD COLUMN IF NOT EXISTS isolation text`,
+  `UPDATE tenantdb_control.tenant_identity i
+   SET isolation = CASE WHEN l.schema_name IS NULL THEN 'postgres-query' ELSE 'postgres-schema' END
+   FROM tenantdb_control.tenant_lifecycle l
+   WHERE l.tenant_key = i.tenant_key AND i.isolation IS NULL`,
+  `ALTER TABLE tenantdb_control.tenant_identity ALTER COLUMN isolation SET NOT NULL`,
+  `DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'tenant_identity_isolation_check') THEN
+    ALTER TABLE tenantdb_control.tenant_identity ADD CONSTRAINT tenant_identity_isolation_check CHECK (isolation IN ('postgres-query','postgres-schema'));
+  END IF;
+END $$`,
   `CREATE TABLE IF NOT EXISTS tenantdb_control.tenant_schema_state (
     schema_unit_id text PRIMARY KEY,
     scope text NOT NULL CHECK (scope IN ('postgres-query-shared','postgres-schema')),
@@ -148,8 +161,8 @@ export async function provisionPostgresTenant(
       [tenantKey, state, schemaName ?? null],
     );
     await connection.execute(
-      `INSERT INTO tenantdb_control.tenant_identity (tenant_key, tenant_id) VALUES ($1::uuid, $2)`,
-      [tenantKey, tenantId],
+      `INSERT INTO tenantdb_control.tenant_identity (tenant_key, tenant_id, isolation) VALUES ($1::uuid, $2, $3)`,
+      [tenantKey, tenantId, request.isolation],
     );
     if (schemaName !== undefined && request.targetSchemaVersion !== undefined) {
       await connection.execute(

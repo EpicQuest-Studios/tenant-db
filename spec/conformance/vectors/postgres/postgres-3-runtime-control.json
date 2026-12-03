@@ -8,7 +8,8 @@
     "backend": "postgres",
     "deploymentProfile": "shared-cluster",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "tdb-pg3-ctx-001"
@@ -38,7 +39,8 @@
     "backend": "postgres",
     "deploymentProfile": "shared-cluster",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "tdb-pg3-adm-001"
@@ -70,7 +72,8 @@
     "backend": "postgres",
     "deploymentProfile": "shared-cluster",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "tdb-pg3-ro-001"
@@ -100,7 +103,8 @@
     "backend": "postgres",
     "deploymentProfile": "shared-cluster",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "tdb-pg3-tx-001"
@@ -131,7 +135,8 @@
     "backend": "postgres",
     "deploymentProfile": "shared-cluster",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "tdb-pg3-rls-001"
@@ -165,7 +170,8 @@
     "backend": "postgres",
     "deploymentProfile": "shared-cluster",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "tdb-pg3-rls-002"
@@ -196,7 +202,8 @@
     "backend": "postgres",
     "deploymentProfile": "shared-cluster",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "tdb-pg3-rls-003"
@@ -226,7 +233,8 @@
     "backend": "postgres",
     "deploymentProfile": "shared-cluster",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "tdb-pg3-schema-001"
@@ -258,7 +266,8 @@
     "backend": "postgres",
     "deploymentProfile": "shared-cluster",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "tdb-pg3-pool-001"
@@ -290,7 +299,8 @@
     "backend": "postgres",
     "deploymentProfile": "shared-cluster",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "tdb-pg3-life-001"
@@ -320,7 +330,8 @@
     "backend": "postgres",
     "deploymentProfile": "shared-cluster",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "tdb-pg3-claim-001"
@@ -353,7 +364,8 @@
     "backend": "postgres",
     "deploymentProfile": "shared-cluster",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "tdb-pg3-budget-001"
@@ -385,7 +397,8 @@
     "backend": "postgres",
     "deploymentProfile": "shared-cluster",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "tdb-pg3-export-001"
@@ -418,7 +431,8 @@
     "backend": "postgres",
     "deploymentProfile": "shared-cluster",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "tdb-pg3-erase-001"
@@ -451,7 +465,8 @@
     "backend": "postgres",
     "deploymentProfile": "shared-cluster",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "tdb-pg3-mig-001"
@@ -483,7 +498,8 @@
     "backend": "postgres",
     "deploymentProfile": "shared-cluster",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "tdb-pg3-role-001"
@@ -517,7 +533,8 @@
     "backend": "postgres",
     "deploymentProfile": "shared-cluster",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "tdb-pg3-rls-004"
@@ -550,7 +567,8 @@
     "backend": "postgres",
     "deploymentProfile": "shared-cluster",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "tdb-pg3-xact-001"

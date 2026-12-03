@@ -55,6 +55,28 @@ func erasureCopyPropagation(until time.Time) core.JSONObject {
 	}
 }
 
+// AssertRestoreNotSuppressed fails closed when a live tenant-erasure tombstone
+// still suppresses restoration of this exact tenant incarnation. Restore paths
+// perform the same check internally; the exported assertion is used by
+// conformance and operator preflight verification.
+func (cp *ControlPlane) AssertRestoreNotSuppressed(ctx context.Context, key core.TenantKey) error {
+	op := "postgres.privacy.restore-suppression"
+	if err := cp.cluster.validateOpen(op); err != nil {
+		return err
+	}
+	if err := key.Validate(); err != nil {
+		return err
+	}
+	var tombstones int
+	if err := cp.cluster.control.pool.QueryRow(ctx, `SELECT count(*) FROM tenantdb_control.privacy_tombstone WHERE tenant_key=$1::uuid AND suppression_required_until > now()`, string(key)).Scan(&tombstones); err != nil {
+		return classifyPGError(op, err)
+	}
+	if tombstones != 0 {
+		return core.NewError(core.ErrorCodeRestoreAfterErasure, op, "restore of an erased tenant incarnation is forbidden", false)
+	}
+	return nil
+}
+
 // EraseTenant performs inventory-driven tenant-level online erasure. Every
 // mutation is a control-role bounded transaction with an explicit parameterized
 // tenant predicate; per-table checkpoints make crash/retry execution idempotent.

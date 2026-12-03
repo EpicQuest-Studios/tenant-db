@@ -85,7 +85,7 @@ func (b ConnectionBudget) RequiredServerConnections() (int64, error) {
 	if b.ReconciliationWorkers > 0 && b.ConnectionsPerReconcile == 0 {
 		return 0, fmt.Errorf("connectionsPerReconcile is required when reconciliation workers are declared")
 	}
-	total := int64(b.BackgroundJobs + b.Migrations + b.BackupOperatorConnections + b.OtherApplications + b.Headroom)
+	total := int64(b.BackgroundJobs + b.Migrations + b.BackupOperatorConnections + b.OtherApplications)
 	total += int64(b.ReconciliationWorkers) * int64(b.ConnectionsPerReconcile)
 	if len(b.Pools) == 0 {
 		return 0, fmt.Errorf("connection budget requires at least one pool declaration")
@@ -103,9 +103,10 @@ func (b ConnectionBudget) RequiredServerConnections() (int64, error) {
 	return total, nil
 }
 
-// ValidateAgainstServer enforces required < max-reserved-headroom semantics.
-// Headroom is already part of RequiredServerConnections; consequently the
-// strict comparison is against max_connections-superuser_reserved_connections.
+// ValidateAgainstServer enforces the SPEC-PG §7 strict inequality
+// required < max_connections-superuser_reserved_connections-headroom.
+// Headroom is a reserve on the right-hand side, not a required workload
+// connection count on the left-hand side.
 func (b ConnectionBudget) ValidateAgainstServer(maxConnections, superuserReserved int) error {
 	required, err := b.RequiredServerConnections()
 	if err != nil {
@@ -114,7 +115,7 @@ func (b ConnectionBudget) ValidateAgainstServer(maxConnections, superuserReserve
 	if maxConnections < 1 || superuserReserved < 0 || superuserReserved >= maxConnections {
 		return core.NewError(core.ErrorCodeResourceExhausted, "postgres.budget.validate", "server connection configuration is invalid", false)
 	}
-	available := int64(maxConnections - superuserReserved)
+	available := int64(maxConnections - superuserReserved - b.Headroom)
 	if required >= available {
 		return core.NewError(core.ErrorCodeResourceExhausted, "postgres.budget.validate", "declared PostgreSQL topology exceeds the server connection budget", false)
 	}

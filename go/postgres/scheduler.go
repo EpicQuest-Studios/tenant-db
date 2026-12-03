@@ -166,6 +166,13 @@ func (s *SchemaScheduler) claimOne(ctx context.Context) (*ClaimedSchemaUnit, err
 	return &ClaimedSchemaUnit{Row: *row, Token: token}, nil
 }
 
+// ClaimOne exposes the scheduler's mutually exclusive unit-claim primitive for
+// conformance harnesses and operators that need claim evidence without running
+// reconciliation. Routine fleet workers should use RunOnce.
+func (s *SchemaScheduler) ClaimOne(ctx context.Context) (*ClaimedSchemaUnit, error) {
+	return s.claimOne(ctx)
+}
+
 // RenewClaim performs the lease CAS. A false result means recovery ownership
 // has moved and the worker must stop safely.
 func (s *SchemaScheduler) RenewClaim(ctx context.Context, unit core.SchemaUnitId, token string) (bool, error) {
@@ -200,12 +207,12 @@ func (s *SchemaScheduler) finishClaim(ctx context.Context, unit core.SchemaUnitI
 		tag, err = s.control.cluster.control.pool.Exec(ctx, `UPDATE tenantdb_control.tenant_schema_state
 			SET status=$2, applied_version=$3, schema_fingerprint=$4, claimed_by=NULL, claim_token=NULL, claim_expires_at=NULL,
 				lease_renewed_at=NULL, last_error=NULL, updated_at=now()
-			WHERE schema_unit_id=$1 AND claim_token=$5::uuid`, string(unit), status, appliedVersion, string(fingerprint), token)
+			WHERE schema_unit_id=$1 AND claim_token=$5::uuid AND claimed_by=$6`, string(unit), status, appliedVersion, string(fingerprint), token, s.cfg.WorkerID)
 	} else {
 		tag, err = s.control.cluster.control.pool.Exec(ctx, `UPDATE tenantdb_control.tenant_schema_state
 			SET status=$2, claimed_by=NULL, claim_token=NULL, claim_expires_at=now()+($3::bigint*interval '1 millisecond'),
 				lease_renewed_at=NULL, last_error=$4, updated_at=now()
-			WHERE schema_unit_id=$1 AND claim_token=$5::uuid`, string(unit), status, s.cfg.RetryBackoff.Milliseconds(), lastError, token)
+			WHERE schema_unit_id=$1 AND claim_token=$5::uuid AND claimed_by=$6`, string(unit), status, s.cfg.RetryBackoff.Milliseconds(), lastError, token, s.cfg.WorkerID)
 	}
 	if err != nil {
 		return classifyPGError("postgres.scheduler.finish", err)
@@ -214,6 +221,21 @@ func (s *SchemaScheduler) finishClaim(ctx context.Context, unit core.SchemaUnitI
 		return core.NewError(core.ErrorCodeLifecycleOperationConflict, "postgres.scheduler.finish", "schema scheduler claim CAS was lost", true)
 	}
 	return nil
+}
+
+// CompleteClaim finishes a previously claimed unit and reports CAS loss as a
+// boolean rather than an error. A false result means the worker no longer owns
+// the claim (including a different worker or fencing-token mismatch); non-CAS
+// database failures are still returned as errors.
+func (s *SchemaScheduler) CompleteClaim(ctx context.Context, unit core.SchemaUnitId, token string, success bool, appliedVersion int64, fingerprint core.SchemaFingerprint, runErr error) (bool, error) {
+	err := s.finishClaim(ctx, unit, token, success, appliedVersion, fingerprint, runErr)
+	if err == nil {
+		return true, nil
+	}
+	if core.IsCode(err, core.ErrorCodeLifecycleOperationConflict) {
+		return false, nil
+	}
+	return false, err
 }
 
 // RunOnce executes at most one claimed reconciliation. It enforces the required

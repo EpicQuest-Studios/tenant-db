@@ -15,6 +15,49 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// postgresPackageTestLockKey intentionally matches the advisory lock used by
+// go/tck PostgreSQL conformance execution. Go runs package test binaries
+// concurrently; integration tests in this package bootstrap destructive shared
+// database state, so the whole package holds this session lock while it runs.
+const postgresPackageTestLockKey int64 = 819348327420198313
+
+func TestMain(m *testing.M) {
+	rawURL := os.Getenv("TENANTDB_PG_URL")
+	if rawURL == "" {
+		os.Exit(m.Run())
+	}
+	parsedURL, parseErr := url.Parse(rawURL)
+	if parseErr != nil || parsedURL.Port() != "55433" {
+		// Individual tests contain the authoritative validation failure. Never
+		// open even a lock connection to a non-isolated PostgreSQL endpoint.
+		os.Exit(m.Run())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	conn, err := pgx.Connect(ctx, rawURL)
+	cancel()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "postgres integration test serialization lock connect: %v\n", err)
+		os.Exit(1)
+	}
+	// Another package's PostgreSQL suite can legitimately hold the lock for
+	// minutes. Do not use the short connect timeout here; otherwise whichever
+	// package starts second would be flaky under `go test ./...` concurrency.
+	ctx, cancel = context.WithTimeout(context.Background(), 5*time.Minute)
+	_, err = conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, postgresPackageTestLockKey)
+	cancel()
+	if err != nil {
+		_ = conn.Close(context.Background())
+		fmt.Fprintf(os.Stderr, "postgres integration test serialization lock acquire: %v\n", err)
+		os.Exit(1)
+	}
+	code := m.Run()
+	ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+	_, _ = conn.Exec(ctx, `SELECT pg_advisory_unlock($1)`, postgresPackageTestLockKey)
+	cancel()
+	_ = conn.Close(context.Background())
+	os.Exit(code)
+}
+
 func testPGURL(t *testing.T) string {
 	t.Helper()
 	value := os.Getenv("TENANTDB_PG_URL")
