@@ -13,6 +13,8 @@ const tsHelper = path.join(repoRoot, '.github', 'scripts', 'postgres-artifact-ex
 const defaultOut = path.join(tmpdir(), 'postgres-tdba1-artifact-exchange-report.json');
 const encryptionKeyId = 'artifact-exchange-key';
 const expectedProof = 'cross,"language\n-row|<null>|NULL|-9223372036854775808|9223372036854775807|1.5|4|000102ff';
+const expectedSchemaRows = ['alpha|draft|000102ff', 'beta|published|fffefdfc'];
+const expectedSchemaEnumLabels = ['draft', 'published'];
 
 function usage() { return 'usage: verify-postgres-artifact-exchange.mjs [--out report.json] [--keep]'; }
 function parseArgs(argv) {
@@ -156,8 +158,11 @@ async function assertSchemaDirection(name, paths, producerLanguage, consumerLang
   assertCondition(consumer.schemaName === producer.schemaName, `${name}: consumer schemaName mismatch`);
   assertCondition(consumer.tablesRestored === 1 || consumer.tablesRestored === '1', `${name}: tablesRestored ${consumer.tablesRestored}`);
   assertCondition(consumer.schemaRestored === true, `${name}: schemaRestored ${consumer.schemaRestored}`);
+  assertCondition(consumer.rowsRestored === 2 || consumer.rowsRestored === '2', `${name}: schema rowsRestored ${consumer.rowsRestored}`);
+  assertCondition(Array.isArray(consumer.rows) && JSON.stringify(consumer.rows) === JSON.stringify(expectedSchemaRows), `${name}: schema rows ${JSON.stringify(consumer.rows)}`);
+  assertCondition(Array.isArray(consumer.enumLabels) && JSON.stringify(consumer.enumLabels) === JSON.stringify(expectedSchemaEnumLabels), `${name}: schema enumLabels ${JSON.stringify(consumer.enumLabels)}`);
   await assertPortableSchemaArtifact(paths.artifact, producer, name);
-  return { name, artifactKind: 'postgres-schema-dump', producerLanguage, consumerLanguage, encrypted, artifactId: producer.artifactId, tablesRestored: 1, portableSchemaArtifact: true };
+  return { name, artifactKind: 'postgres-schema-dump', producerLanguage, consumerLanguage, encrypted, artifactId: producer.artifactId, tablesRestored: 1, rowsRestored: 2, enumLabels: expectedSchemaEnumLabels, portableSchemaArtifact: true };
 }
 
 function assertProducer(producer, language, name, encrypted) {

@@ -164,9 +164,20 @@ async function captureSchemaDependencyEvidence(
        (SELECT coalesce(jsonb_agg(jsonb_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod)) ORDER BY a.attnum),'[]'::jsonb) FROM pg_attribute a WHERE a.attrelid=t.typrelid AND a.attnum>0 AND NOT a.attisdropped) AS composite_attributes
      FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
      WHERE n.nspname IN ($1,'public') AND t.typtype IN ('e','c','d') AND NOT EXISTS(SELECT 1 FROM pg_class c WHERE c.reltype=t.oid)
-     ORDER BY n.nspname,t.typname`, [schemaName])).map(jsonObject);
+     ORDER BY n.nspname,t.typname`, [schemaName])).map((row) => {
+    const object = jsonObject(row);
+    if (object.enum_labels !== undefined) {
+      object.enumLabels = object.enum_labels;
+      delete object.enum_labels;
+    }
+    // Empty composite attribute evidence is semantically identical to its
+    // absence for enums/domains and is omitted by the Go producer. Keep the
+    // cross-language portable shape canonical rather than database-noise-shaped.
+    if (Array.isArray(object.composite_attributes) && object.composite_attributes.length === 0) delete object.composite_attributes;
+    return object;
+  });
   const functions = (await connection.query<Record<string, unknown>>(
-    `SELECT n.nspname AS schema,p.proname AS name,pg_get_function_identity_arguments(p.oid) AS identity_arguments,pg_get_userbyid(p.proowner) AS owner,l.lanname AS language,p.prosecdef AS security_definer,p.provolatile::text AS volatility,p.prokind::text AS function_kind,(n.nspname=$1) AS contained_in_schema,true AS required_for_restore,pg_get_functiondef(p.oid) AS definition
+    `SELECT n.nspname AS schema,p.proname AS name,pg_get_function_identity_arguments(p.oid) AS identity_arguments,pg_get_userbyid(p.proowner) AS owner,l.lanname AS language,p.prosecdef AS security_definer,p.provolatile::text AS volatility,p.prokind::text AS function_kind,(n.nspname=$1) AS contained_in_schema,true AS required_for_restore,p.prosrc AS body,coalesce(p.proconfig,'{}'::text[]) AS config,pg_get_functiondef(p.oid) AS definition
      FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace JOIN pg_language l ON l.oid=p.prolang
      WHERE n.nspname IN ($1,'public') AND p.prokind IN ('f','p') ORDER BY n.nspname,p.proname,identity_arguments`, [schemaName])).map(jsonObject);
   const sequences = (await connection.query<Record<string, unknown>>(
@@ -189,7 +200,7 @@ async function captureSchemaDependencyEvidence(
   for (const row of tableRows) {
     const table = String(row.table_name);
     const count = (await connection.query<{ n: bigint }>(`SELECT count(*)::bigint AS n FROM ${quotePostgresQualifiedName(schemaName, table)}`))[0]?.n ?? 0n;
-    tables.push({ ...jsonObject(row), schema: schemaName, table, sourceRowCount: count.toString(), artifactRowCount: "0", rowCount: "0" });
+    tables.push({ ...jsonObject(row), schema: schemaName, table, sourceRowCount: count.toString(), artifactRowCount: count.toString(), rowCount: count.toString() });
   }
   const grants = (await connection.query<Record<string, unknown>>(
     `SELECT * FROM (
@@ -268,7 +279,7 @@ export async function exportPostgresSchemaDump(
   try {
     const file = path.join(dir, "schema.dump");
     const pgDump = await resolvePostgresClientTool("pg_dump", input.pgDumpPath);
-    await execFileAsync(pgDump.path, [...pgArgs(config), "--format=custom", "--schema-only", "--no-password", "--schema", input.schemaName, "--file", file], { env: pgEnv(config), maxBuffer: 16 * 1024 * 1024 });
+    await execFileAsync(pgDump.path, [...pgArgs(config), "--format=custom", "--no-password", "--schema", input.schemaName, "--file", file], { env: pgEnv(config), maxBuffer: 16 * 1024 * 1024 });
     const dumpPayload = new Uint8Array(await readFile(file));
     if (new TextDecoder("latin1").decode(dumpPayload.slice(0, 5)) !== "PGDMP") throw postgresError("ARTIFACT_CORRUPT", "postgres.schema-export.dump", "pg_dump did not produce a PostgreSQL custom-format archive");
     const evidence = await captureSchemaDependencyEvidence(connection, input.schemaName, tenantKey, tools, quiesced);
@@ -342,7 +353,7 @@ async function runPgRestore(config: PostgresConnectionConfig, archivePath: strin
 async function runPgDump(config: PostgresConnectionConfig, schemaName: string, archivePath: string): Promise<void> {
   const dump = await resolvePostgresClientTool("pg_dump");
   try {
-    await execFileAsync(dump.path, [...pgArgs(config), "--format=custom", "--schema-only", "--no-password", "--schema", schemaName, "--file", archivePath], { env: pgEnv(config), maxBuffer: 16 * 1024 * 1024 });
+    await execFileAsync(dump.path, [...pgArgs(config), "--format=custom", "--no-password", "--schema", schemaName, "--file", archivePath], { env: pgEnv(config), maxBuffer: 16 * 1024 * 1024 });
   } catch (error) {
     throw postgresError("RESTORE_FAILED", "postgres.schema-restore.pg_dump", `schema-native staging dump failed: ${error instanceof Error ? error.message.slice(0, 512) : String(error)}`);
   }
@@ -408,7 +419,7 @@ function normalizeSchemaText(value: unknown, from: string, to: string): unknown 
 
 function comparableEvidence(evidence: Record<string, unknown>, schemaName: string): Record<string, unknown> {
   const contained = (key: string) => asArray(evidence, key).filter((entry) => entry.contained_in_schema === true || entry.containedInSchema === true);
-  const tables = asArray(evidence, "tables").map((entry) => ({ schema: entry.schema, table: entry.table, owner: entry.owner, rowCount: entry.rowCount ?? entry.artifactRowCount ?? "0" }));
+  const tables = asArray(evidence, "tables").map((entry) => ({ schema: entry.schema, table: entry.table, owner: entry.owner, rowCount: String(entry.rowCount ?? entry.artifactRowCount ?? "0") }));
   return { schemaName, tables, functions: contained("functions"), sequences: contained("sequences"), types: contained("types"), grants: asArray(evidence, "grants") };
 }
 
@@ -420,10 +431,12 @@ async function validateStagedSchemaFidelity(connection: PostgresLowLevelConnecti
   const rich = Array.isArray(evidence.tables) && Array.isArray(evidence.grants);
   const stagedEvidence = await captureSchemaDependencyEvidence(connection, stagingSchema, parseTenantKey(String(evidence.tenantKey ?? "00000000-0000-7000-8000-000000000000")), { pgDumpVersion: String(evidence.pgDumpVersion ?? ""), pgRestoreVersion: String(evidence.pgRestoreVersion ?? "") }, true);
   const stagedRows = await connection.query<{ table_name: string; owner: string }>(`SELECT c.relname AS table_name,pg_get_userbyid(c.relowner) AS owner FROM pg_class c JOIN pg_namespace ns ON ns.oid=c.relnamespace WHERE ns.nspname=$1 AND c.relkind IN ('r','p') ORDER BY c.relname`, [stagingSchema]);
+  const expectedRowCount = new Map(asArray(evidence, "tables").map((table) => [String(table.table ?? ""), BigInt(String(table.rowCount ?? table.artifactRowCount ?? "0"))]));
   for (const row of stagedRows) {
     if (row.owner !== "tenantdb_owner") throw postgresError("RESTORE_FAILED", "postgres.schema-restore.validate", "staged schema contains objects not owned by tenantdb_owner");
     const count = (await connection.query<{ n: bigint }>(`SELECT count(*)::bigint AS n FROM ${quotePostgresQualifiedName(stagingSchema, row.table_name)}`))[0]?.n ?? 0n;
-    if (count !== 0n) throw postgresError("ARTIFACT_CORRUPT", "postgres.schema-restore.validate", "schema-only artifact restored unexpected row data");
+    const expected = expectedRowCount.get(row.table_name);
+    if (expected === undefined || count !== expected) throw postgresError("ARTIFACT_CORRUPT", "postgres.schema-restore.validate", "schema artifact row-count fidelity does not match the authenticated export evidence");
     await connection.query(`SELECT 1 FROM ${quotePostgresQualifiedName(stagingSchema, row.table_name)} WHERE false`);
   }
   const unsafeFunctions = await connection.query<{ n: bigint }>(`SELECT count(*)::bigint AS n FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND strpos(p.prosrc,$2)>0`, [stagingSchema, sourceSchema]);

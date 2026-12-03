@@ -81,6 +81,15 @@ type Config struct {
 	Budget                          *ConnectionBudget
 	AllowUnsupportedServerVersion   bool
 	ApprovedExtensions              []string
+	// ControlPlaneBackupRetention is the finite configured retention window for
+	// shared control-plane backups/PITR generations. Zero means the deployment
+	// has no such tenant-data-bearing backup copy class; a positive value is
+	// represented as a time-bound erasure retention exception.
+	ControlPlaneBackupRetention time.Duration
+	// LogTraceRetention is the finite configured retention window for historical
+	// tenant-data-bearing logs/traces. Zero means the runtime is privacy-minimized
+	// and has no such copy class; a positive value is represented explicitly.
+	LogTraceRetention time.Duration
 }
 
 func (c Config) withDefaults() Config {
@@ -173,6 +182,9 @@ func (c Config) Validate() error {
 		if value <= 0 {
 			return fmt.Errorf("%s must be positive", name)
 		}
+	}
+	if c.ControlPlaneBackupRetention < 0 || c.LogTraceRetention < 0 {
+		return fmt.Errorf("privacy retention durations must not be negative")
 	}
 	if c.Production {
 		if strings.TrimSpace(c.ApplicationName) == "" {

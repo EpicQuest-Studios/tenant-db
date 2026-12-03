@@ -26,6 +26,9 @@ const tableSQL = `CREATE TABLE IF NOT EXISTS public.artifact_exchange_items(
   blob_value bytea NOT NULL
 )`;
 const inventory = { inventoryVersion: 'postgres-artifact-exchange-v1', tables: [{ table: 'public.artifact_exchange_items', tenantKeyColumn: 'tenant_id', ownership: 'tenant', includeInTenantExport: true, exportOrder: 1, eraseOrder: 1, foreignKeys: [] }] };
+const schemaProofSQL = (schemaName) => `SELECT subject || '|' || status::text || '|' || encode(payload,'hex') AS proof FROM ${schemaName}.schema_exchange_items ORDER BY id`;
+const schemaEnumSQL = `SELECT enumlabel FROM pg_enum e JOIN pg_type t ON t.oid=e.enumtypid JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname=$1 AND t.typname='schema_exchange_status' ORDER BY e.enumsortorder`;
+
 const proofSQL = `SELECT payload || '|' || coalesce(nullable,'<null>') || '|' || null_literal || '|' || int64_min::text || '|' || int64_max::text || '|' || real_value::text || '|' || length(blob_value)::text || '|' || encode(blob_value,'hex') AS proof FROM public.artifact_exchange_items WHERE tenant_id=$1::uuid ORDER BY id`;
 
 function usage() { return 'usage: postgres-artifact-exchange-ts.mjs produce|restore --database-url URL --tenant-id ID [--artifact-kind query|schema] [--artifact-out FILE | --artifact FILE --producer-evidence FILE] [--out FILE] [--encrypted true|false] [--key-id ID]'; }
@@ -98,10 +101,11 @@ async function produceSchema(options) {
     try {
       const schemaUnitId = postgresSchemaSchemaUnitId(schemaName);
       const scheduler = new PostgresSchemaFleetScheduler(context.control, new PostgresReconciliationExecutor(migrator), 'postgres-schema-artifact-exchange-worker', 5000);
-      const completions = await scheduler.runOnce({ scope: 'postgres-schema', desiredSchemaByUnit: { [schemaUnitId]: 'CREATE TABLE schema_exchange_items(id integer NOT NULL, tenant_id uuid, subject text, payload bytea);' } });
+      const completions = await scheduler.runOnce({ scope: 'postgres-schema', desiredSchemaByUnit: { [schemaUnitId]: `CREATE TYPE schema_exchange_status AS ENUM ('draft','published'); CREATE TABLE schema_exchange_items(id integer NOT NULL, tenant_id uuid, subject text NOT NULL, payload bytea NOT NULL, status schema_exchange_status NOT NULL);` } });
       if (completions.length !== 1) throw new Error('schema provisioning reconciliation did not complete');
     } finally { await migrator.end(); }
     await context.control.withConnection(async (connection) => activatePostgresTenant(connection, { tenantKey: provisioned.tenantKey, inventory: schemaInventory(schemaName) }));
+    await context.operator.withConnection(async (connection) => connection.execute(`INSERT INTO ${schemaName}.schema_exchange_items(id,tenant_id,subject,payload,status) VALUES(1,$1::uuid,'alpha',decode('000102ff','hex'),'draft'),(2,$1::uuid,'beta',decode('fffefdfc','hex'),'published')`, [provisioned.tenantKey]));
     const keyProvider = new DeterministicKeyProvider();
     const encryption = encrypted(options) ? await preparePostgresTdba1Encryption(keyProvider, options.keyId) : undefined;
     const exported = await context.control.withConnection(async (connection) => exportPostgresSchemaDump(connection, { url: options.databaseUrl, applicationName: 'postgres-schema-artifact-exchange' }, {
@@ -125,10 +129,13 @@ async function restoreSchema(options) {
   try {
     const artifact = new Uint8Array(readFileSync(options.artifact));
     const restored = await context.operator.withConnection(async (connection) => restorePostgresSchemaDump(connection, { artifact, config: { url: options.databaseUrl, applicationName: 'postgres-schema-artifact-exchange-restore' }, targetTenantKey: producer.tenantKey, targetSchemaName: producer.schemaName, keyProvider: new DeterministicKeyProvider() }));
+    const rows = await context.operator.withConnection(async (connection) => connection.query(schemaProofSQL(producer.schemaName)));
+    const enumRows = await context.operator.withConnection(async (connection) => connection.query(schemaEnumSQL, [producer.schemaName]));
     return {
       schemaVersion: 1, language: 'typescript', mode: 'restore', artifactKind: 'postgres-schema-dump', producerLanguage: producer.language, tenantId: producer.tenantId,
       tenantKey: producer.tenantKey, schemaName: producer.schemaName, artifactId: producer.artifactId, operation: 'completed',
       tablesRestored: restored.tablesRestored, schemaRestored: restored.schemaName === producer.schemaName,
+      rowsRestored: rows.length.toString(), rows: rows.map((row) => String(row.proof)), enumLabels: enumRows.map((row) => String(row.enumlabel)),
     };
   } finally { await context.close(); }
 }

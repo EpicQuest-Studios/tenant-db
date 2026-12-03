@@ -61,6 +61,9 @@ func TestQueryExportRestoreMatrixAndPrivacyErasure(t *testing.T) {
 	if restored.TargetTenantKey == tenant.TenantKey || restored.RowsRestored != 2 {
 		t.Fatalf("bad restore result: %+v", restored)
 	}
+	if restored.Kind != core.RestoreKindExportImport || restored.TargetTenantState != core.TenantActive {
+		t.Fatalf("legacy restore kind/state were not normalized: %+v", restored)
+	}
 	suspendedCopy := append([]byte(nil), artifact.Bytes()...)
 	suspendedRestore, err := cluster.ControlPlane().RestoreQueryTenant(ctx, bytes.NewReader(suspendedCopy), QueryRestoreOptions{Policy: RestoreImportAsNewTenant, Kind: core.RestoreKindExportImport, TargetTenantState: core.TenantSuspended, Inventory: inventory, TargetTenantID: "restored-suspended-tenant"})
 	if err != nil {
@@ -79,6 +82,23 @@ func TestQueryExportRestoreMatrixAndPrivacyErasure(t *testing.T) {
 	invalidCopy := append([]byte(nil), artifact.Bytes()...)
 	if _, err := cluster.ControlPlane().RestoreQueryTenant(ctx, bytes.NewReader(invalidCopy), QueryRestoreOptions{Policy: RestoreImportAsNewTenant, Kind: core.RestoreKindExportImport, TargetTenantState: core.TenantArchived, Inventory: inventory, TargetTenantID: "invalid-archived-import"}); !core.IsCode(err, core.ErrorCodeRestoreFailed) {
 		t.Fatalf("archived export-import was not rejected: %v", err)
+	}
+	if _, err := cluster.ControlPlane().RestoreQueryTenant(ctx, bytes.NewReader(append([]byte(nil), artifact.Bytes()...)), QueryRestoreOptions{Policy: RestoreReplaceAfterQuiescence, Kind: core.RestoreKindSameOwnerRepair, TargetTenantState: core.TenantArchived, Inventory: inventory}); !core.IsCode(err, core.ErrorCodeRestoreFailed) {
+		t.Fatalf("archived same-owner repair was not rejected: %v", err)
+	}
+	restoreTest, err := cluster.ControlPlane().RestoreQueryTenant(ctx, bytes.NewReader(append([]byte(nil), artifact.Bytes()...)), QueryRestoreOptions{Policy: RestoreImportAsNewTenant, Kind: core.RestoreKindRestoreTest, Inventory: inventory, TargetTenantID: "restore-test-tenant"})
+	if err != nil {
+		t.Fatalf("restore-test archived restore: %v", err)
+	}
+	if restoreTest.TargetTenantState != core.TenantArchived {
+		t.Fatalf("restore-test publication state %q", restoreTest.TargetTenantState)
+	}
+	var restoreTestLifecycle string
+	if err := cluster.control.pool.QueryRow(ctx, `SELECT state FROM tenantdb_control.tenant_lifecycle WHERE tenant_key=$1::uuid`, string(restoreTest.TargetTenantKey)).Scan(&restoreTestLifecycle); err != nil {
+		t.Fatal(err)
+	}
+	if restoreTestLifecycle != string(core.TenantArchived) {
+		t.Fatalf("restore-test activated lifecycle state %q", restoreTestLifecycle)
 	}
 	if err := cluster.Runtime().Transaction(ctx, TenantReference{TenantKey: restored.TargetTenantKey}, TenantTxOptions{ReadOnly: true}, func(tx *Tx) error {
 		var n int64
@@ -159,6 +179,49 @@ func TestQueryExportRestoreMatrixAndPrivacyErasure(t *testing.T) {
 	}
 	if redacted := RedactAuditText("select * where tenant_id='raw'\nsecret"); strings.Contains(redacted, "\n") || len(redacted) > 160 {
 		t.Fatalf("bad redaction %q", redacted)
+	}
+}
+
+func TestErasurePropagationSchedulerCompletion(t *testing.T) {
+	cluster := openTestCluster(t, core.IsolationPostgresQuery)
+	reconcileSharedQuerySchema(t, cluster)
+	inventory := queryTestInventory()
+	tenant := provisionQueryTenant(t, cluster, "erasure-scheduler-tenant")
+	ctx := context.Background()
+	var artifact bytes.Buffer
+	if _, err := cluster.ControlPlane().ExportQueryTenant(ctx, tenant.TenantKey, &artifact, QueryExportOptions{Inventory: inventory}); err != nil {
+		t.Fatalf("export scheduler tenant: %v", err)
+	}
+	erasureID, err := core.NewUUIDv7()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cluster.ControlPlane().EraseTenant(ctx, ErasureOptions{TenantKey: tenant.TenantKey, Inventory: inventory, OperationID: erasureID}); !core.IsCode(err, core.ErrorCodeTenantStateConflict) {
+		t.Fatalf("remote artifact did not block initial erasure completion: %v", err)
+	}
+	firstPass, err := cluster.ControlPlane().ProcessErasureReceipts(ctx, erasureID)
+	if err != nil {
+		t.Fatalf("first propagation pass: %v", err)
+	}
+	if firstPass.Completed {
+		t.Fatal("propagation pass completed before the export-artifact receipt")
+	}
+	if err := cluster.ControlPlane().RecordErasurePropagationReceipt(ctx, ErasurePropagationReceiptOptions{ErasureID: erasureID, TenantKey: tenant.TenantKey, CopyClass: core.CopyClassExportArtifact, State: core.CopyPropagationCompleted, EvidenceRef: "external-export-artifact-purge-verified"}); err != nil {
+		t.Fatalf("record external artifact receipt: %v", err)
+	}
+	secondPass, err := cluster.ControlPlane().CompleteErasurePropagation(ctx, erasureID)
+	if err != nil {
+		t.Fatalf("second propagation pass: %v", err)
+	}
+	if !secondPass.Completed || secondPass.LifecycleState != core.TenantErased {
+		t.Fatalf("propagation pass did not complete erasure: %+v", secondPass)
+	}
+	var lifecycle string
+	if err := cluster.control.pool.QueryRow(ctx, `SELECT state FROM tenantdb_control.tenant_lifecycle WHERE tenant_key=$1::uuid`, string(tenant.TenantKey)).Scan(&lifecycle); err != nil {
+		t.Fatal(err)
+	}
+	if lifecycle != string(core.TenantErased) {
+		t.Fatalf("final lifecycle %q", lifecycle)
 	}
 }
 

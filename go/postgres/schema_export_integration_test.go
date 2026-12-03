@@ -35,12 +35,38 @@ func TestSchemaExportArchiveAndStagingRestore(t *testing.T) {
 		}()
 	}
 	for _, statement := range []string{
+		"CREATE TYPE public.shared_archive_status AS ENUM('shared-ready')",
+		"ALTER TYPE public.shared_archive_status OWNER TO tenantdb_owner",
+		"CREATE SEQUENCE public.shared_archive_seq START WITH 7 INCREMENT BY 3 MINVALUE 7 MAXVALUE 777 CACHE 2",
+		"ALTER SEQUENCE public.shared_archive_seq OWNER TO tenantdb_owner",
+		"CREATE TABLE public.shared_archive_ref(id integer NOT NULL)",
+		"ALTER TABLE public.shared_archive_ref ADD CONSTRAINT shared_archive_ref_pkey PRIMARY KEY(id)",
+		"ALTER TABLE public.shared_archive_ref OWNER TO tenantdb_owner",
+		"CREATE FUNCTION public.shared_archive_fn() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
+		"ALTER FUNCTION public.shared_archive_fn() OWNER TO tenantdb_owner",
+	} {
+		if _, err := cluster.admin.pool.Exec(ctx, statement); err != nil {
+			t.Fatalf("shared dependency fixture: %v", err)
+		}
+	}
+	defer func() {
+		for _, statement := range []string{
+			"DROP FUNCTION IF EXISTS public.shared_archive_fn() CASCADE",
+			"DROP TABLE IF EXISTS public.shared_archive_ref CASCADE",
+			"DROP SEQUENCE IF EXISTS public.shared_archive_seq CASCADE",
+			"DROP TYPE IF EXISTS public.shared_archive_status CASCADE",
+		} {
+			_, _ = cluster.admin.pool.Exec(context.Background(), statement)
+		}
+	}()
+	for _, statement := range []string{
 		"CREATE TYPE " + quotedSchema + ".archive_mood AS ENUM('ready','sealed')",
 		"ALTER TYPE " + quotedSchema + ".archive_mood OWNER TO tenantdb_owner",
 		"CREATE SEQUENCE " + quotedSchema + ".archive_rows_seq START WITH 5 INCREMENT BY 2 MINVALUE 5 MAXVALUE 999 CACHE 3",
 		"ALTER SEQUENCE " + quotedSchema + ".archive_rows_seq OWNER TO tenantdb_owner",
 		"ALTER TABLE " + quotedSchema + ".archive_rows ADD COLUMN mood " + quotedSchema + ".archive_mood NOT NULL DEFAULT 'ready'",
 		"ALTER TABLE " + quotedSchema + ".archive_rows ADD COLUMN seqval bigint NOT NULL DEFAULT nextval('" + quotedSchema + ".archive_rows_seq'::regclass)",
+		"ALTER TABLE " + quotedSchema + ".archive_rows ADD COLUMN shared_ref_id integer REFERENCES public.shared_archive_ref(id)",
 	} {
 		if _, err := cluster.admin.pool.Exec(ctx, statement); err != nil {
 			t.Fatalf("schema dependency fixture: %v", err)
