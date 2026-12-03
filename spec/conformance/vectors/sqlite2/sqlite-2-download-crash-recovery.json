@@ -1,0 +1,101 @@
+[
+  {
+    "id": "TDB-SQLITE2-DOWNLOAD-EOF-CRASH-RECOVERY",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-download-crash-recovery",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "dlc",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert"
+      },
+      {
+        "op": "export",
+        "method": "vacuum-into"
+      },
+      {
+        "op": "download-partial"
+      },
+      {
+        "op": "download-grant",
+        "delivery": "signed-url"
+      },
+      {
+        "op": "simulate-delete-crash"
+      },
+      {
+        "op": "recover-interrupted"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "artifact": {
+              "state": "available",
+              "purpose": "export",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "count": 0
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "code": "ARTIFACT_ACCESS_DENIED"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "simulated": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "count": 1,
+            "states": [
+              "completed"
+            ],
+            "errorCodes": [
+              ""
+            ]
+          }
+        }
+      ]
+    }
+  }
+]

@@ -1,0 +1,49 @@
+[
+  {
+    "id": "TDB-SQLITE2-QUERY-ERASURE-PROPAGATION-HONESTY",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-query-erasure-propagation",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "qe",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "seed-query-shared"
+      },
+      {
+        "op": "erase"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "seeded": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "tenant": "erased",
+            "erasure": "blocked",
+            "propagation": {
+              "primary": "blocked",
+              "exportArtifact": "not-applicable"
+            }
+          }
+        }
+      ]
+    }
+  }
+]

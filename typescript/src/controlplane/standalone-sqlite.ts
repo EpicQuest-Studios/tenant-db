@@ -41,7 +41,7 @@ export function createStandaloneSqliteRuntime(options: StandaloneSqliteRuntimeOp
   const createdAt = epochMillisecondsToTimestamp(Date.now());
   const persistence = new SqliteEmbeddedRegistryPersistence(path.join(options.storageRoot, "controlplane", "registry.db"));
   const namespaceSeed = placementNamespaceCodec.deserialize(placementNamespaceCodec.serialize({
-    namespaceId, virtualShardCount, queryPhysicalShardGroupSize: 64, hashAlgorithm: "sha256-first8be-mod-v", hashVersion: 1,
+    namespaceId, virtualShardCount, queryPhysicalShardGroupSize: 16, hashAlgorithm: "sha256-first8be-mod-v", hashVersion: 1,
     state: "active", createdAt, recordVersion: 1n,
   } as PlacementNamespace));
   persistence.transaction((transaction) => {

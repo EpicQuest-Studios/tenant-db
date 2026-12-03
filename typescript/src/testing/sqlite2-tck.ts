@@ -1,16 +1,18 @@
-import { mkdtempSync, rmSync, openSync, closeSync, writeSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync, openSync, closeSync, writeSync, statSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readdir, readFile } from "node:fs/promises";
 import { canonicalJson, parseJsonWithDuplicateDetection, type JsonObject, type JsonValue } from "../core/canonical-json.js";
 import { TenantDbError } from "../core/errors.js";
-import { createUuidV7, parseVirtualShardId, sqliteQueryDatabaseId, type InstanceId, type TenantId } from "../core/ids.js";
+import { computeVirtualShard, createUuidV7, parseVirtualShardId, sqliteQueryDatabaseId, type InstanceId, type TenantId } from "../core/ids.js";
 import { assertAuditEventPrivacy } from "../core/privacy.js";
 import type { ArtifactRecord, AuditEvent, TenantDataInventory } from "../core/records.js";
 import { epochMillisecondsToTimestamp } from "../core/timestamps.js";
 import { createStandaloneSqliteRuntime } from "../controlplane/standalone-sqlite.js";
 import { canonicalDatabaseFileSet, prepareCanonicalFileSet } from "../sqlite/path-safety.js";
+import { SqliteArtifactFactory } from "../sqlite/artifact-factory.js";
+import { validateTdbtar1Archive } from "../core/tdbtar1.js";
 import { DeterministicKeyProvider } from "../transfer/key-provider.js";
 import { machineReadableReportJson, type ConformanceVector, type MachineReadableTckReport, type TckResult, type VectorOutcome } from "./tck-runner.js";
 
@@ -24,10 +26,13 @@ interface Context {
   storageRoot: string;
   artifacts: Map<string, ArtifactRecord>;
   auditEvents: AuditEvent[];
+  legalHolds: Map<string, string>;
 }
 
-const schemaSql = "CREATE TABLE items(id INTEGER PRIMARY KEY, tenant_key TEXT, v TEXT);";
+const schemaSql = "CREATE TABLE items(id INTEGER PRIMARY KEY, tenant_key TEXT, subject TEXT, v TEXT);";
 const inventory: TenantDataInventory = { inventoryVersion: "sqlite2-inventory-v1", tables: [{ table: "items", tenantKeyColumn: "tenant_key", ownership: "tenant", includeInTenantExport: true, exportOrder: 1, eraseOrder: 1, foreignKeys: [] }] };
+const typeSchemaSql = "CREATE TABLE logical_types(id INTEGER PRIMARY KEY, tenant_key TEXT NOT NULL, tnull TEXT, tempty TEXT, tnulltext TEXT, tnum TEXT, i64min INTEGER, i64max INTEGER, rfrac REAL, rint REAL, b BLOB, d);";
+const typeInventory: TenantDataInventory = { inventoryVersion: "sqlite2-types-inventory-v1", tables: [{ table: "logical_types", tenantKeyColumn: "tenant_key", ownership: "tenant", includeInTenantExport: true, exportOrder: 1, eraseOrder: 1, foreignKeys: [] }] };
 
 async function provision(context: Context, tenantId = context.tenantId): Promise<void> {
   await context.standalone.runtime.provisionTenant({ tenantId, actorRef: "sqlite2-tck", reason: "conformance", targetSchemaVersion: 1n, desiredSchemaSql: schemaSql }, `sqlite2-${tenantId}`);
@@ -47,6 +52,37 @@ async function corruptArtifact(context: Context, label: string): Promise<void> {
   const fd = openSync(file, "r+");
   try { const position = statSync(file).size - 1; writeSync(fd, Buffer.from([0x55]), 0, 1, position); } finally { closeSync(fd); }
 }
+async function decodeArtifactPayload(context: Context, artifact: ArtifactRecord): Promise<Uint8Array> {
+  const transport = context.standalone.runtime.options.artifactTransport;
+  if (transport === undefined) throw new Error("artifact transport unavailable");
+  const keyProvider = context.standalone.runtime.options.keyProvider;
+  const factory = new SqliteArtifactFactory({ storageRoot: context.storageRoot, transport, ...(keyProvider === undefined ? {} : { keyProvider }) });
+  const output = path.join(context.storageRoot, `decoded-${artifact.artifactId}-${createUuidV7()}.bin`);
+  await factory.decodeToFile(artifact, output);
+  return readFileSync(output);
+}
+async function seedQueryTypes(context: Context): Promise<void> {
+  const rt = context.standalone.runtime;
+  const tenant = await context.standalone.tenantDirectory.getTenantById(context.tenantId);
+  const databaseId = sqliteQueryDatabaseId(0);
+  const shardId = parseVirtualShardId(0);
+  const paths = canonicalDatabaseFileSet(context.storageRoot, databaseId, shardId);
+  const generation = await rt.openHandle(databaseId, paths, shardId, { validateMetadata: { shardId, databaseId, isolation: "sqlite-query", physicalShardIndex: 0 } });
+  await rt.backend.invoke({ kind: "execute", databaseId, generation, sql: typeSchemaSql });
+  const base = "INSERT INTO logical_types(id,tenant_key,tnull,tempty,tnulltext,tnum,i64min,i64max,rfrac,rint,b,d) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)";
+  await rt.backend.invoke({ kind: "execute", databaseId, generation, sql: base, params: [1n, tenant.tenantKey, null, "", "NULL", "123", -(1n << 63n), (1n << 63n) - 1n, 1.5, 1.0, new Uint8Array([0, 255]), 123n] });
+  await rt.backend.invoke({ kind: "execute", databaseId, generation, sql: "INSERT INTO logical_types(id,tenant_key,d) VALUES(?,?,?)", params: [2n, tenant.tenantKey, 1.25] });
+  await rt.backend.invoke({ kind: "execute", databaseId, generation, sql: "INSERT INTO logical_types(id,tenant_key,d) VALUES(?,?,?)", params: [3n, tenant.tenantKey, "dyn"] });
+}
+async function purgedArtifactCount(context: Context): Promise<number> {
+  let count = 0; let cursor: string | undefined;
+  do {
+    const page = await context.standalone.tenantDirectory.listArtifacts({}, { limit: 500, ...(cursor === undefined ? {} : { cursor }) });
+    count += page.items.filter((artifact) => artifact.state === "purged").length;
+    cursor = page.nextCursor;
+  } while (cursor !== undefined);
+  return count;
+}
 async function seedQueryTenant(context: Context): Promise<void> {
   const rt = context.standalone.runtime;
   await rt.start();
@@ -65,21 +101,30 @@ async function seedQueryTenant(context: Context): Promise<void> {
 }
 
 async function execute(operation: JsonObject, context: Context): Promise<TckResult> {
+  if (process.env.SQLITE2_DEBUG === "1") console.error("sqlite2 op start", operation.op);
+  const result = await executeInner(operation, context);
+  if (process.env.SQLITE2_DEBUG === "1") console.error("sqlite2 op end", operation.op, result.status);
+  return result;
+}
+async function executeInner(operation: JsonObject, context: Context): Promise<TckResult> {
   const rt = context.standalone.runtime;
   const lc = lifecycle(context);
   try {
     switch (operation.op) {
-      case "provision": await provision(context); return ok({ state: "active" });
-      case "insert": await rt.withTenant(context.tenantId, async (db) => { await db.execute("INSERT INTO items(id,tenant_key,v) VALUES(?,?,?)", [1n, "local", String(operation.value ?? "mine")]); }); return ok({ inserted: true });
+      case "provision": await provision(context, String(operation.tenantId ?? context.tenantId) as TenantId); return ok({ state: "active" });
+      case "insert": await rt.withTenant(context.tenantId, async (db) => { await db.execute("INSERT INTO items(id,tenant_key,subject,v) VALUES(?,?,?,?)", [BigInt(operation.id === undefined ? 1 : Number(operation.id)), "local", operation.subject === undefined ? null : String(operation.subject), String(operation.value ?? "mine")]); }); return ok({ inserted: true });
       case "archive": {
-        const result = await lc.archiveTenant(context.tenantId, { actorRef: "sqlite2-tck", reason: "archive", method: operation.method === "vacuum-into" ? "vacuum-into" : "online-backup", encryptionKeyId: operation.encrypted === true ? "sqlite2-key" : undefined }, `archive-${context.tenantId}`);
-        context.artifacts.set("archive", result.artifact!);
+        const archiveTenantId = String(operation.tenantId ?? context.tenantId) as TenantId;
+        const result = await lc.archiveTenant(archiveTenantId, { actorRef: "sqlite2-tck", reason: "archive", method: operation.method === "vacuum-into" ? "vacuum-into" : "online-backup", ...(operation.encrypted === true ? { encryptionKeyId: "sqlite2-key" } : {}) }, `archive-${archiveTenantId}`);
+        context.artifacts.set(String(operation.label ?? "archive"), result.artifact!);
         return ok({ operation: result.operation.state, tenant: result.tenant.state, artifact: artifactSummary(result.artifact) });
       }
       case "export": {
         const tenant = await context.standalone.tenantDirectory.getTenantById(context.tenantId);
-        const result = await lc.exportTenant(context.tenantId, { actorRef: "sqlite2-tck", reason: "export", method: operation.method === "vacuum-into" ? "vacuum-into" : "online-backup", ...(tenant.isolation === "sqlite-query" ? { inventory } : {}), encryptionKeyId: operation.encrypted === true ? "sqlite2-key" : undefined }, `export-${context.tenantId}`);
-        context.artifacts.set("export", result.artifact!);
+        const selectedInventory = operation.inventory === "types" ? typeInventory : inventory;
+        const dataSubject = operation.scope === "data-subject";
+        const result = await lc.exportTenant(context.tenantId, { actorRef: "sqlite2-tck", reason: "export", method: operation.method === "vacuum-into" ? "vacuum-into" : "online-backup", ...(tenant.isolation === "sqlite-query" || dataSubject ? { inventory: selectedInventory } : {}), ...(dataSubject ? { scope: "data-subject", dataSubjectRef: String(operation.dataSubjectRef), subjectColumns: { items: "subject" } } : {}), ...(operation.compression === "none" ? { compression: "none" } : {}), ...(operation.encrypted === true ? { encryptionKeyId: "sqlite2-key" } : {}) }, `export-${context.tenantId}${dataSubject ? `-subject-${String(operation.dataSubjectRef)}` : ""}`);
+        context.artifacts.set(String(operation.label ?? "export"), result.artifact!);
         return ok({ operation: result.operation.state, artifact: artifactSummary(result.artifact) });
       }
       case "restore-test": {
@@ -99,27 +144,36 @@ async function execute(operation: JsonObject, context: Context): Promise<TckResu
       }
       case "rows": {
         const tenantId = String(operation.tenantId ?? context.tenantId) as TenantId;
-        return ok(await rt.withTenant(tenantId, async (db) => ({ rows: (await db.query<{ v: string }>("SELECT v FROM items ORDER BY id")).map((row) => row.v) })) as unknown as JsonValue);
+        if (operation.types === true) return ok(await rt.withTenant(tenantId, async (db) => ({ rows: (await db.query<Record<string, unknown>>("SELECT typeof(tnull) AS tnull_type, tnull IS NULL AS tnull_is_null, tempty, length(tempty) AS tempty_len, tnulltext, tnum, i64min, i64max, rfrac, rint, hex(b) AS blob_hex, typeof(d) AS d_type, d FROM logical_types ORDER BY id")).map((row) => Object.fromEntries(Object.entries(row).map(([key, value]) => [key, typeof value === "bigint" ? value.toString() : value]))) })) as unknown as JsonValue);
+        return ok(await rt.withTenant(tenantId, async (db) => ({ rows: operation.subject === undefined ? (await db.query<{ v: string }>("SELECT v FROM items ORDER BY id")).map((row) => row.v) : (await db.query<{ v: string }>("SELECT v FROM items WHERE subject = ? ORDER BY id", [String(operation.subject)])).map((row) => row.v) })) as unknown as JsonValue);
+      }
+      case "force-tenant-active": {
+        const tenantId = String(operation.tenantId ?? context.tenantId) as TenantId;
+        const tenant = await context.standalone.tenantDirectory.getTenantById(tenantId);
+        await context.standalone.tenantDirectory.compareAndSwapTenant(tenant.tenantKey, tenant.recordVersion, { kind: "state-transition", targetState: "active", actorRef: "sqlite2-tck", reason: "matrix test state setup" });
+        return ok({ state: "active" });
       }
       case "download-grant": {
         const artifact = context.artifacts.get("export")!;
-        const grant = await lc.createDownloadGrant(artifact.artifactId, { requesterRef: "requester", maxDownloads: 1 });
+        const grant = await lc.createDownloadGrant(artifact.artifactId, { requesterRef: "requester", maxDownloads: 1, ...(operation.delivery === undefined ? {} : { delivery: String(operation.delivery) as never }) });
         const first = await lc.resolveDownloadGrant(grant.grantId);
+        for await (const _chunk of first.stream) { /* consume to authenticated EOF */ }
+        const completed = await context.standalone.tenantDirectory.getDownloadGrant(grant.grantId);
         let second = "";
         try { await lc.resolveDownloadGrant(grant.grantId); } catch (error) { second = error instanceof TenantDbError ? error.code : "unexpected"; }
-        return ok({ delivery: grant.delivery, count: first.grant.downloadCount, second });
+        return ok({ delivery: grant.delivery, count: completed.downloadCount, second });
       }
       case "corrupt-artifact": await corruptArtifact(context, String(operation.artifact ?? "export")); return ok({ corrupted: true });
       case "erase": {
-        const result = await lc.eraseTenant(context.tenantId, { actorRef: "sqlite2-tck", reason: "erase", inventory }, `erase-${context.tenantId}`);
-        return ok({ operation: result.operation.state, tenant: result.tenant.state, erasure: result.erasure.state });
+        const result = await lc.eraseTenant(context.tenantId, { actorRef: "sqlite2-tck", reason: "erase", inventory, ...(operation.scope === "data-subject" ? { scope: "data-subject", dataSubjectRef: String(operation.dataSubjectRef), subjectColumns: { items: "subject" } } : {}) }, `erase-${context.tenantId}${operation.scope === "data-subject" ? `-${String(operation.dataSubjectRef)}` : ""}`);
+        return ok({ operation: result.operation.state, tenant: result.tenant.state, erasure: result.erasure.state, propagation: { primary: result.erasure.copyPropagation.primary?.state ?? null, exportArtifact: result.erasure.copyPropagation["export-artifact"]?.state ?? null } });
       }
       case "delete": {
         const result = await lc.deleteTenant(context.tenantId, "sqlite2-tck", "delete", `delete-${context.tenantId}`);
         return ok({ operation: result.operation.state, tenant: result.tenant.state });
       }
       case "purge-artifacts": {
-        const result = await lc.purgeTenantArtifacts(context.tenantId, "sqlite2-tck", "purge", `purge-${context.tenantId}`, true);
+        const result = await lc.purgeTenantArtifacts(context.tenantId, "sqlite2-tck", "purge", `purge-${context.tenantId}${operation.key === undefined ? "" : `-${String(operation.key)}`}`, true);
         return ok({ operation: result.operation.state });
       }
       case "seed-query-shared": await seedQueryTenant(context); return ok({ seeded: true });
@@ -132,6 +186,83 @@ async function execute(operation: JsonObject, context: Context): Promise<TckResu
       case "recover-interrupted": {
         const recovered = await lc.recoverInterruptedOperations();
         return ok({ count: recovered.length, states: recovered.map((item) => item.state), errorCodes: recovered.map((item) => item.errorCode ?? "") });
+      }
+      case "seed-query-types": await seedQueryTypes(context); return ok({ seeded: true });
+      case "artifact-byte-scan": {
+        const artifact = context.artifacts.get(String(operation.artifact ?? "export"))!;
+        const payload = await decodeArtifactPayload(context, artifact);
+        return ok({ contains: Buffer.from(payload).includes(Buffer.from(String(operation.text), "utf8")) });
+      }
+      case "logical-csv-proof": {
+        const artifact = context.artifacts.get(String(operation.artifact ?? "export"))!;
+        const archive = await decodeArtifactPayload(context, artifact);
+        const parsed = validateTdbtar1Archive(archive);
+        const member = parsed.entries.find((entry) => entry.name === "tables/000001.csv");
+        if (member === undefined) throw new Error("logical CSV member missing");
+        const tenant = await context.standalone.tenantDirectory.getTenantById(context.tenantId);
+        const csv = new TextDecoder().decode(archive.subarray(member.dataOffset, member.dataOffset + member.byteLength)).replaceAll(tenant.tenantKey, "<tenant-key>").replaceAll("\r\n", "\n");
+        return ok({ csv });
+      }
+      case "inspect-artifact-encryption": {
+        const artifact = context.artifacts.get(String(operation.artifact ?? "export"))!;
+        const object = await context.standalone.runtime.options.artifactTransport!.getArtifact(artifact.locator);
+        const encryption = object.manifest.encryption;
+        const wrapped = encryption === undefined ? new Uint8Array() : Uint8Array.from(Buffer.from(encryption.wrappedDataKey, "base64url"));
+        return ok({ encrypted: encryption !== undefined, keyId: encryption?.keyId ?? null, tdkw1: new TextDecoder().decode(wrapped.subarray(0, 5)) === "TDKW1" });
+      }
+      case "restore": {
+        const artifact = context.artifacts.get(String(operation.artifact ?? "archive"))!;
+        const result = await lc.restoreArtifact({ kind: String(operation.kind) as never, artifactId: artifact.artifactId, tenantId: String(operation.tenantId ?? context.tenantId) as TenantId, actorRef: "sqlite2-tck", reason: "matrix" }, `matrix-${String(operation.kind)}-${artifact.artifactId}-${String(operation.tenantId ?? context.tenantId)}`);
+        return ok({ operation: result.operation.state, tenant: result.tenant.state });
+      }
+      case "shard-check": {
+        const tenantId = String(operation.tenantId ?? context.tenantId) as TenantId;
+        const tenant = await context.standalone.tenantDirectory.getTenantById(tenantId);
+        return ok({ shardMatches: tenant.shardId === computeVirtualShard(tenantId, 1024), shardId: tenant.shardId ?? null });
+      }
+      case "download-partial": {
+        const artifact = context.artifacts.get(String(operation.artifact ?? "export"))!;
+        const grant = await lc.createDownloadGrant(artifact.artifactId, { requesterRef: "requester", maxDownloads: 1 });
+        const resolved = await lc.resolveDownloadGrant(grant.grantId);
+        const iterator = resolved.stream[Symbol.asyncIterator]();
+        await iterator.next();
+        await iterator.return?.();
+        const current = await context.standalone.tenantDirectory.getDownloadGrant(grant.grantId);
+        return ok({ count: current.downloadCount });
+      }
+      case "attach-legal-hold": {
+        const artifact = context.artifacts.get(String(operation.artifact ?? "export"))!;
+        const now = Date.now(); const expired = operation.expired === true;
+        const legalHoldId = createUuidV7();
+        await context.standalone.tenantDirectory.putLegalHold({ legalHoldId, scope: "artifact", authorityRef: "authority", reason: "legal matrix", createdAt: epochMillisecondsToTimestamp(now), expiresAt: epochMillisecondsToTimestamp(now + (expired ? -1000 : 3600000)), state: "active", recordVersion: 1n } as never);
+        const current = await context.standalone.tenantDirectory.getArtifactRecord(artifact.artifactId);
+        await context.standalone.tenantDirectory.compareAndSwapArtifact(artifact.artifactId, current.recordVersion, { kind: "evidence-update", patch: { legalHoldId }, actorRef: "sqlite2-tck", reason: "attach legal hold" });
+        context.legalHolds.set(String(operation.label ?? "hold"), legalHoldId);
+        return ok({ attached: true });
+      }
+      case "expire-legal-hold": {
+        const legalHoldId = context.legalHolds.get(String(operation.label ?? "hold"));
+        if (legalHoldId === undefined) throw new Error("legal hold label is unavailable");
+        const hold = await context.standalone.tenantDirectory.getLegalHold(legalHoldId);
+        await context.standalone.tenantDirectory.putLegalHold({ ...hold, expiresAt: epochMillisecondsToTimestamp(Date.now() - 1000) } as never);
+        return ok({ expired: true });
+      }
+      case "seed-artifact-page": {
+        const template = context.artifacts.get(String(operation.artifact ?? "export"))!;
+        const count = Number(operation.count ?? 501);
+        const now = epochMillisecondsToTimestamp(Date.now());
+        for (let index = 0; index < count; index += 1) {
+          await context.standalone.tenantDirectory.putArtifactRecord({ ...template, artifactId: createUuidV7(), state: "available", createdAt: now, recordVersion: 1n } as never);
+        }
+        return ok({ seeded: count });
+      }
+      case "purged-artifact-count": return ok({ count: await purgedArtifactCount(context) });
+      case "simulate-delete-crash": {
+        const tenant = await context.standalone.tenantDirectory.getTenantById(context.tenantId);
+        await context.standalone.tenantDirectory.compareAndSwapTenant(tenant.tenantKey, tenant.recordVersion, { kind: "state-transition", targetState: "deleting", actorRef: "sqlite2-tck", reason: "simulated delete crash" });
+        const now = epochMillisecondsToTimestamp(Date.now());
+        await context.standalone.tenantDirectory.createLifecycleOperation({ operationId: createUuidV7(), idempotencyKey: `delete-crash-${tenant.tenantKey}`, tenantKey: tenant.tenantKey, kind: "delete", state: "running", checkpoint: {}, actorRef: "sqlite2-tck", reason: "simulated delete crash", createdAt: now, updatedAt: now, recordVersion: 1n } as never, `delete-crash-${tenant.tenantKey}`);
+        return ok({ simulated: true });
       }
       case "audit-scan": {
         for (const event of context.auditEvents) assertAuditEventPrivacy(event);
@@ -146,7 +277,7 @@ export async function runSqlite2Vector(vector: ConformanceVector): Promise<Vecto
   const storageRoot = mkdtempSync(path.join(tmpdir(), "tenant-db-sqlite2-tck-"));
   const auditEvents: AuditEvent[] = [];
   const standalone = createStandaloneSqliteRuntime({ storageRoot, instanceId: "sqlite2-tck" as InstanceId, executionMode: "direct", keyProvider: new DeterministicKeyProvider(), auditSink: { append: async (event) => { auditEvents.push(event); } } });
-  const context: Context = { standalone, tenantId: String(vector.setup.tenantId ?? "sqlite2-tck-tenant") as TenantId, storageRoot, artifacts: new Map(), auditEvents };
+  const context: Context = { standalone, tenantId: String(vector.setup.tenantId ?? "sqlite2-tck-tenant") as TenantId, storageRoot, artifacts: new Map(), auditEvents, legalHolds: new Map() };
   const operations = [];
   try {
     for (let i = 0; i < vector.operations.length; i++) {

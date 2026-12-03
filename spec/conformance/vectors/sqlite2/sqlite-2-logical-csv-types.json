@@ -1,0 +1,146 @@
+[
+  {
+    "id": "TDB-SQLITE2-LOGICAL-CSV-TYPES",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-query-logical-export-types",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "lt",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "seed-query-shared"
+      },
+      {
+        "op": "seed-query-types"
+      },
+      {
+        "op": "export",
+        "inventory": "types",
+        "method": "vacuum-into"
+      },
+      {
+        "op": "logical-csv-proof"
+      },
+      {
+        "op": "export-import"
+      },
+      {
+        "op": "rows",
+        "tenantId": "lt-imported",
+        "types": true
+      },
+      {
+        "op": "shard-check",
+        "tenantId": "lt-imported"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "seeded": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "seeded": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "artifact": {
+              "state": "available",
+              "purpose": "export",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "csv": "\"id\",\"tenant_key\",\"tnull\",\"tempty\",\"tnulltext\",\"tnum\",\"i64min\",\"i64max\",\"rfrac\",\"rint\",\"b\",\"d\"\n1,\"<tenant-key>\",NULL,\"\",\"NULL\",\"123\",-9223372036854775808,9223372036854775807,1.5,1.0,X'00ff',123\n2,\"<tenant-key>\",NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,1.25\n3,\"<tenant-key>\",NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,\"dyn\"\n"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "tenant": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "rows": [
+              {
+                "tnull_type": "null",
+                "tnull_is_null": "1",
+                "tempty": "",
+                "tempty_len": "0",
+                "tnulltext": "NULL",
+                "tnum": "123",
+                "i64min": "-9223372036854775808",
+                "i64max": "9223372036854775807",
+                "rfrac": 1.5,
+                "rint": 1,
+                "blob_hex": "00FF",
+                "d_type": "integer",
+                "d": "123"
+              },
+              {
+                "tnull_type": "null",
+                "tnull_is_null": "1",
+                "tempty": null,
+                "tempty_len": null,
+                "tnulltext": null,
+                "tnum": null,
+                "i64min": null,
+                "i64max": null,
+                "rfrac": null,
+                "rint": null,
+                "blob_hex": "",
+                "d_type": "real",
+                "d": 1.25
+              },
+              {
+                "tnull_type": "null",
+                "tnull_is_null": "1",
+                "tempty": null,
+                "tempty_len": null,
+                "tnulltext": null,
+                "tnum": null,
+                "i64min": null,
+                "i64max": null,
+                "rfrac": null,
+                "rint": null,
+                "blob_hex": "",
+                "d_type": "text",
+                "d": "dyn"
+              }
+            ]
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "shardMatches": true,
+            "shardId": 113
+          }
+        }
+      ]
+    }
+  }
+]

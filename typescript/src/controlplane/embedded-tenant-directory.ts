@@ -278,16 +278,13 @@ export class EmbeddedTenantDirectory implements TenantDirectory {
     });
   }
 
-  private refreshFromRegistry(): void {
-    if (this.persistence !== undefined && this.activeRegistryTransaction === undefined) this.reloadFromRegistry();
-  }
+  private refreshFromRegistry(): void { }
 
   private writeTransaction<T>(callback: () => T): T {
     if (this.persistence === undefined || this.activeRegistryTransaction !== undefined) return callback();
     return this.persistence.transaction((transaction) => {
       this.activeRegistryTransaction = transaction;
       try {
-        this.reloadFromRegistry(transaction);
         return callback();
       } finally {
         this.activeRegistryTransaction = undefined;

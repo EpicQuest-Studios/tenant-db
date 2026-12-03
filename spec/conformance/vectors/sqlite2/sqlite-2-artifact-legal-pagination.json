@@ -1,0 +1,124 @@
+[
+  {
+    "id": "TDB-SQLITE2-ARTIFACT-LEGAL-HOLD-PAGINATION",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-artifact-legal-pagination",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "legal",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert"
+      },
+      {
+        "op": "export",
+        "method": "vacuum-into"
+      },
+      {
+        "op": "seed-artifact-page",
+        "count": 501
+      },
+      {
+        "op": "attach-legal-hold"
+      },
+      {
+        "op": "delete"
+      },
+      {
+        "op": "purge-artifacts"
+      },
+      {
+        "op": "expire-legal-hold"
+      },
+      {
+        "op": "purge-artifacts",
+        "key": "after-expiry"
+      },
+      {
+        "op": "purged-artifact-count"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "artifact": {
+              "state": "available",
+              "purpose": "export",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "seeded": 501
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "attached": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "tenant": "deleted"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "code": "LEGAL_HOLD_ACTIVE"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "expired": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "count": 502
+          }
+        }
+      ]
+    }
+  }
+]

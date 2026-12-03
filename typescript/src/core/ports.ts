@@ -318,6 +318,10 @@ export interface ArtifactDeletionRequest {
   readonly reason: string;
   readonly operationId?: string;
   readonly retentionOverrideApproved?: boolean;
+  readonly retentionClass?: string;
+  readonly legalHoldId?: string;
+  readonly includeVersions?: boolean;
+  readonly evidence?: JsonObject;
 }
 
 export interface ArtifactDeletionReceipt {

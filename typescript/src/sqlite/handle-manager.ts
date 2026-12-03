@@ -85,6 +85,14 @@ export class SqliteHandleManager {
     const op = "sqlite.handle.open";
     const existing = this.entries.get(databaseId);
     if (existing !== undefined) {
+      if (existing.path.databasePath !== path.databasePath) {
+        return Promise.reject(new TenantDbError("LIFECYCLE_OPERATION_CONFLICT", {
+          op,
+          backend: "sqlite",
+          retryable: false,
+          message: "SQLite handle registry identity cannot be rebound to a different file path",
+        }));
+      }
       return existing.openPromise.then(async ({ generation }) => {
         if (validateAfterOpen !== undefined) await validateAfterOpen({ generation });
         return { generation };

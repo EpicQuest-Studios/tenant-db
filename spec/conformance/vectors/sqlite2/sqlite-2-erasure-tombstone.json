@@ -23,7 +23,8 @@
         "op": "insert"
       },
       {
-        "op": "export"
+        "op": "export",
+        "method": "vacuum-into"
       },
       {
         "op": "erase"
@@ -62,7 +63,11 @@
           "value": {
             "operation": "completed",
             "tenant": "erased",
-            "erasure": "completed"
+            "erasure": "completed",
+            "propagation": {
+              "primary": "completed",
+              "exportArtifact": "completed"
+            }
           }
         },
         {

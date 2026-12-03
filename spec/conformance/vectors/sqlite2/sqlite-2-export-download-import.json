@@ -29,6 +29,9 @@
         "encrypted": true
       },
       {
+        "op": "inspect-artifact-encryption"
+      },
+      {
         "op": "download-grant"
       },
       {
@@ -65,6 +68,14 @@
               "purpose": "export",
               "retentionClass": "default"
             }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "encrypted": true,
+            "keyId": "sqlite2-key",
+            "tdkw1": true
           }
         },
         {

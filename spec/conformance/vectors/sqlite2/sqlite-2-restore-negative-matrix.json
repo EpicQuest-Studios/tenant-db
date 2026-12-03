@@ -1,0 +1,182 @@
+[
+  {
+    "id": "TDB-SQLITE2-RESTORE-PURPOSE-LINEAGE-MATRIX",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-restore-safety-matrix",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "neg-main",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert",
+        "value": "mine"
+      },
+      {
+        "op": "archive",
+        "label": "archiveA",
+        "method": "vacuum-into"
+      },
+      {
+        "op": "force-tenant-active"
+      },
+      {
+        "op": "rows"
+      },
+      {
+        "op": "restore",
+        "kind": "same-owner-repair",
+        "artifact": "archiveA"
+      },
+      {
+        "op": "rows"
+      },
+      {
+        "op": "provision",
+        "tenantId": "neg-other"
+      },
+      {
+        "op": "archive",
+        "tenantId": "neg-other",
+        "label": "archiveB",
+        "method": "vacuum-into"
+      },
+      {
+        "op": "restore",
+        "kind": "same-owner-repair",
+        "artifact": "archiveA",
+        "tenantId": "neg-other"
+      },
+      {
+        "op": "export",
+        "label": "exportA",
+        "method": "vacuum-into"
+      },
+      {
+        "op": "restore",
+        "kind": "restore-failover",
+        "artifact": "exportA"
+      },
+      {
+        "op": "restore",
+        "kind": "archive-restore",
+        "artifact": "exportA"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "tenant": "archived",
+            "artifact": {
+              "state": "available",
+              "purpose": "archive",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "rows": [
+              "mine"
+            ]
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "tenant": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "rows": [
+              "mine"
+            ]
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "tenant": "archived",
+            "artifact": {
+              "state": "available",
+              "purpose": "archive",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "code": "RESTORE_FAILED"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "artifact": {
+              "state": "available",
+              "purpose": "export",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "code": "RESTORE_FAILED"
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "code": "RESTORE_FAILED"
+          }
+        }
+      ]
+    }
+  }
+]

@@ -23,7 +23,8 @@
         "op": "insert"
       },
       {
-        "op": "export"
+        "op": "export",
+        "method": "vacuum-into"
       },
       {
         "op": "corrupt-artifact",

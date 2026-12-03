@@ -1,0 +1,97 @@
+[
+  {
+    "id": "TDB-SQLITE2-DATA-SUBJECT-ERASURE",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-data-subject-erasure",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "dse",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert",
+        "subject": "alice",
+        "value": "alice",
+        "id": 1
+      },
+      {
+        "op": "insert",
+        "subject": "bob",
+        "value": "bob",
+        "id": 2
+      },
+      {
+        "op": "erase",
+        "scope": "data-subject",
+        "dataSubjectRef": "alice"
+      },
+      {
+        "op": "rows",
+        "subject": "alice"
+      },
+      {
+        "op": "rows",
+        "subject": "bob"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "tenant": "active",
+            "erasure": "completed",
+            "propagation": {
+              "primary": "completed",
+              "exportArtifact": "not-applicable"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "rows": []
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "rows": [
+              "bob"
+            ]
+          }
+        }
+      ]
+    }
+  }
+]

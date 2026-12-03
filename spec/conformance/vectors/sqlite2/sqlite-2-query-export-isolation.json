@@ -20,7 +20,8 @@
         "op": "seed-query-shared"
       },
       {
-        "op": "export"
+        "op": "export",
+        "method": "vacuum-into"
       },
       {
         "op": "export-import"

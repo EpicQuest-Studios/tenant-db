@@ -1,0 +1,118 @@
+[
+  {
+    "id": "TDB-SQLITE2-DATA-SUBJECT-EXPORT-FORENSIC",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-data-subject-export",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "dsx",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert",
+        "subject": "alice",
+        "value": "secret-alice",
+        "id": 1
+      },
+      {
+        "op": "insert",
+        "subject": "bob",
+        "value": "secret-bob",
+        "id": 2
+      },
+      {
+        "op": "export",
+        "scope": "data-subject",
+        "dataSubjectRef": "alice",
+        "compression": "none",
+        "method": "vacuum-into"
+      },
+      {
+        "op": "artifact-byte-scan",
+        "text": "secret-bob"
+      },
+      {
+        "op": "artifact-byte-scan",
+        "text": "secret-alice"
+      },
+      {
+        "op": "export-import"
+      },
+      {
+        "op": "rows",
+        "tenantId": "dsx-imported"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "artifact": {
+              "state": "available",
+              "purpose": "export",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "contains": false
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "contains": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "tenant": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "rows": [
+              "secret-alice"
+            ]
+          }
+        }
+      ]
+    }
+  }
+]

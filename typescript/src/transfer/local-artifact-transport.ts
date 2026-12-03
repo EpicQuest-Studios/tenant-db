@@ -232,25 +232,58 @@ export class LocalFileArtifactTransport implements TransferTransport {
   async deleteArtifact(locator: ArtifactLocator, deletionRequest: ArtifactDeletionRequest, options?: CallOptions): Promise<ArtifactDeletionReceipt> {
     const op = "LocalFileArtifactTransport.deleteArtifact";
     assertOperationCanStart(options, op);
+    if (deletionRequest.legalHoldId !== undefined && deletionRequest.legalHoldId.length !== 0) {
+      throw new TenantDbError("LEGAL_HOLD_ACTIVE", {
+        op,
+        backend: "transport",
+        retryable: false,
+        message: "artifact deletion is blocked by an active legal hold",
+      });
+    }
     const paths = this.pathsForLocator(locator, op);
     const existed = existsSync(paths.artifactPath) || existsSync(paths.manifestPath);
     if (!existed) {
-      return { state: "not-found", evidence: { reason: deletionRequest.reason } };
+      return { state: "not-found", evidence: { reason: deletionRequest.reason, ...(deletionRequest.evidence ?? {}) } };
     }
     rmSync(paths.artifactPath, { force: true });
     rmSync(paths.manifestPath, { force: true });
+    for (const entry of readdirSync(this.stagingDirectory(), { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.includes(paths.artifactId)) continue;
+      if (!this.isOperationOwnedStagingName(entry.name)) continue;
+      rmSync(path.join(this.stagingDirectory(), entry.name), { force: true });
+    }
     fsyncDirectory(this.objectsDirectory());
-    return { state: "deleted", deletedObjectVersions: [paths.artifactId], evidence: { incompleteMultipartPurged: true } };
+    fsyncDirectory(this.stagingDirectory());
+    return {
+      state: "deleted",
+      deletedObjectVersions: [paths.artifactId],
+      evidence: {
+        incompleteMultipartPurged: true,
+        objectVersionsIncluded: deletionRequest.includeVersions === true,
+        singleVersionLocalObject: true,
+        ...(deletionRequest.evidence ?? {}),
+      },
+    };
   }
 
-  purgeIncompleteArtifacts(nowMilliseconds = Date.now()): number {
+  private isOperationOwnedStagingName(name: string): boolean {
+    const uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+    return new RegExp(`^\\.${uuid}\\.${uuid}\\.tdba(?:\\.manifest)?$`).test(name) || new RegExp(`^${uuid}\\.tdba$`).test(name);
+  }
+
+  purgeIncompleteArtifacts(nowMilliseconds = Date.now(), maxAgeMilliseconds = 60 * 60 * 1000): number {
     let removed = 0;
     for (const entry of readdirSync(this.stagingDirectory(), { withFileTypes: true })) {
-      if (!entry.isFile()) continue;
+      if (!entry.isFile() || !this.isOperationOwnedStagingName(entry.name)) continue;
       const fullPath = path.join(this.stagingDirectory(), entry.name);
-      void nowMilliseconds;
-      rmSync(fullPath, { force: true });
-      removed += 1;
+      try {
+        const age = nowMilliseconds - statSync(fullPath).mtimeMs;
+        if (age < maxAgeMilliseconds) continue;
+        rmSync(fullPath, { force: true });
+        removed += 1;
+      } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
+      }
     }
     if (removed !== 0) fsyncDirectory(this.stagingDirectory());
     return removed;
