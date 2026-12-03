@@ -50,6 +50,37 @@ type artifactLegalException struct {
 	expiresAt   *time.Time
 }
 
+func unresolvedLegalHoldExpiry() time.Time {
+	return time.Date(9999, 12, 31, 23, 59, 59, 999000000, time.UTC)
+}
+
+func legalHoldRecordUnreadable(hold *core.LegalHold, expectedID string) bool {
+	if hold == nil || hold.LegalHoldId != expectedID || hold.ExpiresAt.IsZero() {
+		return true
+	}
+	if err := hold.Validate(); err != nil {
+		return true
+	}
+	return hold.State.Validate() != nil
+}
+
+func (s *Standalone) artifactLegalHoldException(ctx context.Context, artifact core.ArtifactRecord, now time.Time) *artifactLegalException {
+	if artifact.LegalHoldId == nil || *artifact.LegalHoldId == "" {
+		return nil
+	}
+	legalHoldID := *artifact.LegalHoldId
+	hold, holdErr := s.Store.GetLegalHold(ctx, legalHoldID)
+	if holdErr != nil || legalHoldRecordUnreadable(hold, legalHoldID) {
+		expiresAt := unresolvedLegalHoldExpiry()
+		return &artifactLegalException{legalHoldID: legalHoldID, expiresAt: &expiresAt}
+	}
+	if hold.State != core.LegalHoldActive || !now.Before(hold.ExpiresAt) {
+		return nil
+	}
+	expiresAt := hold.ExpiresAt.UTC().Truncate(time.Millisecond)
+	return &artifactLegalException{legalHoldID: legalHoldID, expiresAt: &expiresAt}
+}
+
 func copyPropagationEntryCopy(value any, now time.Time) map[string]any {
 	entry, _ := value.(map[string]any)
 	if entry == nil {
@@ -224,11 +255,8 @@ func (s *Standalone) purgeTenantArtifacts(ctx context.Context, tenantKey core.Te
 			if artifact.State == core.ArtifactStatePurged {
 				continue
 			}
-			if artifact.LegalHoldId != nil {
-				hold, holdErr := s.Store.GetLegalHold(ctx, *artifact.LegalHoldId)
-				if holdErr != nil || hold.State == core.LegalHoldActive && time.Now().UTC().Before(hold.ExpiresAt) {
-					return core.NewError(core.ErrorCodeLegalHoldActive, "controlplane.artifact.purge", "artifact purge is blocked by legal hold", false)
-				}
+			if s.artifactLegalHoldException(ctx, artifact, time.Now().UTC()) != nil {
+				return core.NewError(core.ErrorCodeLegalHoldActive, "controlplane.artifact.purge", "artifact purge is blocked by legal hold", false)
 			}
 			deletionRequest := core.ArtifactDeletionRequest{Reason: "tenant-erasure-propagation", Evidence: evidence, IncludeVersions: true}
 			receipt, err := s.Artifacts.DeleteArtifact(ctx, artifact.Locator, deletionRequest)
@@ -279,30 +307,17 @@ func (s *Standalone) purgeTenantArtifacts(ctx context.Context, tenantKey core.Te
 // block propagation. A missing object is idempotently treated as deleted; the
 // catalog is still advanced to purged.
 func (s *Standalone) deleteArtifactForErasure(ctx context.Context, artifact core.ArtifactRecord, evidence map[string]any) (*artifactLegalException, error) {
-	var activeHold *artifactLegalException
-	if artifact.LegalHoldId != nil {
-		if hold, holdErr := s.Store.GetLegalHold(ctx, *artifact.LegalHoldId); holdErr == nil && hold.State == core.LegalHoldActive && time.Now().UTC().Before(hold.ExpiresAt) {
-			expiresAt := hold.ExpiresAt.UTC().Truncate(time.Millisecond)
-			activeHold = &artifactLegalException{legalHoldID: hold.LegalHoldId, expiresAt: &expiresAt}
-		}
+	if activeHold := s.artifactLegalHoldException(ctx, artifact, time.Now().UTC()); activeHold != nil {
+		return activeHold, nil
 	}
 	request := core.ArtifactDeletionRequest{Reason: "tenant-erasure-propagation", Evidence: evidence, IncludeVersions: true}
-	if activeHold != nil {
-		request.LegalHoldId = &activeHold.legalHoldID
-	}
 	receipt, err := s.Artifacts.DeleteArtifact(ctx, artifact.Locator, request)
 	if err != nil {
-		if activeHold != nil && (core.IsCode(err, core.ErrorCodeLegalHoldActive) || receipt != nil && receipt.Blocked) {
-			return activeHold, nil
-		}
 		if !core.IsCode(err, core.ErrorCodeArtifactNotFound) {
 			return nil, err
 		}
 	}
 	if receipt != nil && receipt.Blocked {
-		if activeHold != nil {
-			return activeHold, nil
-		}
 		return nil, core.NewError(core.ErrorCodeLegalHoldActive, "controlplane.artifact.erasure", "artifact deletion was blocked", false)
 	}
 	now := time.Now().UTC().Truncate(time.Millisecond)

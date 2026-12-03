@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -235,6 +236,115 @@ func TestDataSubjectErasureTombstoneUsesArtifactRequestedAtCutoff(t *testing.T) 
 	}
 	if err := standalone.checkErasureSuppression(ctx, tenantKey, now.Add(-time.Millisecond)); err != nil {
 		t.Fatalf("expired suppression should not block restore: %v", err)
+	}
+}
+
+func readArtifactBytesForTest(t *testing.T, standalone *Standalone, artifact core.ArtifactRecord) []byte {
+	t.Helper()
+	_, stream, err := standalone.Artifacts.GetArtifact(context.Background(), artifact.Locator)
+	if err != nil {
+		t.Fatalf("open artifact bytes: %v", err)
+	}
+	defer stream.Close()
+	data, err := io.ReadAll(stream)
+	if err != nil {
+		t.Fatalf("read artifact bytes: %v", err)
+	}
+	return data
+}
+
+func TestTenantErasureDanglingArtifactLegalHoldFailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		corrupt bool
+	}{
+		{name: "missing"},
+		{name: "unreadable", corrupt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			root := t.TempDir()
+			standalone, err := OpenStandalone(ctx, StandaloneConfig{StorageRoot: root})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer standalone.Close(context.Background())
+			provisioned := provisionPhase2Tenant(t, standalone, core.TenantId("tenant-dangling-hold-"+tc.name))
+			exported, err := standalone.ExportTenant(ctx, provisioned.Tenant.TenantKey, ExportOptions{Compression: core.ArtifactCompressionNone}, "export-dangling-hold")
+			if err != nil {
+				t.Fatalf("export before erasure: %v", err)
+			}
+			bytesBefore := readArtifactBytesForTest(t, standalone, exported.Artifact)
+			legalHoldID := "dangling-hold-" + tc.name
+			if tc.corrupt {
+				now := time.Now().UTC().Truncate(time.Millisecond)
+				if _, err := standalone.Store.PutLegalHold(ctx, core.LegalHold{
+					LegalHoldId: legalHoldID, Scope: "artifact", AuthorityRef: "authority/test", Reason: "corrupt-row",
+					CreatedAt: now, ExpiresAt: now.Add(time.Hour), State: core.LegalHoldActive, RecordVersion: 1,
+				}); err != nil {
+					t.Fatalf("put legal hold before corruption: %v", err)
+				}
+				registry, err := sql.Open("sqlite", filepath.Join(root, "controlplane", "registry.db"))
+				if err != nil {
+					t.Fatalf("open registry for corruption injection: %v", err)
+				}
+				result, err := registry.Exec(`UPDATE legal_holds SET record_json = ? WHERE record_key = ?`, `{"legalHoldId":`, legalHoldID)
+				closeErr := registry.Close()
+				if err != nil {
+					t.Fatalf("corrupt legal hold row: %v", err)
+				}
+				if closeErr != nil {
+					t.Fatalf("close corruption injection registry: %v", closeErr)
+				}
+				if affected, err := result.RowsAffected(); err != nil || affected != 1 {
+					t.Fatalf("corruption injection affected rows=%d err=%v", affected, err)
+				}
+			}
+			artifact, err := standalone.Store.GetArtifactRecord(ctx, exported.Artifact.ArtifactId)
+			if err != nil {
+				t.Fatal(err)
+			}
+			artifact, err = standalone.Store.CompareAndSwapArtifact(ctx, artifact.ArtifactId, artifact.RecordVersion, core.Transition{Evidence: map[string]any{"legalHoldId": legalHoldID}})
+			if err != nil {
+				t.Fatalf("attach dangling legal hold: %v", err)
+			}
+			if artifact.LegalHoldId == nil || *artifact.LegalHoldId != legalHoldID {
+				t.Fatalf("dangling legal hold was not cataloged: %+v", artifact)
+			}
+
+			result, err := standalone.RequestErasure(ctx, provisioned.Tenant.TenantKey, ErasureOptions{Scope: core.ErasureScopeTenant}, "erase-dangling-hold")
+			if err != nil {
+				t.Fatalf("tenant erasure with dangling legal hold: %v", err)
+			}
+			if result.Erasure.State == core.ErasureCompleted {
+				t.Fatalf("dangling legal hold erasure reported completed: %+v", result.Erasure)
+			}
+			if result.Erasure.State != core.ErasureBlocked {
+				t.Fatalf("dangling legal hold erasure state=%s, want blocked: %+v", result.Erasure.State, result.Erasure)
+			}
+			for _, class := range []core.CopyClass{core.CopyClassExportArtifact, core.CopyClassObjectVersion} {
+				entry, ok := result.Erasure.CopyPropagation[string(class)].(map[string]any)
+				if !ok {
+					t.Fatalf("%s propagation entry missing or malformed: %#v", class, result.Erasure.CopyPropagation[string(class)])
+				}
+				if entry["state"] != string(core.CopyPropagationRetentionException) || entry["evidenceRef"] != "legal-hold:"+legalHoldID {
+					t.Fatalf("%s propagation did not fail closed as a legal-hold retention exception: %#v", class, entry)
+				}
+				if expiresAt, _ := entry["retentionExceptionExpiresAt"].(string); expiresAt == "" {
+					t.Fatalf("%s retention exception lacks the required absolute expiry: %#v", class, entry)
+				}
+			}
+			after, err := standalone.Store.GetArtifactRecord(ctx, exported.Artifact.ArtifactId)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.State != core.ArtifactStateAvailable || after.PurgedAt != nil || after.LegalHoldId == nil || *after.LegalHoldId != legalHoldID {
+				t.Fatalf("artifact catalog state was not preserved under dangling legal hold: %+v", after)
+			}
+			if bytesAfter := readArtifactBytesForTest(t, standalone, *after); !bytes.Equal(bytesBefore, bytesAfter) {
+				t.Fatal("artifact bytes changed under dangling legal hold")
+			}
+		})
 	}
 }
 
