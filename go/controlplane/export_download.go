@@ -213,6 +213,9 @@ func (s *Standalone) CreateDownloadGrant(ctx context.Context, exportID core.Arti
 	if artifact.Purpose != core.ArtifactPurposeExport || artifact.State != core.ArtifactStateAvailable || artifact.TenantKey == nil {
 		return nil, core.NewError(core.ErrorCodeArtifactAccessDenied, op, "artifact is not an available tenant export", false)
 	}
+	if options.Delivery == core.DownloadGrantDeliverySignedURL {
+		return nil, core.NewError(core.ErrorCodeArtifactAccessDenied, op, "artifact locator does not support signed URL delivery", false)
+	}
 	if options.TTL <= 0 {
 		options.TTL = time.Hour
 	}

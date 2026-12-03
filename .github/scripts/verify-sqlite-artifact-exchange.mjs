@@ -9,6 +9,7 @@ const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 const tsHelper = path.join(repoRoot, '.github', 'scripts', 'sqlite-artifact-exchange-ts.mjs');
 const defaultOut = path.join(tmpdir(), 'sqlite-tdba1-artifact-exchange-report.json');
 const expectedRow = 'cross-language-row';
+const encryptionKeyId = 'artifact-exchange-key';
 
 function usage() {
   return 'usage: verify-sqlite-artifact-exchange.mjs [--out report.json] [--keep]';
@@ -46,7 +47,7 @@ function assertCondition(condition, message) {
   if (!condition) throw new Error(message);
 }
 
-function assertProducer(producer, language, name) {
+function assertProducer(producer, language, name, encrypted) {
   assertCondition(producer.schemaVersion === 1, `${name}: producer schemaVersion mismatch`);
   assertCondition(producer.language === language, `${name}: producer language ${producer.language}, want ${language}`);
   assertCondition(producer.mode === 'produce', `${name}: producer mode ${producer.mode}`);
@@ -55,13 +56,25 @@ function assertProducer(producer, language, name) {
   assertCondition(producer.manifest?.artifactKind === 'sqlite-database-image', `${name}: artifact kind ${producer.manifest?.artifactKind}`);
   assertCondition(producer.manifest?.purpose === 'export', `${name}: artifact purpose ${producer.manifest?.purpose}`);
   assertCondition(producer.manifest?.compression === 'zstd', `${name}: compression ${producer.manifest?.compression}`);
-  assertCondition(producer.manifest?.encryption === undefined, `${name}: exchange artifact must be unencrypted`);
   assertCondition(producer.manifest?.artifactId === producer.artifactId, `${name}: manifest artifactId mismatch`);
   assertCondition(/^[0-9a-f]{64}$/.test(producer.manifestSha256 ?? ''), `${name}: manifestSha256 is not sha256 hex`);
+  if (encrypted) {
+    const encryption = producer.manifest?.encryption;
+    assertCondition(encryption !== undefined, `${name}: encrypted exchange artifact lacks encryption metadata`);
+    assertCondition(encryption?.algorithm === 'AES-256-GCM', `${name}: encryption algorithm ${encryption?.algorithm}`);
+    assertCondition(encryption?.keyId === encryptionKeyId, `${name}: encryption keyId ${encryption?.keyId}`);
+    assertCondition(encryption?.aadProfile === 'tdba1-v1', `${name}: encryption aadProfile ${encryption?.aadProfile}`);
+    const wrapped = Buffer.from(encryption?.wrappedDataKey ?? '', 'base64url');
+    assertCondition(wrapped.subarray(0, 5).toString('utf8') === 'TDKW1', `${name}: wrappedDataKey does not use the TDKW1 wire format`);
+    assertCondition(producer.manifest?.payloadSha256 === undefined, `${name}: encrypted manifest must omit cleartext payloadSha256`);
+  } else {
+    assertCondition(producer.manifest?.encryption === undefined, `${name}: unencrypted exchange artifact has encryption metadata`);
+    assertCondition(/^[0-9a-f]{64}$/.test(producer.manifest?.payloadSha256 ?? ''), `${name}: unencrypted manifest lacks payloadSha256`);
+  }
 }
 
-function assertDirection(name, producer, consumer, producerLanguage, consumerLanguage) {
-  assertProducer(producer, producerLanguage, name);
+function assertDirection(name, producer, consumer, producerLanguage, consumerLanguage, encrypted) {
+  assertProducer(producer, producerLanguage, name, encrypted);
   assertCondition(consumer.schemaVersion === 1, `${name}: consumer schemaVersion mismatch`);
   assertCondition(consumer.language === consumerLanguage, `${name}: consumer language ${consumer.language}, want ${consumerLanguage}`);
   assertCondition(consumer.mode === 'restore', `${name}: consumer mode ${consumer.mode}`);
@@ -72,41 +85,53 @@ function assertDirection(name, producer, consumer, producerLanguage, consumerLan
   assertCondition(Array.isArray(consumer.rows) && consumer.rows.length === 1 && consumer.rows[0] === expectedRow, `${name}: restored rows ${JSON.stringify(consumer.rows)}`);
 }
 
+function runProduce(exchange, paths) {
+  const encryptedArgs = ['--encrypted', String(exchange.encrypted), '--key-id', encryptionKeyId];
+  if (exchange.producerLanguage === 'typescript') {
+    run(process.execPath, [tsHelper, 'produce', '--root', paths.producerRoot, '--tenant-id', exchange.producerTenant, '--artifact-out', paths.artifact, '--out', paths.producerEvidence, ...encryptedArgs], repoRoot);
+    return;
+  }
+  run('go', ['run', './tck/cmd/sqliteartifactexchange', 'produce', '-root', paths.producerRoot, '-tenant-id', exchange.producerTenant, '-artifact-out', paths.artifact, '-out', paths.producerEvidence, `-encrypted=${exchange.encrypted}`, '-key-id', encryptionKeyId], path.join(repoRoot, 'go'));
+}
+
+function runRestore(exchange, paths) {
+  const encryptedArgs = ['--encrypted', String(exchange.encrypted), '--key-id', encryptionKeyId];
+  if (exchange.consumerLanguage === 'typescript') {
+    run(process.execPath, [tsHelper, 'restore', '--root', paths.consumerRoot, '--tenant-id', exchange.consumerTenant, '--artifact', paths.artifact, '--producer-evidence', paths.producerEvidence, '--out', paths.consumerEvidence, ...encryptedArgs], repoRoot);
+    return;
+  }
+  run('go', ['run', './tck/cmd/sqliteartifactexchange', 'restore', '-root', paths.consumerRoot, '-tenant-id', exchange.consumerTenant, '-artifact', paths.artifact, '-producer-evidence', paths.producerEvidence, '-out', paths.consumerEvidence, `-encrypted=${exchange.encrypted}`, '-key-id', encryptionKeyId], path.join(repoRoot, 'go'));
+}
+
 try {
   const options = parseArgs(process.argv.slice(2));
   const work = mkdtempSync(path.join(tmpdir(), 'tenant-db-tdba1-exchange-'));
   try {
-    const dirs = {
-      tsProduceRoot: path.join(work, 'typescript-producer'),
-      goConsumeTsRoot: path.join(work, 'go-consumer-of-ts'),
-      goProduceRoot: path.join(work, 'go-producer'),
-      tsConsumeGoRoot: path.join(work, 'typescript-consumer-of-go'),
-    };
-    for (const directory of Object.values(dirs)) mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const artifacts = {
-      ts: path.join(work, 'typescript-produced.tdba'),
-      go: path.join(work, 'go-produced.tdba'),
-    };
-    const files = {
-      tsProducer: path.join(work, 'ts-producer.json'),
-      goConsumeTs: path.join(work, 'go-consumer-of-ts.json'),
-      goProducer: path.join(work, 'go-producer.json'),
-      tsConsumeGo: path.join(work, 'ts-consumer-of-go.json'),
-    };
-
-    run(process.execPath, [tsHelper, 'produce', '--root', dirs.tsProduceRoot, '--tenant-id', 'tdba1-ts-producer', '--artifact-out', artifacts.ts, '--out', files.tsProducer], repoRoot);
-    run('go', ['run', './tck/cmd/sqliteartifactexchange', 'restore', '-root', dirs.goConsumeTsRoot, '-tenant-id', 'tdba1-ts-imported', '-artifact', artifacts.ts, '-producer-evidence', files.tsProducer, '-out', files.goConsumeTs], path.join(repoRoot, 'go'));
-
-    run('go', ['run', './tck/cmd/sqliteartifactexchange', 'produce', '-root', dirs.goProduceRoot, '-tenant-id', 'tdba1-go-producer', '-artifact-out', artifacts.go, '-out', files.goProducer], path.join(repoRoot, 'go'));
-    run(process.execPath, [tsHelper, 'restore', '--root', dirs.tsConsumeGoRoot, '--tenant-id', 'tdba1-go-imported', '--artifact', artifacts.go, '--producer-evidence', files.goProducer, '--out', files.tsConsumeGo], repoRoot);
-
-    const evidence = {
-      typescriptToGo: { producer: readJson(files.tsProducer), consumer: readJson(files.goConsumeTs) },
-      goToTypescript: { producer: readJson(files.goProducer), consumer: readJson(files.tsConsumeGo) },
-    };
-    assertCondition(existsSync(artifacts.ts) && existsSync(artifacts.go), 'artifact envelope files were not produced');
-    assertDirection('typescript→go', evidence.typescriptToGo.producer, evidence.typescriptToGo.consumer, 'typescript', 'go');
-    assertDirection('go→typescript', evidence.goToTypescript.producer, evidence.goToTypescript.consumer, 'go', 'typescript');
+    const exchanges = [
+      { key: 'typescriptToGo', name: 'typescript→go', producerLanguage: 'typescript', consumerLanguage: 'go', encrypted: false, producerTenant: 'tdba1-ts-producer', consumerTenant: 'tdba1-ts-imported', artifactName: 'typescript-produced.tdba' },
+      { key: 'goToTypescript', name: 'go→typescript', producerLanguage: 'go', consumerLanguage: 'typescript', encrypted: false, producerTenant: 'tdba1-go-producer', consumerTenant: 'tdba1-go-imported', artifactName: 'go-produced.tdba' },
+      { key: 'encryptedTypescriptToGo', name: 'encrypted typescript→go', producerLanguage: 'typescript', consumerLanguage: 'go', encrypted: true, producerTenant: 'tdba1-ts-producer-encrypted', consumerTenant: 'tdba1-ts-imported-encrypted', artifactName: 'typescript-produced-encrypted.tdba' },
+      { key: 'encryptedGoToTypescript', name: 'encrypted go→typescript', producerLanguage: 'go', consumerLanguage: 'typescript', encrypted: true, producerTenant: 'tdba1-go-producer-encrypted', consumerTenant: 'tdba1-go-imported-encrypted', artifactName: 'go-produced-encrypted.tdba' },
+    ];
+    const evidence = {};
+    const artifactFiles = [];
+    for (const exchange of exchanges) {
+      const paths = {
+        producerRoot: path.join(work, `${exchange.key}-producer`),
+        consumerRoot: path.join(work, `${exchange.key}-consumer`),
+        artifact: path.join(work, exchange.artifactName),
+        producerEvidence: path.join(work, `${exchange.key}-producer.json`),
+        consumerEvidence: path.join(work, `${exchange.key}-consumer.json`),
+      };
+      mkdirSync(paths.producerRoot, { recursive: true, mode: 0o700 });
+      mkdirSync(paths.consumerRoot, { recursive: true, mode: 0o700 });
+      runProduce(exchange, paths);
+      runRestore(exchange, paths);
+      artifactFiles.push(paths.artifact);
+      evidence[exchange.key] = { producer: readJson(paths.producerEvidence), consumer: readJson(paths.consumerEvidence) };
+      assertDirection(exchange.name, evidence[exchange.key].producer, evidence[exchange.key].consumer, exchange.producerLanguage, exchange.consumerLanguage, exchange.encrypted);
+    }
+    assertCondition(artifactFiles.every((file) => existsSync(file)), 'artifact envelope files were not produced');
 
     const report = {
       schemaVersion: 1,
@@ -116,7 +141,7 @@ try {
     };
     mkdirSync(path.dirname(options.out), { recursive: true, mode: 0o700 });
     writeFileSync(options.out, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 });
-    console.log(`sqlite tdba1 artifact exchange passed: typescript→go and go→typescript; report=${options.out}`);
+    console.log(`sqlite tdba1 artifact exchange passed: unencrypted and encrypted typescript→go and go→typescript; report=${options.out}`);
     if (options.keep) console.log(`retained exchange workspaces: ${work}`);
   } finally {
     if (!options.keep) rmSync(work, { recursive: true, force: true });

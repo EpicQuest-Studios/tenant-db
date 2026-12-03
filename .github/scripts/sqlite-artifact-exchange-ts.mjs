@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createStandaloneSqliteRuntime } from '../../typescript/dist/controlplane/index.js';
 import { artifactRecordCodec, canonicalJson, tenantArtifactManifestCodec } from '../../typescript/dist/core/index.js';
+import { DeterministicKeyProvider } from '../../typescript/dist/transfer/key-provider.js';
 
 const schemaSQL = 'CREATE TABLE exchange_items(id INTEGER PRIMARY KEY, v TEXT);';
 const rowValue = 'cross-language-row';
@@ -29,8 +30,21 @@ function parseArgs(argv) {
   return options;
 }
 
-function openRuntime(root) {
-  return createStandaloneSqliteRuntime({ storageRoot: root, instanceId: 'artifact-exchange', executionMode: 'direct' });
+function encryptionEnabled(options) {
+  return options.encrypted === 'true' || options.encrypted === true;
+}
+
+function encryptionKeyId(options) {
+  return options.keyId ?? 'artifact-exchange-key';
+}
+
+function openRuntime(root, encrypted) {
+  return createStandaloneSqliteRuntime({
+    storageRoot: root,
+    instanceId: 'artifact-exchange',
+    executionMode: 'direct',
+    ...(encrypted ? { keyProvider: new DeterministicKeyProvider() } : {}),
+  });
 }
 
 function emitEvidence(out, evidence) {
@@ -50,7 +64,8 @@ function lifecycle(standalone) {
 }
 
 async function produce(options) {
-  const standalone = openRuntime(options.root);
+  const encrypted = encryptionEnabled(options);
+  const standalone = openRuntime(options.root, encrypted);
   try {
     await standalone.runtime.provisionTenant({
       tenantId: options.tenantId, actorRef: 'artifact-exchange', reason: 'cross-language tdba1 exchange',
@@ -61,6 +76,7 @@ async function produce(options) {
     });
     const exported = await lifecycle(standalone).exportTenant(options.tenantId, {
       actorRef: 'artifact-exchange', reason: 'cross-language tdba1 exchange',
+      ...(encrypted ? { encryptionKeyId: encryptionKeyId(options) } : {}),
     }, `artifact-exchange-export-${options.tenantId}`);
     const artifact = exported.artifact;
     if (artifact === undefined) throw new Error('export did not catalog an artifact');
@@ -103,8 +119,12 @@ async function restore(options) {
     uri: pathToFileURL(objectPath).href,
     metadata: { storedByteLength: String(manifest.storedByteLength), storedSha256: manifest.storedSha256 },
   };
-  const artifactRecord = artifactRecordCodec.deserialize({ ...producer.artifactRecord, locator });
-  const standalone = openRuntime(options.root);
+  const artifactRecordEvidence = { ...producer.artifactRecord, locator };
+  delete artifactRecordEvidence.storedByteLength;
+  delete artifactRecordEvidence.storedSha256;
+  const artifactRecord = artifactRecordCodec.deserialize(artifactRecordEvidence);
+  const encrypted = encryptionEnabled(options);
+  const standalone = openRuntime(options.root, encrypted);
   try {
     await standalone.tenantDirectory.putArtifactRecord(artifactRecord);
     const restored = await lifecycle(standalone).restoreArtifact({

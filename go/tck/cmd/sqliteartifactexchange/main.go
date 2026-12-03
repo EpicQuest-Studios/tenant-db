@@ -1,11 +1,12 @@
-// Command sqliteartifactexchange produces and consumes unencrypted tdba1
-// sqlite-database export artifacts for the bidirectional cross-language
+// Command sqliteartifactexchange produces and consumes encrypted or unencrypted
+// tdba1 sqlite-database export artifacts for the bidirectional cross-language
 // artifact-exchange check. Catalog seeding in restore mode models the control
 // plane handoff that accompanies artifact replication; payload decoding and
 // tenant restoration use the real control-plane/transfer implementation.
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -34,6 +35,8 @@ type artifactExchangeOptions struct {
 	artifact         string
 	producerEvidence string
 	out              string
+	encrypted        bool
+	keyID            string
 }
 
 type producerEvidence struct {
@@ -99,6 +102,8 @@ func parseFlags(mode string, args []string) (artifactExchangeOptions, error) {
 	fs.StringVar(&opts.artifact, "artifact", "", "producer artifact envelope input path")
 	fs.StringVar(&opts.producerEvidence, "producer-evidence", "", "producer evidence JSON input path")
 	fs.StringVar(&opts.out, "out", "", "evidence JSON output path; stdout when empty")
+	fs.BoolVar(&opts.encrypted, "encrypted", false, "encrypt produced artifact and configure the deterministic exchange key provider")
+	fs.StringVar(&opts.keyID, "key-id", "artifact-exchange-key", "artifact encryption key id")
 	if err := fs.Parse(args); err != nil {
 		return opts, err
 	}
@@ -115,7 +120,11 @@ func parseFlags(mode string, args []string) (artifactExchangeOptions, error) {
 }
 
 func openStandalone(ctx context.Context, root string) (*controlplane.Standalone, error) {
-	return controlplane.OpenStandalone(ctx, controlplane.StandaloneConfig{StorageRoot: root, InstanceID: "artifact-exchange"})
+	keyProvider, err := core.NewDeterministicKeyProvider(bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		return nil, err
+	}
+	return controlplane.OpenStandalone(ctx, controlplane.StandaloneConfig{StorageRoot: root, InstanceID: "artifact-exchange", KeyProvider: keyProvider})
 }
 
 func copyFile(source, destination string) error {
@@ -171,9 +180,13 @@ func produce(ctx context.Context, opts artifactExchangeOptions) error {
 	if execErr != nil || closeErr != nil {
 		return errors.Join(firstError(execErr, closeErr), standalone.Close(ctx))
 	}
-	exported, err := standalone.ExportTenant(ctx, provisioned.Tenant.TenantKey, controlplane.ExportOptions{
+	exportOptions := controlplane.ExportOptions{
 		ActorRef: "artifact-exchange", Reason: "cross-language tdba1 exchange",
-	}, "artifact-exchange-export-"+opts.tenantID)
+	}
+	if opts.encrypted {
+		exportOptions.KeyID = opts.keyID
+	}
+	exported, err := standalone.ExportTenant(ctx, provisioned.Tenant.TenantKey, exportOptions, "artifact-exchange-export-"+opts.tenantID)
 	if err != nil {
 		return errors.Join(err, standalone.Close(ctx))
 	}

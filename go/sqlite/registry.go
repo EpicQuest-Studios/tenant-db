@@ -510,12 +510,12 @@ func listRecords[T any](ctx context.Context, db *sql.DB, table string, keep func
 	if len(items) > *page.Limit {
 		items = items[:*page.Limit]
 		// Cursor construction is table-specific through recordKeyOf reflection.
-		next = base64.RawURLEncoding.EncodeToString([]byte(recordKeyOf(&items[len(items)-1])))
+		next = base64.RawURLEncoding.EncodeToString([]byte(recordKeyOf(table, &items[len(items)-1])))
 	}
 	return &core.Page[T]{Items: items, NextCursor: next}, nil
 }
 
-func recordKeyOf(record any) string {
+func recordKeyOf(table string, record any) string {
 	v := reflect.ValueOf(record)
 	if v.Kind() == reflect.Pointer {
 		v = v.Elem()
@@ -523,7 +523,22 @@ func recordKeyOf(record any) string {
 	if !v.IsValid() {
 		return ""
 	}
-	for _, name := range []string{"TenantKey", "OperationId", "ArtifactId", "GrantId", "ErasureId", "RetentionClass", "LegalHoldId", "SchemaUnitId", "NamespaceId", "DatabaseId", "MovementId", "PlanId", "BatchId"} {
+	name := map[string]string{
+		"tenant_records":         "TenantKey",
+		"lifecycle_operations":   "OperationId",
+		"artifact_records":       "ArtifactId",
+		"download_grants":        "GrantId",
+		"erasure_records":        "ErasureId",
+		"retention_policies":     "RetentionClass",
+		"legal_holds":            "LegalHoldId",
+		"schema_units":           "SchemaUnitId",
+		"placement_namespaces":   "NamespaceId",
+		"placements":             "DatabaseId",
+		"movements":              "MovementId",
+		"redistribution_plans":   "PlanId",
+		"shard_movement_batches": "BatchId",
+	}[table]
+	if name != "" {
 		if f := v.FieldByName(name); f.IsValid() {
 			if f.Kind() == reflect.String {
 				return f.String()
@@ -534,6 +549,10 @@ func recordKeyOf(record any) string {
 		}
 	}
 	if f := v.FieldByName("ShardId"); f.IsValid() {
+		ns := v.FieldByName("NamespaceId")
+		return ns.String() + "/" + strconv.FormatInt(f.Int(), 10)
+	}
+	if f := v.FieldByName("PhysicalShardIndex"); f.IsValid() {
 		ns := v.FieldByName("NamespaceId")
 		return ns.String() + "/" + strconv.FormatInt(f.Int(), 10)
 	}

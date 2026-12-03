@@ -1,8 +1,10 @@
 package tck
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,7 +21,8 @@ import (
 	"github.com/EpicQuest-Studios/tenant-db/go/sqlite"
 )
 
-const sqlite2SchemaSQL = "CREATE TABLE items(id INTEGER PRIMARY KEY, tenant_key TEXT, v TEXT);"
+const sqlite2SchemaSQL = "CREATE TABLE items(id INTEGER PRIMARY KEY, tenant_key TEXT, subject TEXT, v TEXT);"
+const sqlite2TypeSchemaSQL = "CREATE TABLE logical_types(id INTEGER PRIMARY KEY, tenant_key TEXT NOT NULL, tnull TEXT, tempty TEXT, tnulltext TEXT, tnum TEXT, i64min INTEGER, i64max INTEGER, rfrac REAL, rint REAL, b BLOB, d);"
 
 func sqlite2Inventory() *core.TenantDataInventory {
 	return &core.TenantDataInventory{
@@ -30,12 +34,23 @@ func sqlite2Inventory() *core.TenantDataInventory {
 	}
 }
 
+func sqlite2TypeInventory() *core.TenantDataInventory {
+	return &core.TenantDataInventory{
+		InventoryVersion: "sqlite2-types-inventory-v1",
+		Tables: []core.TenantDataInventoryTable{{
+			Table: "logical_types", TenantKeyColumn: "tenant_key", Ownership: core.InventoryOwnershipTenant,
+			IncludeInTenantExport: true, ExportOrder: 1, EraseOrder: 1, ForeignKeys: []core.JSONObject{},
+		}},
+	}
+}
+
 type sqlite2Context struct {
 	standalone  *controlplane.Standalone
 	tenantID    core.TenantId
 	storageRoot string
 	artifacts   map[string]core.ArtifactRecord
 	audit       *core.MemoryAuditSink
+	legalHolds  map[string]string
 }
 
 func sqlite2ArtifactSummary(artifact *core.ArtifactRecord) any {
@@ -50,7 +65,11 @@ func (c *sqlite2Context) tenantByID(ctx context.Context, tenantID core.TenantId)
 }
 
 func (c *sqlite2Context) tenantKey(ctx context.Context) (core.TenantKey, error) {
-	tenant, err := c.tenantByID(ctx, c.tenantID)
+	return c.tenantKeyFor(ctx, c.tenantID)
+}
+
+func (c *sqlite2Context) tenantKeyFor(ctx context.Context, tenantID core.TenantId) (core.TenantKey, error) {
+	tenant, err := c.tenantByID(ctx, tenantID)
 	if err != nil {
 		return "", err
 	}
@@ -71,10 +90,10 @@ func sqlite2KeyID(operation map[string]any) string {
 	return ""
 }
 
-func (c *sqlite2Context) provision(ctx context.Context) error {
+func (c *sqlite2Context) provision(ctx context.Context, tenantID core.TenantId) error {
 	_, err := c.standalone.ProvisionTenant(ctx, controlplane.ProvisionRequest{
-		TenantID: c.tenantID, ActorRef: "sqlite2-tck", Reason: "conformance", TargetSchemaVersion: 1,
-		DesiredSchemaSQL: sqlite2SchemaSQL, IdempotencyKey: "sqlite2-" + string(c.tenantID),
+		TenantID: tenantID, ActorRef: "sqlite2-tck", Reason: "conformance", TargetSchemaVersion: 1,
+		DesiredSchemaSQL: sqlite2SchemaSQL, IdempotencyKey: "sqlite2-" + string(tenantID),
 	})
 	return err
 }
@@ -102,7 +121,7 @@ func (c *sqlite2Context) restore(ctx context.Context, artifactLabel string, kind
 		ArtifactID: artifact.ArtifactId, Kind: kind, TenantID: tenantID,
 		ActorRef: "sqlite2-tck", Reason: "restore",
 	}
-	if kind == core.RestoreKindArchiveRestore || kind == core.RestoreKindRestoreTest {
+	if kind != core.RestoreKindExportImport {
 		tenant, err := c.tenantByID(ctx, tenantID)
 		if err != nil {
 			return nil, err
@@ -184,6 +203,61 @@ func (c *sqlite2Context) seedQueryShared(ctx context.Context) error {
 	return errors.Join(firstErr, secondErr, closeErr)
 }
 
+func (c *sqlite2Context) openQueryDatabase(ctx context.Context) (*sqlite.Database, error) {
+	tenant, err := c.tenantByID(ctx, c.tenantID)
+	if err != nil {
+		return nil, err
+	}
+	if tenant.PhysicalShardIndex == nil {
+		return nil, fmt.Errorf("sqlite-query tenant physical placement is incomplete")
+	}
+	physical, err := c.standalone.Store.GetPhysicalShard(ctx, "standalone", *tenant.PhysicalShardIndex)
+	if err != nil {
+		return nil, err
+	}
+	placement, err := c.standalone.Store.ResolvePlacement(ctx, physical.DatabaseId)
+	if err != nil {
+		return nil, err
+	}
+	physicalIndex := uint32(*tenant.PhysicalShardIndex)
+	firstShard := uint32(physical.FirstShardId)
+	identity := sqlite.IdentityMetadata{
+		NamespaceID: "standalone", ShardID: firstShard, DatabaseID: physical.DatabaseId,
+		Isolation: core.IsolationSQLiteQuery, PhysicalShardIndex: &physicalIndex,
+		LifecycleGeneration: tenant.LifecycleGeneration, MetadataVersion: sqlite.TenantDBMetadataVersion,
+	}
+	return sqlite.OpenDatabase(ctx, c.standalone.Manager, sqlite.AcquireRequest{
+		DatabaseID: physical.DatabaseId, ShardID: firstShard, Type: sqlite.LeaseMaintenance,
+		ExpectedIdentity: &identity, OwnerEpoch: placement.OwnerEpoch,
+	})
+}
+
+func (c *sqlite2Context) seedQueryTypes(ctx context.Context) error {
+	tenant, err := c.tenantByID(ctx, c.tenantID)
+	if err != nil {
+		return err
+	}
+	db, err := c.openQueryDatabase(ctx)
+	if err != nil {
+		return err
+	}
+	_, execErr := db.Exec(ctx, sqlite2TypeSchemaSQL)
+	if execErr == nil {
+		maxInt64 := int64(9223372036854775807)
+		minInt64 := -maxInt64 - 1
+		base := "INSERT INTO logical_types(id,tenant_key,tnull,tempty,tnulltext,tnum,i64min,i64max,rfrac,rint,b,d) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"
+		_, execErr = db.Exec(ctx, base, int64(1), string(tenant.TenantKey), nil, "", "NULL", "123", minInt64, maxInt64, float64(1.5), float64(1), []byte{0, 255}, int64(123))
+		if execErr == nil {
+			_, execErr = db.Exec(ctx, "INSERT INTO logical_types(id,tenant_key,d) VALUES(?,?,?)", int64(2), string(tenant.TenantKey), float64(1.25))
+		}
+		if execErr == nil {
+			_, execErr = db.Exec(ctx, "INSERT INTO logical_types(id,tenant_key,d) VALUES(?,?,?)", int64(3), string(tenant.TenantKey), "dyn")
+		}
+	}
+	closeErr := db.Close()
+	return errors.Join(execErr, closeErr)
+}
+
 func (c *sqlite2Context) simulateInterrupted(ctx context.Context) error {
 	tenant, err := c.tenantByID(ctx, c.tenantID)
 	if err != nil {
@@ -200,6 +274,29 @@ func (c *sqlite2Context) simulateInterrupted(ctx context.Context) error {
 		ActorRef: "sqlite2-tck", Reason: "simulated crash", CreatedAt: now, UpdatedAt: now, RecordVersion: 1,
 	}
 	_, err = c.standalone.Store.CreateLifecycleOperation(ctx, record, "interrupted-"+string(tenant.TenantKey))
+	return err
+}
+
+func (c *sqlite2Context) simulateDeleteCrash(ctx context.Context) error {
+	tenant, err := c.tenantByID(ctx, c.tenantID)
+	if err != nil {
+		return err
+	}
+	tenant, err = c.standalone.Store.CompareAndSwapTenant(ctx, tenant.TenantKey, tenant.RecordVersion, core.Transition{TargetState: string(core.TenantDeleting)})
+	if err != nil {
+		return err
+	}
+	id, err := core.NewOperationId()
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	record := core.LifecycleOperationRecord{
+		OperationId: id, IdempotencyKey: "delete-crash-" + string(tenant.TenantKey), TenantKey: tenant.TenantKey,
+		Kind: core.LifecycleOperationDelete, State: core.LifecycleOperationRunning, Checkpoint: core.JSONObject{},
+		ActorRef: "sqlite2-tck", Reason: "simulated delete crash", CreatedAt: now, UpdatedAt: now, RecordVersion: 1,
+	}
+	_, err = c.standalone.Store.CreateLifecycleOperation(ctx, record, "delete-crash-"+string(tenant.TenantKey))
 	return err
 }
 
@@ -225,21 +322,284 @@ func (c *sqlite2Context) auditScan() map[string]any {
 	return map[string]any{"events": len(events) > 0, "privacyClean": privacyClean}
 }
 
+func (c *sqlite2Context) decodeArtifactPayload(ctx context.Context, artifact core.ArtifactRecord) ([]byte, error) {
+	_, stream, err := c.standalone.Artifacts.GetArtifact(ctx, artifact.Locator)
+	if err != nil {
+		return nil, err
+	}
+	var payload bytes.Buffer
+	_, readErr := core.ReadEnvelope(ctx, stream, &payload, core.EnvelopeReadOptions{KeyProvider: c.standalone.Keys})
+	closeErr := stream.Close()
+	if err := errors.Join(readErr, closeErr); err != nil {
+		return nil, err
+	}
+	return payload.Bytes(), nil
+}
+
+func sqlite2CopyPropagationState(propagation core.JSONObject, class core.CopyClass) any {
+	value, ok := propagation[string(class)]
+	if !ok || value == nil {
+		return nil
+	}
+	if entry, ok := value.(map[string]any); ok {
+		return entry["state"]
+	}
+	if entry, ok := value.(core.JSONObject); ok {
+		return entry["state"]
+	}
+	return nil
+}
+
+func sqlite2TypeValue(column string, value any) any {
+	if value == nil {
+		return nil
+	}
+	switch v := value.(type) {
+	case int64:
+		if column == "rint" || column == "rfrac" {
+			return float64(v)
+		}
+		return strconv.FormatInt(v, 10)
+	case float64:
+		return v
+	case []byte:
+		return string(v)
+	default:
+		return v
+	}
+}
+
+func (c *sqlite2Context) rowsTyped(ctx context.Context, tenantID core.TenantId) (map[string]any, error) {
+	var result map[string]any
+	err := c.withTenant(ctx, tenantID, func(db *sqlite.Database) error {
+		return db.Query(ctx, "SELECT typeof(tnull) AS tnull_type, tnull IS NULL AS tnull_is_null, tempty, length(tempty) AS tempty_len, tnulltext, tnum, i64min, i64max, rfrac, rint, hex(b) AS blob_hex, typeof(d) AS d_type, d FROM logical_types ORDER BY id", nil, func(rowsResult *sqlite.Rows) error {
+			columns, err := rowsResult.Columns()
+			if err != nil {
+				return err
+			}
+			rows := make([]map[string]any, 0)
+			for rowsResult.Next() {
+				values := make([]any, len(columns))
+				dest := make([]any, len(columns))
+				for i := range values {
+					dest[i] = &values[i]
+				}
+				if err := rowsResult.Scan(dest...); err != nil {
+					return err
+				}
+				row := make(map[string]any, len(columns))
+				for i, column := range columns {
+					row[column] = sqlite2TypeValue(column, values[i])
+				}
+				rows = append(rows, row)
+			}
+			result = map[string]any{"rows": rows}
+			return nil
+		})
+	})
+	return result, err
+}
+
+func (c *sqlite2Context) rowsSimple(ctx context.Context, operation map[string]any, tenantID core.TenantId) (map[string]any, error) {
+	var result map[string]any
+	err := c.withTenant(ctx, tenantID, func(db *sqlite.Database) error {
+		rows := make([]string, 0)
+		query := "SELECT v FROM items ORDER BY id"
+		args := []any(nil)
+		if raw, exists := operation["subject"]; exists {
+			query = "SELECT v FROM items WHERE subject = ? ORDER BY id"
+			args = []any{stringValue(raw)}
+		}
+		if err := db.Query(ctx, query, args, func(rowsResult *sqlite.Rows) error {
+			for rowsResult.Next() {
+				var value string
+				if err := rowsResult.Scan(&value); err != nil {
+					return err
+				}
+				rows = append(rows, value)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		result = map[string]any{"rows": rows}
+		return nil
+	})
+	return result, err
+}
+
+func (c *sqlite2Context) seedArtifactPage(ctx context.Context, operation map[string]any) (int, error) {
+	label := stringValue(operation["artifact"])
+	if label == "" {
+		label = "export"
+	}
+	template, ok := c.artifacts[label]
+	if !ok {
+		return 0, fmt.Errorf("artifact label %q is unavailable", label)
+	}
+	count := intValue(operation["count"])
+	if count == 0 {
+		count = 501
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	for index := 0; index < count; index++ {
+		id, err := core.NewUUIDv7()
+		if err != nil {
+			return 0, err
+		}
+		record := template
+		record.ArtifactId = core.ArtifactId(id)
+		record.State = core.ArtifactStateAvailable
+		record.CreatedAt = now
+		record.RecordVersion = 1
+		if _, err := c.standalone.Store.PutArtifactRecord(ctx, record); err != nil {
+			return 0, err
+		}
+	}
+	return count, nil
+}
+
+func (c *sqlite2Context) attachLegalHold(ctx context.Context, operation map[string]any) error {
+	label := stringValue(operation["artifact"])
+	if label == "" {
+		label = "export"
+	}
+	artifact, ok := c.artifacts[label]
+	if !ok {
+		return fmt.Errorf("artifact label %q is unavailable", label)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	expiresAt := now.Add(time.Hour)
+	if expired, _ := operation["expired"].(bool); expired {
+		expiresAt = now.Add(-time.Second)
+	}
+	legalHoldID, err := core.NewUUIDv7()
+	if err != nil {
+		return err
+	}
+	hold := core.LegalHold{
+		LegalHoldId: legalHoldID, Scope: "artifact", AuthorityRef: "authority", Reason: "legal matrix",
+		CreatedAt: now, ExpiresAt: expiresAt, State: core.LegalHoldActive, RecordVersion: 1,
+	}
+	if _, err := c.standalone.Store.PutLegalHold(ctx, hold); err != nil {
+		return err
+	}
+	current, err := c.standalone.Store.GetArtifactRecord(ctx, artifact.ArtifactId)
+	if err != nil {
+		return err
+	}
+	if _, err := c.standalone.Store.CompareAndSwapArtifact(ctx, artifact.ArtifactId, current.RecordVersion, core.Transition{Evidence: map[string]any{"legalHoldId": legalHoldID}}); err != nil {
+		return err
+	}
+	holdLabel := stringValue(operation["label"])
+	if holdLabel == "" {
+		holdLabel = "hold"
+	}
+	c.legalHolds[holdLabel] = legalHoldID
+	return nil
+}
+
+func (c *sqlite2Context) expireLegalHold(ctx context.Context, operation map[string]any) error {
+	label := stringValue(operation["label"])
+	if label == "" {
+		label = "hold"
+	}
+	legalHoldID, ok := c.legalHolds[label]
+	if !ok {
+		return fmt.Errorf("legal hold label %q is unavailable", label)
+	}
+	hold, err := c.standalone.Store.GetLegalHold(ctx, legalHoldID)
+	if err != nil {
+		return err
+	}
+	hold.ExpiresAt = time.Now().UTC().Add(-time.Second).Truncate(time.Millisecond)
+	_, err = c.standalone.Store.PutLegalHold(ctx, *hold)
+	return err
+}
+
+func (c *sqlite2Context) purgedArtifactCount(ctx context.Context) (int, error) {
+	count := 0
+	cursor := ""
+	limit := 500
+	for {
+		page, err := c.standalone.Store.ListArtifacts(ctx, core.ArtifactFilter{}, core.PageRequest{Cursor: cursor, Limit: &limit})
+		if err != nil {
+			return 0, err
+		}
+		for _, artifact := range page.Items {
+			if artifact.State == core.ArtifactStatePurged {
+				count++
+			}
+		}
+		if page.NextCursor == "" {
+			return count, nil
+		}
+		cursor = page.NextCursor
+	}
+}
+
+func (c *sqlite2Context) downloadPartial(ctx context.Context, operation map[string]any) (int, error) {
+	label := stringValue(operation["artifact"])
+	if label == "" {
+		label = "export"
+	}
+	artifact, ok := c.artifacts[label]
+	if !ok {
+		return 0, fmt.Errorf("artifact label %q is unavailable", label)
+	}
+	grant, err := c.standalone.CreateDownloadGrant(ctx, artifact.ArtifactId, controlplane.DownloadGrantOptions{
+		RequesterRef: "requester", MaxDownloads: 1,
+	}, "download-partial-"+string(artifact.ArtifactId))
+	if err != nil {
+		return 0, err
+	}
+	_, stream, err := c.standalone.OpenArtifactDownload(ctx, grant.GrantId)
+	if err != nil {
+		return 0, err
+	}
+	one := make([]byte, 1)
+	_, readErr := stream.Read(one)
+	closeErr := stream.Close()
+	if readErr != nil && readErr != io.EOF {
+		return 0, errors.Join(readErr, closeErr)
+	}
+	if closeErr != nil {
+		return 0, closeErr
+	}
+	current, err := c.standalone.Store.GetDownloadGrant(ctx, grant.GrantId)
+	if err != nil {
+		return 0, err
+	}
+	return current.DownloadCount, nil
+}
+
 func executeSqlite2Operation(ctx context.Context, operation map[string]any, c *sqlite2Context) (any, error) {
 	switch stringValue(operation["op"]) {
 	case "provision":
-		if err := c.provision(ctx); err != nil {
+		tenantID := c.tenantID
+		if raw := stringValue(operation["tenantId"]); raw != "" {
+			tenantID = core.TenantId(raw)
+		}
+		if err := c.provision(ctx, tenantID); err != nil {
 			return nil, err
 		}
 		return map[string]any{"state": "active"}, nil
 
 	case "insert":
-		value := stringValue(operation["value"])
-		if value == "" {
-			value = "mine"
+		value := "mine"
+		if raw, exists := operation["value"]; exists {
+			value = stringValue(raw)
+		}
+		id := int64(1)
+		if raw, exists := operation["id"]; exists {
+			id = int64(intValue(raw))
+		}
+		var subject any
+		if raw, exists := operation["subject"]; exists {
+			subject = stringValue(raw)
 		}
 		err := c.withTenant(ctx, c.tenantID, func(db *sqlite.Database) error {
-			_, err := db.Exec(ctx, "INSERT INTO items(id,tenant_key,v) VALUES(?,?,?)", int64(1), "local", value)
+			_, err := db.Exec(ctx, "INSERT INTO items(id,tenant_key,subject,v) VALUES(?,?,?,?)", id, "local", subject, value)
 			return err
 		})
 		if err != nil {
@@ -248,18 +608,26 @@ func executeSqlite2Operation(ctx context.Context, operation map[string]any, c *s
 		return map[string]any{"inserted": true}, nil
 
 	case "archive":
-		tenantKey, err := c.tenantKey(ctx)
+		tenantID := c.tenantID
+		if raw := stringValue(operation["tenantId"]); raw != "" {
+			tenantID = core.TenantId(raw)
+		}
+		tenantKey, err := c.tenantKeyFor(ctx, tenantID)
 		if err != nil {
 			return nil, err
 		}
 		result, err := c.standalone.ArchiveTenant(ctx, tenantKey, controlplane.ArchiveOptions{
 			Method: sqlite2BackupMethod(operation), KeyID: sqlite2KeyID(operation), ActorRef: "sqlite2-tck", Reason: "archive",
-		}, "archive-"+string(c.tenantID))
+		}, "archive-"+string(tenantID))
 		if err != nil {
 			return nil, err
 		}
 		artifact := result.Artifact
-		c.artifacts["archive"] = artifact
+		label := stringValue(operation["label"])
+		if label == "" {
+			label = "archive"
+		}
+		c.artifacts[label] = artifact
 		return map[string]any{"operation": string(result.Operation.State), "tenant": string(result.Tenant.State), "artifact": sqlite2ArtifactSummary(&artifact)}, nil
 
 	case "export":
@@ -274,15 +642,35 @@ func executeSqlite2Operation(ctx context.Context, operation map[string]any, c *s
 		options := controlplane.ExportOptions{
 			Method: sqlite2BackupMethod(operation), KeyID: sqlite2KeyID(operation), ActorRef: "sqlite2-tck", Reason: "export",
 		}
-		if tenant.Isolation == core.IsolationSQLiteQuery {
-			options.Inventory = sqlite2Inventory()
+		selectedInventory := sqlite2Inventory()
+		if stringValue(operation["inventory"]) == "types" {
+			selectedInventory = sqlite2TypeInventory()
 		}
-		result, err := c.standalone.ExportTenant(ctx, tenantKey, options, "export-"+string(c.tenantID))
+		dataSubject := stringValue(operation["scope"]) == "data-subject"
+		if tenant.Isolation == core.IsolationSQLiteQuery || dataSubject {
+			options.Inventory = selectedInventory
+		}
+		if dataSubject {
+			options.DataSubjectRef = stringValue(operation["dataSubjectRef"])
+			options.SubjectColumns = map[string]string{"items": "subject"}
+		}
+		if stringValue(operation["compression"]) == "none" {
+			options.Compression = core.ArtifactCompressionNone
+		}
+		idempotencyKey := "export-" + string(c.tenantID)
+		if dataSubject {
+			idempotencyKey += "-subject-" + options.DataSubjectRef
+		}
+		result, err := c.standalone.ExportTenant(ctx, tenantKey, options, idempotencyKey)
 		if err != nil {
 			return nil, err
 		}
 		artifact := result.Artifact
-		c.artifacts["export"] = artifact
+		label := stringValue(operation["label"])
+		if label == "" {
+			label = "export"
+		}
+		c.artifacts[label] = artifact
 		return map[string]any{"operation": string(result.Operation.State), "artifact": sqlite2ArtifactSummary(&artifact)}, nil
 
 	case "restore-test":
@@ -320,37 +708,43 @@ func executeSqlite2Operation(ctx context.Context, operation map[string]any, c *s
 		if raw := stringValue(operation["tenantId"]); raw != "" {
 			tenantID = core.TenantId(raw)
 		}
-		var result map[string]any
-		err := c.withTenant(ctx, tenantID, func(db *sqlite.Database) error {
-			rows := make([]string, 0)
-			if err := db.Query(ctx, "SELECT v FROM items ORDER BY id", nil, func(rowsResult *sqlite.Rows) error {
-				for rowsResult.Next() {
-					var value string
-					if err := rowsResult.Scan(&value); err != nil {
-						return err
-					}
-					rows = append(rows, value)
-				}
-				return nil
-			}); err != nil {
-				return err
+		if types, _ := operation["types"].(bool); types {
+			result, err := c.rowsTyped(ctx, tenantID)
+			if err != nil {
+				return nil, err
 			}
-			result = map[string]any{"rows": rows}
-			return nil
-		})
+			return result, nil
+		}
+		result, err := c.rowsSimple(ctx, operation, tenantID)
 		if err != nil {
 			return nil, err
 		}
 		return result, nil
+
+	case "force-tenant-active":
+		tenantID := c.tenantID
+		if raw := stringValue(operation["tenantId"]); raw != "" {
+			tenantID = core.TenantId(raw)
+		}
+		tenant, err := c.tenantByID(ctx, tenantID)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := c.standalone.Store.CompareAndSwapTenant(ctx, tenant.TenantKey, tenant.RecordVersion, core.Transition{TargetState: string(core.TenantActive)}); err != nil {
+			return nil, err
+		}
+		return map[string]any{"state": "active"}, nil
 
 	case "download-grant":
 		artifact, ok := c.artifacts["export"]
 		if !ok {
 			return nil, fmt.Errorf("export artifact is unavailable")
 		}
-		grant, err := c.standalone.CreateDownloadGrant(ctx, artifact.ArtifactId, controlplane.DownloadGrantOptions{
-			RequesterRef: "requester", MaxDownloads: 1,
-		}, "download-grant-"+string(artifact.ArtifactId))
+		grantOptions := controlplane.DownloadGrantOptions{RequesterRef: "requester", MaxDownloads: 1}
+		if raw := stringValue(operation["delivery"]); raw != "" {
+			grantOptions.Delivery = core.DownloadGrantDelivery(raw)
+		}
+		grant, err := c.standalone.CreateDownloadGrant(ctx, artifact.ArtifactId, grantOptions, "download-grant-"+string(artifact.ArtifactId))
 		if err != nil {
 			return nil, err
 		}
@@ -398,9 +792,17 @@ func executeSqlite2Operation(ctx context.Context, operation map[string]any, c *s
 		if err != nil {
 			return nil, err
 		}
-		result, err := c.standalone.RequestErasure(ctx, tenantKey, controlplane.ErasureOptions{
-			Inventory: sqlite2Inventory(), ActorRef: "sqlite2-tck", Reason: "erase",
-		}, "erase-"+string(c.tenantID))
+		options := controlplane.ErasureOptions{
+			Scope: core.ErasureScopeTenant, Inventory: sqlite2Inventory(), ActorRef: "sqlite2-tck", Reason: "erase",
+		}
+		idempotencyKey := "erase-" + string(c.tenantID)
+		if stringValue(operation["scope"]) == "data-subject" {
+			options.Scope = core.ErasureScopeDataSubject
+			options.DataSubjectRef = stringValue(operation["dataSubjectRef"])
+			options.SubjectColumns = map[string]string{"items": "subject"}
+			idempotencyKey += "-" + options.DataSubjectRef
+		}
+		result, err := c.standalone.RequestErasure(ctx, tenantKey, options, idempotencyKey)
 		if err != nil {
 			return nil, err
 		}
@@ -411,7 +813,13 @@ func executeSqlite2Operation(ctx context.Context, operation map[string]any, c *s
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"operation": string(result.Operation.State), "tenant": string(tenant.State), "erasure": string(result.Erasure.State)}, nil
+		return map[string]any{
+			"operation": string(result.Operation.State), "tenant": string(tenant.State), "erasure": string(result.Erasure.State),
+			"propagation": map[string]any{
+				"primary":        sqlite2CopyPropagationState(result.Erasure.CopyPropagation, core.CopyClassPrimary),
+				"exportArtifact": sqlite2CopyPropagationState(result.Erasure.CopyPropagation, core.CopyClassExportArtifact),
+			},
+		}, nil
 
 	case "delete":
 		tenantKey, err := c.tenantKey(ctx)
@@ -431,7 +839,11 @@ func executeSqlite2Operation(ctx context.Context, operation map[string]any, c *s
 		if err != nil {
 			return nil, err
 		}
-		operation, err := c.standalone.PurgeTenantArtifacts(ctx, tenantKey, "sqlite2-tck", "purge", "purge-"+string(c.tenantID), true)
+		idempotencyKey := "purge-" + string(c.tenantID)
+		if key := stringValue(operation["key"]); key != "" {
+			idempotencyKey += "-" + key
+		}
+		operation, err := c.standalone.PurgeTenantArtifacts(ctx, tenantKey, "sqlite2-tck", "purge", idempotencyKey, true)
 		if err != nil {
 			return nil, err
 		}
@@ -466,6 +878,181 @@ func executeSqlite2Operation(ctx context.Context, operation map[string]any, c *s
 		}
 		return map[string]any{"count": len(recovered), "states": states, "errorCodes": codes}, nil
 
+	case "seed-query-types":
+		if err := c.seedQueryTypes(ctx); err != nil {
+			return nil, err
+		}
+		return map[string]any{"seeded": true}, nil
+
+	case "artifact-byte-scan":
+		label := stringValue(operation["artifact"])
+		if label == "" {
+			label = "export"
+		}
+		artifact, ok := c.artifacts[label]
+		if !ok {
+			return nil, fmt.Errorf("artifact label %q is unavailable", label)
+		}
+		payload, err := c.decodeArtifactPayload(ctx, artifact)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"contains": bytes.Contains(payload, []byte(stringValue(operation["text"])))}, nil
+
+	case "logical-csv-proof":
+		label := stringValue(operation["artifact"])
+		if label == "" {
+			label = "export"
+		}
+		artifact, ok := c.artifacts[label]
+		if !ok {
+			return nil, fmt.Errorf("artifact label %q is unavailable", label)
+		}
+		payload, err := c.decodeArtifactPayload(ctx, artifact)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := core.ValidateTDBTAR1(bytes.NewReader(payload)); err != nil {
+			return nil, err
+		}
+		reader := tar.NewReader(bytes.NewReader(payload))
+		var csvBytes []byte
+		for {
+			header, err := reader.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				return nil, err
+			}
+			if header.Name == "tables/000001.csv" {
+				csvBytes, err = io.ReadAll(reader)
+				if err != nil {
+					return nil, err
+				}
+				break
+			}
+		}
+		if csvBytes == nil {
+			return nil, fmt.Errorf("logical CSV member missing")
+		}
+		tenant, err := c.tenantByID(ctx, c.tenantID)
+		if err != nil {
+			return nil, err
+		}
+		csv := strings.ReplaceAll(string(csvBytes), string(tenant.TenantKey), "<tenant-key>")
+		csv = strings.ReplaceAll(csv, "\r\n", "\n")
+		return map[string]any{"csv": csv}, nil
+
+	case "inspect-artifact-encryption":
+		label := stringValue(operation["artifact"])
+		if label == "" {
+			label = "export"
+		}
+		artifact, ok := c.artifacts[label]
+		if !ok {
+			return nil, fmt.Errorf("artifact label %q is unavailable", label)
+		}
+		manifest, stream, err := c.standalone.Artifacts.GetArtifact(ctx, artifact.Locator)
+		if err != nil {
+			return nil, err
+		}
+		_ = stream.Close()
+		encrypted := manifest.Encryption != nil
+		var keyID any
+		tdkw1 := false
+		if encrypted {
+			keyID = manifest.Encryption.KeyId
+			wrapped, decodeErr := base64.RawURLEncoding.DecodeString(manifest.Encryption.WrappedDataKey)
+			if decodeErr != nil {
+				wrapped, decodeErr = base64.URLEncoding.DecodeString(manifest.Encryption.WrappedDataKey)
+			}
+			if decodeErr == nil && len(wrapped) >= 5 {
+				tdkw1 = string(wrapped[:5]) == "TDKW1"
+			}
+		}
+		return map[string]any{"encrypted": encrypted, "keyId": keyID, "tdkw1": tdkw1}, nil
+
+	case "restore":
+		label := stringValue(operation["artifact"])
+		if label == "" {
+			label = "archive"
+		}
+		tenantID := c.tenantID
+		if raw := stringValue(operation["tenantId"]); raw != "" {
+			tenantID = core.TenantId(raw)
+		}
+		kind := core.RestoreKind(stringValue(operation["kind"]))
+		artifact, ok := c.artifacts[label]
+		if !ok {
+			return nil, fmt.Errorf("artifact label %q is unavailable", label)
+		}
+		result, err := c.restore(ctx, label, kind, tenantID, "matrix-"+string(kind)+"-"+string(artifact.ArtifactId)+"-"+string(tenantID))
+		if err != nil {
+			return nil, err
+		}
+		return c.restoreOutput(ctx, result, tenantID)
+
+	case "shard-check":
+		tenantID := c.tenantID
+		if raw := stringValue(operation["tenantId"]); raw != "" {
+			tenantID = core.TenantId(raw)
+		}
+		tenant, err := c.tenantByID(ctx, tenantID)
+		if err != nil {
+			return nil, err
+		}
+		computed, err := core.ComputeVirtualShard(tenantID, 1024)
+		if err != nil {
+			return nil, err
+		}
+		var shardID any
+		shardMatches := false
+		if tenant.ShardId != nil {
+			shardID = *tenant.ShardId
+			shardMatches = *tenant.ShardId == computed
+		}
+		return map[string]any{"shardMatches": shardMatches, "shardId": shardID}, nil
+
+	case "download-partial":
+		count, err := c.downloadPartial(ctx, operation)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"count": count}, nil
+
+	case "attach-legal-hold":
+		if err := c.attachLegalHold(ctx, operation); err != nil {
+			return nil, err
+		}
+		return map[string]any{"attached": true}, nil
+
+	case "expire-legal-hold":
+		if err := c.expireLegalHold(ctx, operation); err != nil {
+			return nil, err
+		}
+		return map[string]any{"expired": true}, nil
+
+	case "seed-artifact-page":
+		count, err := c.seedArtifactPage(ctx, operation)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"seeded": count}, nil
+
+	case "purged-artifact-count":
+		count, err := c.purgedArtifactCount(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"count": count}, nil
+
+	case "simulate-delete-crash":
+		if err := c.simulateDeleteCrash(ctx); err != nil {
+			return nil, err
+		}
+		return map[string]any{"simulated": true}, nil
+
 	case "audit-scan":
 		return c.auditScan(), nil
 
@@ -499,7 +1086,7 @@ func RunSqlite2Vector(ctx context.Context, vector Vector) (VectorResult, error) 
 
 	c := &sqlite2Context{
 		standalone: standalone, tenantID: core.TenantId(stringValue(vector.Setup["tenantId"])), storageRoot: storageRoot,
-		artifacts: make(map[string]core.ArtifactRecord), audit: audit,
+		artifacts: make(map[string]core.ArtifactRecord), audit: audit, legalHolds: make(map[string]string),
 	}
 	if c.tenantID == "" {
 		c.tenantID = "sqlite2-tck-tenant"
