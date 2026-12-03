@@ -1,0 +1,179 @@
+[
+  {
+    "id": "TDB-SQLITE2-CRASH-ARCHIVE-01",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-crash-recovery",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "ca1",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert"
+      },
+      {
+        "op": "crash-recovery-probe",
+        "lifecycle": "archive",
+        "window": "pre-artifact-catalog"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "converged": true,
+            "crashed": true,
+            "recovered": 1,
+            "recoveryStates": [
+              "failed"
+            ],
+            "retried": "completed",
+            "tenant": "archived"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQLITE2-CRASH-ARCHIVE-02",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-crash-recovery",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "ca2",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert"
+      },
+      {
+        "op": "crash-recovery-probe",
+        "lifecycle": "archive",
+        "window": "post-artifact-catalog"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "converged": true,
+            "crashed": true,
+            "recovered": 1,
+            "recoveryStates": [
+              "failed"
+            ],
+            "retried": "completed",
+            "tenant": "archived"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQLITE2-CRASH-ARCHIVE-03",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-crash-recovery",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "ca3",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert"
+      },
+      {
+        "op": "crash-recovery-probe",
+        "lifecycle": "archive",
+        "window": "post-artifact-checkpoint"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "converged": true,
+            "crashed": true,
+            "recovered": 1,
+            "recoveryStates": [
+              "completed"
+            ],
+            "retried": "not-needed",
+            "tenant": "archived"
+          }
+        }
+      ]
+    }
+  }
+]

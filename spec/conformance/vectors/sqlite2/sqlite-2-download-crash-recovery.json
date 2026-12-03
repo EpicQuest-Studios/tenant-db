@@ -34,10 +34,9 @@
         "delivery": "signed-url"
       },
       {
-        "op": "simulate-delete-crash"
-      },
-      {
-        "op": "recover-interrupted"
+        "op": "crash-recovery-probe",
+        "lifecycle": "delete",
+        "window": "pre-quarantine"
       }
     ],
     "expected": {
@@ -80,19 +79,14 @@
         {
           "status": "ok",
           "value": {
-            "simulated": true
-          }
-        },
-        {
-          "status": "ok",
-          "value": {
-            "count": 1,
-            "states": [
+            "converged": true,
+            "crashed": true,
+            "operation": "recovered",
+            "recovered": 1,
+            "recoveryStates": [
               "completed"
             ],
-            "errorCodes": [
-              ""
-            ]
+            "tenant": "deleted"
           }
         }
       ]

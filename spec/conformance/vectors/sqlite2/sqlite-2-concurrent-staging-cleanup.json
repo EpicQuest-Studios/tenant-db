@@ -1,0 +1,38 @@
+[
+  {
+    "id": "TDB-SQLITE2-CONCURRENT-STAGING-CLEANUP",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-conformance",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "sc",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "concurrent-staging-cleanup-proof"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "activePreserved": true,
+            "orphanPurged": true,
+            "published": true,
+            "purged": 1,
+            "valid": true
+          }
+        }
+      ]
+    }
+  }
+]

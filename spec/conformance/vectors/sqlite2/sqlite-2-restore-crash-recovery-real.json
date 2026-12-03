@@ -1,0 +1,338 @@
+[
+  {
+    "id": "TDB-SQLITE2-CRASH-RESTORE-01",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-crash-recovery",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "cr1",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert"
+      },
+      {
+        "op": "archive"
+      },
+      {
+        "op": "force-tenant-active"
+      },
+      {
+        "op": "crash-recovery-probe",
+        "lifecycle": "restore",
+        "window": "post-ownership-pre-publication"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "tenant": "archived",
+            "artifact": {
+              "state": "available",
+              "purpose": "archive",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "converged": true,
+            "crashed": true,
+            "placement": "active",
+            "recovered": 1,
+            "recoveryStates": [
+              "failed"
+            ],
+            "retried": "completed",
+            "tenant": "active"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQLITE2-CRASH-RESTORE-02",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-crash-recovery",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "cr2",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert"
+      },
+      {
+        "op": "archive"
+      },
+      {
+        "op": "force-tenant-active"
+      },
+      {
+        "op": "crash-recovery-probe",
+        "lifecycle": "restore",
+        "window": "post-publication-pre-placement-active"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "tenant": "archived",
+            "artifact": {
+              "state": "available",
+              "purpose": "archive",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "converged": true,
+            "crashed": true,
+            "placement": "active",
+            "recovered": 1,
+            "recoveryStates": [
+              "completed"
+            ],
+            "retried": "not-needed",
+            "tenant": "active"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQLITE2-CRASH-RESTORE-03",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-crash-recovery",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "cr3",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert"
+      },
+      {
+        "op": "archive"
+      },
+      {
+        "op": "force-tenant-active"
+      },
+      {
+        "op": "crash-recovery-probe",
+        "lifecycle": "restore",
+        "window": "post-placement-pre-tenant-catalog"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "tenant": "archived",
+            "artifact": {
+              "state": "available",
+              "purpose": "archive",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "converged": true,
+            "crashed": true,
+            "placement": "active",
+            "recovered": 1,
+            "recoveryStates": [
+              "completed"
+            ],
+            "retried": "not-needed",
+            "tenant": "active"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQLITE2-CRASH-RESTORE-04",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-crash-recovery",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "cr4",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert"
+      },
+      {
+        "op": "archive"
+      },
+      {
+        "op": "force-tenant-active"
+      },
+      {
+        "op": "crash-recovery-probe",
+        "lifecycle": "restore",
+        "window": "pre-ownership-transition"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "tenant": "archived",
+            "artifact": {
+              "state": "available",
+              "purpose": "archive",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "converged": true,
+            "crashed": true,
+            "placement": "active",
+            "recovered": 1,
+            "recoveryStates": [
+              "failed"
+            ],
+            "retried": "completed",
+            "tenant": "active"
+          }
+        }
+      ]
+    }
+  }
+]

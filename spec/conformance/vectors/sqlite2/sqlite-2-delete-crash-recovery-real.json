@@ -1,0 +1,152 @@
+[
+  {
+    "id": "TDB-SQLITE2-CRASH-DELETE-01",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-crash-recovery",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "cd1",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "crash-recovery-probe",
+        "lifecycle": "delete",
+        "window": "pre-quarantine"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "converged": true,
+            "crashed": true,
+            "operation": "recovered",
+            "recovered": 1,
+            "recoveryStates": [
+              "completed"
+            ],
+            "tenant": "deleted"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQLITE2-CRASH-DELETE-02",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-crash-recovery",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "cd2",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "crash-recovery-probe",
+        "lifecycle": "delete",
+        "window": "post-quarantine-pre-catalog"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "converged": true,
+            "crashed": true,
+            "operation": "recovered",
+            "recovered": 1,
+            "recoveryStates": [
+              "completed"
+            ],
+            "tenant": "deleted"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQLITE2-CRASH-DELETE-03",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-crash-recovery",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "cd3",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "crash-recovery-probe",
+        "lifecycle": "delete",
+        "window": "post-catalog"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "converged": true,
+            "crashed": true,
+            "operation": "recovered",
+            "recovered": 1,
+            "recoveryStates": [
+              "completed"
+            ],
+            "tenant": "deleted"
+          }
+        }
+      ]
+    }
+  }
+]

@@ -14,6 +14,7 @@ import { assertCanonicalExistingFileSet, canonicalDatabaseFileSet, prepareCanoni
 import type { SqliteBackend, SqliteBackendRequest, SqliteEngineOptions, SqliteReconcileWorkerResult, SqliteStreamNextResult, TenantDbSchemaStateRow } from "./types.js";
 import { SQLITE_DEFAULTS } from "./types.js";
 import { SqliteLifecycleService } from "./lifecycle.js";
+import { isSqliteCrashFault } from "./crash-fault.js";
 
 export interface SqliteTenantRuntimeOptions extends SqliteEngineOptions {
   readonly storageRoot: string;
@@ -305,6 +306,7 @@ export class SqliteTenantRuntime implements TenantDbRuntime {
       validatePlacement(finalPlacement);
       return { tenant: tenantCurrent, operation: operationCurrent, placement: finalPlacement, databaseId: dbId };
     } catch (error) {
+      if (isSqliteCrashFault(error)) throw error;
       return await fail(error);
     }
   }
@@ -382,6 +384,7 @@ export class SqliteTenantRuntime implements TenantDbRuntime {
       validate(updated);
       return updated;
     } catch (error) {
+      if (isSqliteCrashFault(error)) throw error;
       const reloaded = await this.ownership.getPlacement(dbId, callOptions).catch(() => undefined);
       if (reloaded !== undefined && reloaded.state === targetState) {
         validate(reloaded);
@@ -397,6 +400,7 @@ export class SqliteTenantRuntime implements TenantDbRuntime {
         kind: "state-transition", expectedState: "provisioning", targetState: "active", actorRef, reason,
       }, callOptions);
     } catch (error) {
+      if (isSqliteCrashFault(error)) throw error;
       const reloaded = await this.directory.getTenantByKey(tenantKey, callOptions).catch(() => undefined);
       if (reloaded !== undefined && reloaded.state === "active" && reloaded.lifecycleGeneration === current.lifecycleGeneration && reloaded.databaseId === current.databaseId) return reloaded;
       throw error;
@@ -414,6 +418,7 @@ export class SqliteTenantRuntime implements TenantDbRuntime {
         kind: "terminal", expectedState, targetState, patch: patch as never, actorRef: "embedded-control-plane", reason: "provision-recovery",
       }, callOptions);
     } catch (error) {
+      if (isSqliteCrashFault(error)) throw error;
       const reloaded = await this.directory.getLifecycleOperation(operationId, callOptions).catch(() => undefined);
       if (reloaded !== undefined && reloaded.state === targetState && reloaded.kind === current.kind && reloaded.tenantKey === current.tenantKey && reloaded.idempotencyKey === current.idempotencyKey) return reloaded;
       throw error;

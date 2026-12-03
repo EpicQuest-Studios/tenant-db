@@ -43,7 +43,8 @@ function encodeWrapped(nonce: Uint8Array, ciphertext: Uint8Array, tag: Uint8Arra
 }
 
 function decodeWrapped(wrapped: Uint8Array, op: string): { nonce: Uint8Array; ciphertext: Uint8Array; tag: Uint8Array } {
-  if (wrapped.length < WRAP_MAGIC.length + NONCE_LENGTH + KEY_LENGTH + TAG_LENGTH || !WRAP_MAGIC.every((byte, index) => wrapped[index] === byte)) {
+  const expectedLength = WRAP_MAGIC.length + NONCE_LENGTH + KEY_LENGTH + TAG_LENGTH;
+  if (wrapped.length !== expectedLength || !WRAP_MAGIC.every((byte, index) => wrapped[index] === byte)) {
     throw new TenantDbError("ARTIFACT_CORRUPT", { op, backend: "transport", retryable: false, message: "wrapped data key is malformed" });
   }
   return {

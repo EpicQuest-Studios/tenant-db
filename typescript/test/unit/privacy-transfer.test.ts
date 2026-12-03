@@ -35,6 +35,9 @@ test("local key provider wrap/unwrap authenticates data keys and destruction sup
   const tampered = new Uint8Array(wrapped);
   tampered[tampered.length - 1]! ^= 1;
   await assert.rejects(() => provider.unwrapDataKey("tenant-key", tampered), (error) => error instanceof TenantDbError && error.code === "ARTIFACT_CORRUPT");
+  const trailing = new Uint8Array(wrapped.length + 1);
+  trailing.set(wrapped, 0);
+  await assert.rejects(() => provider.unwrapDataKey("tenant-key", trailing), (error) => error instanceof TenantDbError && error.code === "ARTIFACT_CORRUPT");
   await provider.destroyKey("tenant-key", { test: true });
   await assert.rejects(() => provider.unwrapDataKey("tenant-key", wrapped), (error) => error instanceof TenantDbError && error.code === "ARTIFACT_ACCESS_DENIED");
 });

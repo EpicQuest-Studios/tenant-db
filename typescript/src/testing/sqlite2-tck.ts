@@ -1,23 +1,27 @@
-import { mkdtempSync, rmSync, openSync, closeSync, writeSync, statSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, openSync, closeSync, writeSync, statSync, readFileSync, readdirSync, writeFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readdir, readFile } from "node:fs/promises";
 import { canonicalJson, parseJsonWithDuplicateDetection, type JsonObject, type JsonValue } from "../core/canonical-json.js";
 import { TenantDbError } from "../core/errors.js";
-import { computeVirtualShard, createUuidV7, parseVirtualShardId, sqliteQueryDatabaseId, type InstanceId, type TenantId } from "../core/ids.js";
+import { computeVirtualShard, createUuidV7, parseDatabaseId, parseTenantKey, parseVirtualShardId, sqliteQueryDatabaseId, type InstanceId, type TenantId } from "../core/ids.js";
 import { assertAuditEventPrivacy } from "../core/privacy.js";
-import type { ArtifactRecord, AuditEvent, TenantDataInventory } from "../core/records.js";
+import type { ArtifactRecord, AuditEvent, TenantArtifactManifest, TenantArtifactManifestHeader, TenantDataInventory } from "../core/records.js";
 import { epochMillisecondsToTimestamp } from "../core/timestamps.js";
 import { createStandaloneSqliteRuntime } from "../controlplane/standalone-sqlite.js";
 import { canonicalDatabaseFileSet, prepareCanonicalFileSet } from "../sqlite/path-safety.js";
+import { NodeSqliteAdapter } from "../sqlite/adapter.js";
 import { SqliteArtifactFactory } from "../sqlite/artifact-factory.js";
 import { validateTdbtar1Archive } from "../core/tdbtar1.js";
+import { encodeTdba1Envelope } from "../core/tdba1.js";
 import { DeterministicKeyProvider } from "../transfer/key-provider.js";
+import { SqliteCrashFault } from "../sqlite/crash-fault.js";
 import { machineReadableReportJson, type ConformanceVector, type MachineReadableTckReport, type TckResult, type VectorOutcome } from "./tck-runner.js";
 
 function ok(value: JsonValue): TckResult { return { status: "ok", value }; }
-function err(error: unknown): TckResult { return { status: "error", error: error instanceof TenantDbError ? { code: error.code } : { kind: "unexpected-error" } }; }
+function err(error: unknown): TckResult { return error instanceof SqliteCrashFault ? ok({ crashed: true }) : { status: "error", error: error instanceof TenantDbError ? { code: error.code } : { kind: "unexpected-error" } }; }
 function eq(a: TckResult, b: TckResult): boolean { return canonicalJson(a as unknown as JsonValue) === canonicalJson(b as unknown as JsonValue); }
 
 interface Context {
@@ -33,6 +37,10 @@ const schemaSql = "CREATE TABLE items(id INTEGER PRIMARY KEY, tenant_key TEXT, s
 const inventory: TenantDataInventory = { inventoryVersion: "sqlite2-inventory-v1", tables: [{ table: "items", tenantKeyColumn: "tenant_key", ownership: "tenant", includeInTenantExport: true, exportOrder: 1, eraseOrder: 1, foreignKeys: [] }] };
 const typeSchemaSql = "CREATE TABLE logical_types(id INTEGER PRIMARY KEY, tenant_key TEXT NOT NULL, tnull TEXT, tempty TEXT, tnulltext TEXT, tnum TEXT, i64min INTEGER, i64max INTEGER, rfrac REAL, rint REAL, b BLOB, d);";
 const typeInventory: TenantDataInventory = { inventoryVersion: "sqlite2-types-inventory-v1", tables: [{ table: "logical_types", tenantKeyColumn: "tenant_key", ownership: "tenant", includeInTenantExport: true, exportOrder: 1, eraseOrder: 1, foreignKeys: [] }] };
+const multiInventory: TenantDataInventory = { inventoryVersion: "sqlite2-multi-inventory-v1", tables: [
+  { table: "items", tenantKeyColumn: "tenant_key", ownership: "tenant", includeInTenantExport: true, exportOrder: 1, eraseOrder: 1, foreignKeys: [] },
+  { table: "items_shadow", tenantKeyColumn: "tenant_key", ownership: "tenant", includeInTenantExport: true, exportOrder: 2, eraseOrder: 2, foreignKeys: [] },
+] };
 
 async function provision(context: Context, tenantId = context.tenantId): Promise<void> {
   await context.standalone.runtime.provisionTenant({ tenantId, actorRef: "sqlite2-tck", reason: "conformance", targetSchemaVersion: 1n, desiredSchemaSql: schemaSql }, `sqlite2-${tenantId}`);
@@ -44,6 +52,55 @@ function lifecycle(context: Context) {
 }
 function artifactSummary(artifact: ArtifactRecord | undefined): JsonValue {
   return artifact === undefined ? null : { state: artifact.state, purpose: artifact.purpose, retentionClass: artifact.retentionClass } as unknown as JsonValue;
+}
+
+type PatchRestore = () => void;
+type UnknownAsyncMethod = (...args: never[]) => Promise<unknown>;
+
+function patchAsyncMethod(object: object, key: string, wrapper: (original: UnknownAsyncMethod) => UnknownAsyncMethod): PatchRestore {
+  const target = object as unknown as Record<string, unknown>;
+  const originalValue = target[key];
+  if (typeof originalValue !== "function") throw new TypeError(`cannot patch non-function member ${key}`);
+  const original = (originalValue as UnknownAsyncMethod).bind(object) as UnknownAsyncMethod;
+  target[key] = wrapper(original);
+  return () => { target[key] = originalValue; };
+}
+
+function crashOnce(point: string): () => never {
+  let fired = false;
+  return () => {
+    if (fired) throw new Error(`crash point ${point} matched more than once`);
+    fired = true;
+    throw new SqliteCrashFault(point);
+  };
+}
+
+function afterPatch(object: object, key: string, predicate: (args: readonly unknown[], result: unknown) => boolean, fire: () => never): PatchRestore {
+  return patchAsyncMethod(object, key, (original) => async (...args) => {
+    const result = await original(...args);
+    if (predicate(args, result)) fire();
+    return result;
+  });
+}
+
+function beforePatch(object: object, key: string, predicate: (args: readonly unknown[]) => boolean, fire: () => never): PatchRestore {
+  return patchAsyncMethod(object, key, (original) => async (...args) => {
+    if (predicate(args)) fire();
+    return await original(...args);
+  });
+}
+
+async function expectCrash(promise: Promise<unknown>): Promise<void> {
+  try { await promise; } catch (error) { if (error instanceof SqliteCrashFault) return; throw error }
+  throw new Error("armed crash fault did not fire");
+}
+
+function transitionTarget(args: readonly unknown[]): unknown {
+  return (args[2] as { targetState?: unknown } | undefined)?.targetState;
+}
+
+function transitionPatchText(args: readonly unknown[]): string {
+  return JSON.stringify((args[2] as { patch?: unknown } | undefined)?.patch ?? {}, (_key, value: unknown) => typeof value === "bigint" ? value.toString() : value) ?? "";
 }
 async function corruptArtifact(context: Context, label: string): Promise<void> {
   const artifact = context.artifacts.get(label);
@@ -100,6 +157,146 @@ async function seedQueryTenant(context: Context): Promise<void> {
   await rt.backend.invoke({ kind: "execute", databaseId, generation, sql: "INSERT INTO items(id,tenant_key,v) VALUES(?,?,?)", params: [2n, "other-tenant", "other"] });
 }
 
+async function seedQueryShadow(context: Context): Promise<void> {
+  const databaseId = sqliteQueryDatabaseId(0);
+  const shardId = parseVirtualShardId(0);
+  const tenant = await context.standalone.tenantDirectory.getTenantById(context.tenantId);
+  const paths = canonicalDatabaseFileSet(context.storageRoot, databaseId, shardId);
+  const db = new NodeSqliteAdapter().open(paths.databasePath);
+  try {
+    db.exec("PRAGMA busy_timeout=5000");
+    db.exec("CREATE TABLE items_shadow(id INTEGER PRIMARY KEY, tenant_key TEXT, v TEXT)");
+    db.prepare("INSERT INTO items_shadow(id,tenant_key,v) VALUES(?,?,?)").run(...([1n, tenant.tenantKey, "base-shadow"] as never[]));
+    db.prepare("INSERT INTO items_shadow(id,tenant_key,v) VALUES(?,?,?)").run(...([2n, "other-tenant", "other-shadow"] as never[]));
+  } finally { db.close(); }
+}
+
+function restorePatches(patches: readonly PatchRestore[]): void {
+  for (const restore of [...patches].reverse()) restore();
+}
+
+function probeResult(extra: Record<string, unknown>): TckResult {
+  return ok({ converged: true, crashed: true, ...extra } as unknown as JsonValue);
+}
+
+async function restartAfterInjectedCrash(context: Context): Promise<void> {
+  await context.standalone.runtime.close().catch(() => undefined);
+  context.standalone = createStandaloneSqliteRuntime({
+    storageRoot: context.storageRoot,
+    instanceId: "sqlite2-tck" as InstanceId,
+    executionMode: "direct",
+    keyProvider: new DeterministicKeyProvider(),
+    auditSink: { append: async (event) => { context.auditEvents.push(event); } },
+  });
+  await context.standalone.runtime.start();
+}
+
+async function crashLifecycleProbe(operation: JsonObject, context: Context): Promise<TckResult> {
+  const kind = String(operation.lifecycle ?? "");
+  const window = String(operation.window ?? "");
+  const rt = context.standalone.runtime;
+  const lc = lifecycle(context);
+  const directory = context.standalone.tenantDirectory;
+  const ownership = context.standalone.ownershipStore;
+  const key = `crash-${kind}-${window}-${context.tenantId}`;
+  const fire = crashOnce(`${kind}:${window}`);
+  const patches: PatchRestore[] = [];
+
+  if (kind === "provision") {
+    if (window === "after-tenant-catalog") patches.push(afterPatch(directory, "createTenant", () => true, fire));
+    else if (window === "after-operation-catalog") patches.push(afterPatch(directory, "createLifecycleOperation", (args) => (args[0] as { kind?: unknown }).kind === "provision", fire));
+    else if (window === "pre-placement-catalog") patches.push(beforePatch(ownership, "createPlacement", () => true, fire));
+    else if (window === "after-placement-catalog") patches.push(afterPatch(ownership, "createPlacement", () => true, fire));
+    else if (window === "pre-publication") patches.push(afterPatch(rt.handles, "evict", (args) => args[1] === "provision-publish", fire));
+    else if (window === "post-publication-placement-active") patches.push(afterPatch(ownership, "compareAndSwapPlacement", (args) => transitionTarget(args) === "active", fire));
+    else throw new Error(`unknown provision crash window ${window}`);
+    const request = { tenantId: context.tenantId, actorRef: "sqlite2-tck", reason: "crash probe", targetSchemaVersion: 1n, desiredSchemaSql: schemaSql };
+    try { await expectCrash(rt.provisionTenant(request, key)); } finally { restorePatches(patches); }
+    await restartAfterInjectedCrash(context);
+    const restarted = context.standalone;
+    const interruptedTenant = await restarted.tenantDirectory.getTenantById(context.tenantId);
+    if (interruptedTenant.state !== "provisioning") throw new Error("provision crash did not leave the tenant in provisioning state");
+    if (window !== "after-tenant-catalog") {
+      const operations = await restarted.tenantDirectory.listLifecycleOperations({ tenantKey: interruptedTenant.tenantKey }, { limit: 500 });
+      if (!operations.items.some((entry) => entry.idempotencyKey === key && entry.state === "running")) throw new Error("provision crash did not leave a running durable operation");
+    }
+    const retried = await restarted.runtime.provisionTenant(request, key);
+    return probeResult({ operation: retried.operation.state, placement: retried.placement.state, tenant: retried.tenant.state });
+  }
+
+  const tenant0 = await directory.getTenantById(context.tenantId);
+
+  if (kind === "delete") {
+    if (window === "pre-quarantine") patches.push(afterPatch(rt.handles, "fence", (args) => args[1] === "tenant-delete", fire));
+    else if (window === "post-quarantine-pre-catalog") patches.push(beforePatch(directory, "compareAndSwapTenant", (args) => transitionTarget(args) === "deleted", fire));
+    else if (window === "post-catalog") patches.push(afterPatch(directory, "compareAndSwapTenant", (args) => transitionTarget(args) === "deleted", fire));
+    else throw new Error(`unknown delete crash window ${window}`);
+    try { await expectCrash(lc.deleteTenant(context.tenantId, "sqlite2-tck", "crash probe", key)); } finally { restorePatches(patches); }
+    await restartAfterInjectedCrash(context);
+    const recovered = await lifecycle(context).recoverInterruptedOperations();
+    const tenant = await context.standalone.tenantDirectory.getTenantByKey(tenant0.tenantKey);
+    return probeResult({ operation: "recovered", recovered: recovered.length === 0 ? 0 : 1, recoveryStates: [...new Set(recovered.map((entry) => entry.state))], tenant: tenant.state });
+  }
+
+  if (kind === "archive") {
+    if (window === "pre-artifact-catalog") patches.push(beforePatch(directory, "putArtifactRecord", (args) => (args[0] as ArtifactRecord).purpose === "archive", fire));
+    else if (window === "post-artifact-catalog") patches.push(afterPatch(directory, "putArtifactRecord", (args) => (args[0] as ArtifactRecord).purpose === "archive", fire));
+    else if (window === "post-artifact-checkpoint") patches.push(afterPatch(directory, "compareAndSwapLifecycleOperation", (args) => transitionPatchText(args).includes('"artifactId"'), fire));
+    else throw new Error(`unknown archive crash window ${window}`);
+    try { await expectCrash(lc.archiveTenant(context.tenantId, { actorRef: "sqlite2-tck", reason: "crash probe" }, key)); } finally { restorePatches(patches); }
+    await restartAfterInjectedCrash(context);
+    const recoveredLifecycle = lifecycle(context);
+    const recovered = await recoveredLifecycle.recoverInterruptedOperations();
+    let retried = "not-needed";
+    if (recovered.some((entry) => entry.state === "failed")) retried = (await recoveredLifecycle.archiveTenant(context.tenantId, { actorRef: "sqlite2-tck", reason: "crash probe retry" }, key)).operation.state;
+    const tenant = await context.standalone.tenantDirectory.getTenantByKey(tenant0.tenantKey);
+    return probeResult({ recovered: recovered.length, recoveryStates: recovered.map((entry) => entry.state), retried, tenant: tenant.state });
+  }
+
+  if (kind === "restore") {
+    const artifact = context.artifacts.get(String(operation.artifact ?? "archive"));
+    if (artifact === undefined) throw new Error("restore crash probe requires an archive artifact");
+    if (window === "pre-ownership-transition") patches.push(beforePatch(ownership, "compareAndSwapPlacement", (args) => transitionTarget(args) === "restoring", fire));
+    else if (window === "post-ownership-pre-publication") patches.push(afterPatch(ownership, "compareAndSwapPlacement", (args) => transitionTarget(args) === "restoring", fire));
+    else if (window === "post-publication-pre-placement-active") patches.push(afterPatch(directory, "compareAndSwapLifecycleOperation", (args) => transitionPatchText(args).includes('"publicationCommitted":true'), fire));
+    else if (window === "post-placement-pre-tenant-catalog") patches.push(afterPatch(ownership, "compareAndSwapPlacement", (args) => transitionTarget(args) === "active" && transitionPatchText(args).includes("restore-verified"), fire));
+    else throw new Error(`unknown restore crash window ${window}`);
+    const request = { kind: "same-owner-repair" as const, artifactId: artifact.artifactId, tenantId: context.tenantId, actorRef: "sqlite2-tck", reason: "crash probe" };
+    try { await expectCrash(lc.restoreArtifact(request, key)); } finally { restorePatches(patches); }
+    await restartAfterInjectedCrash(context);
+    const recoveredLifecycle = lifecycle(context);
+    const recovered = await recoveredLifecycle.recoverInterruptedOperations();
+    let retried = "not-needed";
+    if (recovered.some((entry) => entry.state === "failed")) retried = (await recoveredLifecycle.restoreArtifact(request, key)).operation.state;
+    const tenant = await context.standalone.tenantDirectory.getTenantByKey(tenant0.tenantKey);
+    const placement = tenant.databaseId === undefined ? undefined : await context.standalone.ownershipStore.resolvePlacement(tenant.databaseId);
+    return probeResult({ placement: placement?.state ?? "absent", recovered: recovered.length, recoveryStates: recovered.map((entry) => entry.state), retried, tenant: tenant.state });
+  }
+
+  if (kind === "erasure") {
+    const transport = rt.options.artifactTransport;
+    if (transport === undefined) throw new Error("artifact transport is unavailable");
+    if (window === "pre-tombstone") patches.push(beforePatch(directory, "putErasureRecord", () => true, fire));
+    else if (window === "post-tombstone-pre-destructive") patches.push(afterPatch(directory, "putErasureRecord", () => true, fire));
+    else if (window === "post-primary-pre-artifact-propagation") patches.push(beforePatch(transport, "deleteArtifact", () => true, fire));
+    else throw new Error(`unknown erasure crash window ${window}`);
+    const request = { actorRef: "sqlite2-tck", reason: "crash probe", inventory };
+    try { await expectCrash(lc.eraseTenant(context.tenantId, request, key)); } finally { restorePatches(patches); }
+    await restartAfterInjectedCrash(context);
+    const restartedDirectory = context.standalone.tenantDirectory;
+    const erasures = await restartedDirectory.listErasureTombstones({ tenantKey: tenant0.tenantKey }, { limit: 500 });
+    const operations = await restartedDirectory.listLifecycleOperations({ tenantKey: tenant0.tenantKey }, { limit: 500 });
+    const tombstoneExpected = window !== "pre-tombstone";
+    if (erasures.items.some((entry) => entry.state === "deleting") !== tombstoneExpected || !operations.items.some((entry) => entry.idempotencyKey === key && entry.state === "running")) throw new Error("erasure crash did not leave the expected tombstone and running operation state");
+    const recoveredLifecycle = lifecycle(context);
+    const recovered = await recoveredLifecycle.recoverInterruptedOperations();
+    const retried = await recoveredLifecycle.eraseTenant(context.tenantId, request, key);
+    return probeResult({ erasure: retried.erasure.state, operation: retried.operation.state, recovered: recovered.length, recoveryStates: recovered.map((entry) => entry.state), retried: retried.operation.state, tenant: retried.tenant.state });
+  }
+
+  throw new Error(`unknown crash lifecycle ${kind}`);
+}
+
 async function execute(operation: JsonObject, context: Context): Promise<TckResult> {
   if (process.env.SQLITE2_DEBUG === "1") console.error("sqlite2 op start", operation.op);
   const result = await executeInner(operation, context);
@@ -121,7 +318,7 @@ async function executeInner(operation: JsonObject, context: Context): Promise<Tc
       }
       case "export": {
         const tenant = await context.standalone.tenantDirectory.getTenantById(context.tenantId);
-        const selectedInventory = operation.inventory === "types" ? typeInventory : inventory;
+        const selectedInventory = operation.inventory === "types" ? typeInventory : operation.inventory === "multi" ? multiInventory : inventory;
         const dataSubject = operation.scope === "data-subject";
         const result = await lc.exportTenant(context.tenantId, { actorRef: "sqlite2-tck", reason: "export", method: operation.method === "vacuum-into" ? "vacuum-into" : "online-backup", ...(tenant.isolation === "sqlite-query" || dataSubject ? { inventory: selectedInventory } : {}), ...(dataSubject ? { scope: "data-subject", dataSubjectRef: String(operation.dataSubjectRef), subjectColumns: { items: "subject" } } : {}), ...(operation.compression === "none" ? { compression: "none" } : {}), ...(operation.encrypted === true ? { encryptionKeyId: "sqlite2-key" } : {}) }, `export-${context.tenantId}${dataSubject ? `-subject-${String(operation.dataSubjectRef)}` : ""}`);
         context.artifacts.set(String(operation.label ?? "export"), result.artifact!);
@@ -141,6 +338,27 @@ async function executeInner(operation: JsonObject, context: Context): Promise<Tc
         const artifact = context.artifacts.get("export")!;
         const result = await lc.restoreArtifact({ kind: "export-import", artifactId: artifact.artifactId, tenantId: `${context.tenantId}-imported` as TenantId, actorRef: "sqlite2-tck", reason: "import" }, `import-${context.tenantId}`);
         return ok({ operation: result.operation.state, tenant: result.tenant.state });
+      }
+      case "live-handle-restore-proof": {
+        const artifact = context.artifacts.get(String(operation.artifact ?? "archive"))!;
+        const tenantBefore = await context.standalone.tenantDirectory.getTenantById(context.tenantId);
+        if (tenantBefore.databaseId === undefined) throw new Error("tenant database is absent");
+        const databaseId = tenantBefore.databaseId;
+        let generationBefore: bigint | undefined;
+        let restored: Awaited<ReturnType<typeof lc.restoreArtifact>> | undefined;
+        await rt.withTenant(context.tenantId, async (db) => {
+          generationBefore = rt.handles.generation(databaseId);
+          await db.query("SELECT COUNT(*) FROM items");
+          restored = await lc.restoreArtifact({ kind: "same-owner-repair", artifactId: artifact.artifactId, tenantId: context.tenantId, actorRef: "sqlite2-tck", reason: "live handle restore proof", desiredSchemaSql: `${schemaSql}CREATE TABLE restored_extra(id INTEGER PRIMARY KEY);`, targetSchemaVersion: 2n }, `live-restore-${context.tenantId}`);
+        });
+        if (restored === undefined) throw new Error("restore did not execute");
+        const tenantAfter = await context.standalone.tenantDirectory.getTenantById(context.tenantId);
+        const observed = await rt.withTenant(context.tenantId, async (db) => ({
+          objects: (await db.query<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('items','restored_extra') ORDER BY name")).map((row) => row.name),
+          rows: (await db.query<{ v: string }>("SELECT v FROM items ORDER BY id")).map((row) => row.v),
+        }));
+        const placement = await context.standalone.ownershipStore.resolvePlacement(databaseId);
+        return ok({ converged: true, generationChanged: generationBefore !== undefined && rt.handles.generation(databaseId) !== generationBefore, objects: observed.objects, operation: restored.operation.state, placementDataReadiness: placement.dataReadiness, rows: observed.rows, tenant: tenantAfter.state } as unknown as JsonValue);
       }
       case "rows": {
         const tenantId = String(operation.tenantId ?? context.tenantId) as TenantId;
@@ -166,7 +384,14 @@ async function executeInner(operation: JsonObject, context: Context): Promise<Tc
       case "corrupt-artifact": await corruptArtifact(context, String(operation.artifact ?? "export")); return ok({ corrupted: true });
       case "erase": {
         const result = await lc.eraseTenant(context.tenantId, { actorRef: "sqlite2-tck", reason: "erase", inventory, ...(operation.scope === "data-subject" ? { scope: "data-subject", dataSubjectRef: String(operation.dataSubjectRef), subjectColumns: { items: "subject" } } : {}) }, `erase-${context.tenantId}${operation.scope === "data-subject" ? `-${String(operation.dataSubjectRef)}` : ""}`);
-        return ok({ operation: result.operation.state, tenant: result.tenant.state, erasure: result.erasure.state, propagation: { primary: result.erasure.copyPropagation.primary?.state ?? null, exportArtifact: result.erasure.copyPropagation["export-artifact"]?.state ?? null } });
+        const propagation: Record<string, unknown> = { primary: result.erasure.copyPropagation.primary?.state ?? null, exportArtifact: result.erasure.copyPropagation["export-artifact"]?.state ?? null };
+        if (operation.propagationProof === true) {
+          const objectVersion = result.erasure.copyPropagation["object-version"];
+          propagation.objectVersion = objectVersion?.state ?? null;
+          propagation.objectVersionEvidence = objectVersion?.evidenceRef?.startsWith("legal-hold:") ?? false;
+          propagation.objectVersionRetentionExceptionExpires = objectVersion?.retentionExceptionExpiresAt !== undefined;
+        }
+        return ok({ operation: result.operation.state, tenant: result.tenant.state, erasure: result.erasure.state, propagation } as unknown as JsonValue);
       }
       case "delete": {
         const result = await lc.deleteTenant(context.tenantId, "sqlite2-tck", "delete", `delete-${context.tenantId}`);
@@ -177,17 +402,56 @@ async function executeInner(operation: JsonObject, context: Context): Promise<Tc
         return ok({ operation: result.operation.state });
       }
       case "seed-query-shared": await seedQueryTenant(context); return ok({ seeded: true });
-      case "simulate-interrupted": {
-        const tenant = await context.standalone.tenantDirectory.getTenantById(context.tenantId);
-        const now = epochMillisecondsToTimestamp(Date.now());
-        await context.standalone.tenantDirectory.createLifecycleOperation({ operationId: createUuidV7(), idempotencyKey: `interrupted-${tenant.tenantKey}`, tenantKey: tenant.tenantKey, kind: "archive", state: "running", checkpoint: {}, actorRef: "sqlite2-tck", reason: "simulated crash", createdAt: now, updatedAt: now, recordVersion: 1n } as never, `interrupted-${tenant.tenantKey}`);
-        return ok({ simulated: true });
-      }
+      case "crash-recovery-probe": return await crashLifecycleProbe(operation, context);
       case "recover-interrupted": {
         const recovered = await lc.recoverInterruptedOperations();
         return ok({ count: recovered.length, states: recovered.map((item) => item.state), errorCodes: recovered.map((item) => item.errorCode ?? "") });
       }
       case "seed-query-types": await seedQueryTypes(context); return ok({ seeded: true });
+      case "seed-query-multi-shadow": await seedQueryShadow(context); return ok({ seeded: true });
+      case "multi-table-snapshot-proof": {
+        const artifactLabel = String(operation.artifact ?? "export");
+        let injected = false;
+        if (!context.artifacts.has(artifactLabel)) {
+          const tenant = await context.standalone.tenantDirectory.getTenantById(context.tenantId);
+          const backend = rt.backend as unknown as { invoke: (request: never) => Promise<unknown> };
+          const originalInvoke = backend.invoke.bind(rt.backend) as (request: never) => Promise<unknown>;
+          backend.invoke = (async (request: unknown) => {
+            const typed = request as { kind?: string; sql?: string; params?: readonly unknown[] };
+            if (!injected && typed.kind === "query" && typed.sql?.includes("sqlite_master") === true && typed.params?.[0] === "items_shadow") {
+              const paths = canonicalDatabaseFileSet(context.storageRoot, sqliteQueryDatabaseId(0), parseVirtualShardId(0));
+              const writer = new NodeSqliteAdapter().open(paths.databasePath);
+              try {
+                writer.exec("PRAGMA busy_timeout=5000");
+                writer.prepare("INSERT INTO items_shadow(id,tenant_key,v) VALUES(?,?,?)").run(...([99n, tenant.tenantKey, "late-shadow"] as never[]));
+              } finally { writer.close(); }
+              injected = true;
+            }
+            return await originalInvoke(request as never);
+          }) as typeof backend.invoke;
+          let exported;
+          try {
+            exported = await lc.exportTenant(context.tenantId, { actorRef: "sqlite2-tck", reason: "multi table snapshot proof", inventory: multiInventory }, `multi-snapshot-${context.tenantId}`);
+          } finally { backend.invoke = originalInvoke as typeof backend.invoke; }
+          context.artifacts.set(artifactLabel, exported.artifact!);
+        }
+        const artifact = context.artifacts.get(artifactLabel)!;
+        const archive = await decodeArtifactPayload(context, artifact);
+        const parsed = validateTdbtar1Archive(archive);
+        const bytes = (name: string): Uint8Array => {
+          const entry = parsed.entries.find((item) => item.name === name);
+          if (entry === undefined) throw new Error(`logical member ${name} is missing`);
+          return archive.subarray(entry.dataOffset, entry.dataOffset + entry.byteLength);
+        };
+        const manifestEntry = parsed.entries.find((entry) => entry.name === "manifest.json");
+        if (manifestEntry === undefined) throw new Error("logical export manifest is missing");
+        const manifest = JSON.parse(new TextDecoder().decode(bytes("manifest.json"))) as { tables?: Array<{ table?: unknown; member?: unknown; rowCount?: unknown; sha256?: unknown }> };
+        const shadow = new TextDecoder().decode(bytes("tables/000002.csv"));
+        const shadowRowCount = manifest.tables?.find((table) => table.table === "items_shadow")?.rowCount;
+        const rawSha = (manifest.tables ?? []).every((table) => typeof table.sha256 === "string" && createHash("sha256").update(bytes(String(table.member))).digest("hex") === table.sha256);
+        const lateExcluded = !shadow.includes("late-shadow");
+        return ok({ baseIncluded: shadow.includes("base-shadow"), injected, lateExcluded, members: (manifest.tables ?? []).length, rawMemberSha256: rawSha, rowCountNumber: typeof shadowRowCount === "number", shadowRowCount, singleSnapshot: lateExcluded } as unknown as JsonValue);
+      }
       case "artifact-byte-scan": {
         const artifact = context.artifacts.get(String(operation.artifact ?? "export"))!;
         const payload = await decodeArtifactPayload(context, artifact);
@@ -202,6 +466,20 @@ async function executeInner(operation: JsonObject, context: Context): Promise<Tc
         const tenant = await context.standalone.tenantDirectory.getTenantById(context.tenantId);
         const csv = new TextDecoder().decode(archive.subarray(member.dataOffset, member.dataOffset + member.byteLength)).replaceAll(tenant.tenantKey, "<tenant-key>").replaceAll("\r\n", "\n");
         return ok({ csv });
+      }
+      case "logical-manifest-proof": {
+        const artifact = context.artifacts.get(String(operation.artifact ?? "export"))!;
+        const archive = await decodeArtifactPayload(context, artifact);
+        const parsed = validateTdbtar1Archive(archive);
+        const manifestEntry = parsed.entries.find((entry) => entry.name === "manifest.json");
+        if (manifestEntry === undefined) throw new Error("logical export manifest is missing");
+        const manifest = JSON.parse(new TextDecoder().decode(archive.subarray(manifestEntry.dataOffset, manifestEntry.dataOffset + manifestEntry.byteLength))) as { tables?: Array<{ rowCount?: unknown; sha256?: unknown; member?: unknown }> };
+        const rowCountNumber = (manifest.tables ?? []).every((table) => typeof table.rowCount === "number" && Number.isSafeInteger(table.rowCount) && table.rowCount >= 0);
+        const rawMemberSha256 = (manifest.tables ?? []).every((table) => {
+          const member = parsed.entries.find((entry) => entry.name === table.member);
+          return member !== undefined && typeof table.sha256 === "string" && createHash("sha256").update(archive.subarray(member.dataOffset, member.dataOffset + member.byteLength)).digest("hex") === table.sha256;
+        });
+        return ok({ members: (manifest.tables ?? []).length, rawMemberSha256, rowCountNumber });
       }
       case "inspect-artifact-encryption": {
         const artifact = context.artifacts.get(String(operation.artifact ?? "export"))!;
@@ -230,6 +508,52 @@ async function executeInner(operation: JsonObject, context: Context): Promise<Tc
         const current = await context.standalone.tenantDirectory.getDownloadGrant(grant.grantId);
         return ok({ count: current.downloadCount });
       }
+      case "concurrent-staging-cleanup-proof": {
+        const transport = rt.options.artifactTransport as (NonNullable<typeof rt.options.artifactTransport> & { purgeIncompleteArtifacts?: (nowMilliseconds?: number, maxAgeMilliseconds?: number) => number }) | undefined;
+        if (transport === undefined || typeof transport.purgeIncompleteArtifacts !== "function") throw new Error("artifact transport staging cleanup is unavailable");
+        const artifactId = createUuidV7();
+        const payload = new TextEncoder().encode("concurrent staging payload");
+        const payloadSha256 = createHash("sha256").update(payload).digest("hex");
+        const header: TenantArtifactManifestHeader = {
+          formatVersion: 1, envelope: "tdba1", artifactId, purpose: "backup", artifactKind: "sqlite-database-image", engine: "sqlite", isolation: "sqlite-database",
+          tenantKey: parseTenantKey(createUuidV7()), databaseId: parseDatabaseId(`dbt-${createUuidV7().replaceAll("-", "")}`), coverage: "consistent-snapshot", payloadMediaType: "application/vnd.sqlite3",
+          compression: "none", payloadByteLength: BigInt(payload.length), payloadSha256, createdAt: epochMillisecondsToTimestamp(Date.now()),
+        };
+        const encoded = encodeTdba1Envelope(header, payload);
+        const manifest: TenantArtifactManifest = { ...header, storedByteLength: encoded.storedByteLength, storedSha256: encoded.storedSha256 };
+        let release!: () => void;
+        let started!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        const firstChunk = new Promise<void>((resolve) => { started = resolve; });
+        async function* chunks(): AsyncIterable<Uint8Array> {
+          yield encoded.bytes.subarray(0, 1);
+          started();
+          await gate;
+          yield encoded.bytes.subarray(1);
+        }
+        const publish = transport.putArtifact(manifest, chunks());
+        await firstChunk;
+        const root = (transport as unknown as { root: string }).root;
+        const stagingDirectory = path.join(root, "staging");
+        let activeName = "";
+        for (let attempt = 0; attempt < 100 && activeName === ""; attempt += 1) {
+          activeName = readdirSync(stagingDirectory).find((name) => name.startsWith(`.${artifactId}.`)) ?? "";
+          if (activeName === "") await new Promise<void>((resolve) => setTimeout(resolve, 2));
+        }
+        if (activeName === "") throw new Error("active artifact staging file was not observed");
+        const orphanName = `.${createUuidV7()}.${createUuidV7()}.tdba`;
+        const orphanPath = path.join(stagingDirectory, orphanName);
+        writeFileSync(orphanPath, new Uint8Array([1]), { mode: 0o600 });
+        const old = new Date(Date.now() - 3_600_000);
+        utimesSync(orphanPath, old, old);
+        const purged = transport.purgeIncompleteArtifacts!(Date.now(), 3_600_000);
+        const activePreserved = readdirSync(stagingDirectory).includes(activeName);
+        const orphanPurged = !readdirSync(stagingDirectory).includes(orphanName);
+        release();
+        const locator = await publish;
+        const verification = await transport.verifyArtifact(locator, manifest);
+        return ok({ activePreserved, orphanPurged, published: true, purged, valid: verification.valid });
+      }
       case "attach-legal-hold": {
         const artifact = context.artifacts.get(String(operation.artifact ?? "export"))!;
         const now = Date.now(); const expired = operation.expired === true;
@@ -257,13 +581,6 @@ async function executeInner(operation: JsonObject, context: Context): Promise<Tc
         return ok({ seeded: count });
       }
       case "purged-artifact-count": return ok({ count: await purgedArtifactCount(context) });
-      case "simulate-delete-crash": {
-        const tenant = await context.standalone.tenantDirectory.getTenantById(context.tenantId);
-        await context.standalone.tenantDirectory.compareAndSwapTenant(tenant.tenantKey, tenant.recordVersion, { kind: "state-transition", targetState: "deleting", actorRef: "sqlite2-tck", reason: "simulated delete crash" });
-        const now = epochMillisecondsToTimestamp(Date.now());
-        await context.standalone.tenantDirectory.createLifecycleOperation({ operationId: createUuidV7(), idempotencyKey: `delete-crash-${tenant.tenantKey}`, tenantKey: tenant.tenantKey, kind: "delete", state: "running", checkpoint: {}, actorRef: "sqlite2-tck", reason: "simulated delete crash", createdAt: now, updatedAt: now, recordVersion: 1n } as never, `delete-crash-${tenant.tenantKey}`);
-        return ok({ simulated: true });
-      }
       case "audit-scan": {
         for (const event of context.auditEvents) assertAuditEventPrivacy(event);
         return ok({ events: context.auditEvents.length > 0, privacyClean: true });

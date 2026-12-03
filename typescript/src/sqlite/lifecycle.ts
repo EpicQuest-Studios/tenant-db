@@ -21,6 +21,7 @@ import { SQLITE_DEFAULTS } from "./types.js";
 import { MetadataSchemaSQL } from "./connection-state.js";
 import { NodeSqliteAdapter } from "./adapter.js";
 import { readFileByteStream, writeByteStreamToFile } from "./artifact-files.js";
+import { isSqliteCrashFault } from "./crash-fault.js";
 
 export type SqliteRestoreKind = "same-owner-repair" | "restore-failover" | "archive-restore" | "export-import" | "restore-test";
 export type SqliteBackupMethod = "online-backup" | "vacuum-into";
@@ -191,7 +192,11 @@ export class SqliteLifecycleService {
     const conflicting = existing.find((item) => ["pending", "running", "blocked", "waiting-approval"].includes(item.state) && item.kind !== kind);
     if (conflicting !== undefined) throw conflict(op, `tenant has a conflicting ${conflicting.kind} operation`);
     const created = this.now();
-    return await this.options.runtime.directory.createLifecycleOperation({ operationId: createUuidV7(), idempotencyKey, tenantKey: tenant.tenantKey, kind, state: "running", priorTenantState: tenant.state, ...(targetState === undefined ? {} : { targetTenantState: targetState }), checkpoint, actorRef, reason, createdAt: created, updatedAt: created, recordVersion: 1n } as LifecycleOperationRecord, idempotencyKey);
+    const operation = await this.options.runtime.directory.createLifecycleOperation({ operationId: createUuidV7(), idempotencyKey, tenantKey: tenant.tenantKey, kind, state: "running", priorTenantState: tenant.state, ...(targetState === undefined ? {} : { targetTenantState: targetState }), checkpoint, actorRef, reason, createdAt: created, updatedAt: created, recordVersion: 1n } as LifecycleOperationRecord, idempotencyKey);
+    if (operation.state === "failed") {
+      return await this.options.runtime.directory.compareAndSwapLifecycleOperation(operation.operationId, operation.recordVersion, { kind: "state-transition", targetState: "running", patch: { checkpoint: checkpoint as unknown as JsonValue, errorCode: null, completedAt: null } as JsonObject, actorRef: "embedded-control-plane", reason: "idempotent lifecycle operation retry" });
+    }
+    return operation;
   }
   private async finishOperation(operation: LifecycleOperationRecord, state: "completed" | "failed" | "cancelled", patch: JsonObject = {}): Promise<LifecycleOperationRecord> {
     const current = await this.options.runtime.directory.getLifecycleOperation(operation.operationId);
@@ -304,6 +309,7 @@ export class SqliteLifecycleService {
         await this.audit("lifecycle.archive", "success", { actorRef: archiveOptions.actorRef, tenantKey: tenant.tenantKey, operationId: operation.operationId, artifactId: artifact.artifactId, reason: archiveOptions.reason, evidence: payload.backupEvidence });
         return { tenant, operation, artifact };
       } catch (cause) {
+        if (isSqliteCrashFault(cause)) throw cause;
         const cancelled = cause instanceof TenantDbError && cause.code === "CANCELLED";
         operation = await this.finishOperation(operation, cancelled ? "cancelled" : "failed", { errorCode: cause instanceof TenantDbError ? cause.code : "BACKUP_FAILED" });
         await this.audit("lifecycle.archive", cancelled ? "denied" : "failure", { actorRef: archiveOptions.actorRef, tenantKey: tenant.tenantKey, operationId: operation.operationId, reason: archiveOptions.reason });
@@ -342,6 +348,7 @@ export class SqliteLifecycleService {
         await this.audit("lifecycle.export", "success", { actorRef: exportOptions.actorRef, tenantKey: tenant.tenantKey, operationId: operation.operationId, artifactId: artifact.artifactId, reason: exportOptions.reason });
         return { tenant, operation, artifact };
       } catch (cause) {
+        if (isSqliteCrashFault(cause)) throw cause;
         operation = await this.finishOperation(operation, cause instanceof TenantDbError && cause.code === "CANCELLED" ? "cancelled" : "failed", { errorCode: cause instanceof TenantDbError ? cause.code : "BACKUP_FAILED" });
         await this.audit("lifecycle.export", "failure", { actorRef: exportOptions.actorRef, tenantKey: tenant.tenantKey, operationId: operation.operationId, reason: exportOptions.reason });
         throw cause;
@@ -394,8 +401,9 @@ export class SqliteLifecycleService {
             fsyncSync(fd);
           } finally { closeSync(fd) }
           const byteLength = BigInt(statSync(memberPath).size); const sha256 = hash.digest("hex");
+          if (rowCount > BigInt(Number.MAX_SAFE_INTEGER)) throw error("ARTIFACT_FORMAT_UNSUPPORTED", "sqlite.queryExport", `logical table ${table.table} row count exceeds the portable JSON integer range`);
           tableManifest.push({ table: table.table, tenantKeyColumn: table.tenantKeyColumn, exportOrder: table.exportOrder, eraseOrder: table.eraseOrder, rowCount: rowCount.toString(), byteLength: byteLength.toString(), checksumSha256: sha256, foreignKeys: table.foreignKeys, includeInArtifact: true });
-          manifestTables.push({ table: table.table, tenantKeyColumn: table.tenantKeyColumn, member, rowCount: rowCount.toString(), sha256, schemaSql });
+          manifestTables.push({ table: table.table, tenantKeyColumn: table.tenantKeyColumn, member, rowCount: Number(rowCount), sha256, schemaSql });
         }
         await this.options.runtime.backend.invoke({ kind: "transaction-control", databaseId, generation, action: "commit" }); committed = true;
       } finally { if (!committed) await this.options.runtime.backend.invoke({ kind: "transaction-control", databaseId, generation, action: "rollback" }).catch(() => undefined) }
@@ -599,6 +607,7 @@ export class SqliteLifecycleService {
       await this.audit("lifecycle.restore", "success", { actorRef: request.actorRef, tenantKey: tenant.tenantKey, operationId: operation.operationId, artifactId: artifact.artifactId, reason: request.reason, evidence: { restoreKind: request.kind } });
       return { tenant, operation, artifact };
     } catch (cause) {
+      if (isSqliteCrashFault(cause)) throw cause;
       rmSync(staging.databasePath, { force: true }); rmSync(`${staging.databasePath}-wal`, { force: true }); rmSync(`${staging.databasePath}-shm`, { force: true }); rmSync(logicalBundlePath, { force: true });
       operation = await this.finishOperation(operation, cause instanceof TenantDbError && cause.code === "CANCELLED" ? "cancelled" : "failed", { errorCode: cause instanceof TenantDbError ? cause.code : "RESTORE_FAILED" });
       await this.audit("lifecycle.restore", "failure", { actorRef: request.actorRef, tenantKey: tenant0.tenantKey, operationId: operation.operationId, artifactId: artifact.artifactId, reason: request.reason });
@@ -628,7 +637,7 @@ export class SqliteLifecycleService {
       for (const [index, table] of tables.entries()) {
         const expectedName = `tables/${String(index + 1).padStart(6, "0")}.csv`;
         const entry = parsed.entries[index + 1]!;
-        if (entry.name !== expectedName || table.member !== expectedName || typeof table.table !== "string" || typeof table.schemaSql !== "string" || typeof table.sha256 !== "string" || typeof table.rowCount !== "string") throw error("ARTIFACT_CORRUPT", op, "logical export table entries are not canonical");
+        if (entry.name !== expectedName || table.member !== expectedName || typeof table.table !== "string" || typeof table.schemaSql !== "string" || typeof table.sha256 !== "string" || typeof table.rowCount !== "number" || !Number.isSafeInteger(table.rowCount) || table.rowCount < 0) throw error("ARTIFACT_CORRUPT", op, "logical export table entries are not canonical");
         const csvBytes = entryBytes(entry);
         if (createHash("sha256").update(csvBytes).digest("hex") !== table.sha256) throw error("ARTIFACT_CORRUPT", op, `logical table ${table.table} checksum mismatch`);
         db.exec(table.schemaSql);
@@ -669,6 +678,7 @@ export class SqliteLifecycleService {
         }
         operation = await this.finishOperation(operation, "completed");
       } catch (cause) {
+        if (isSqliteCrashFault(cause)) throw cause;
         operation = await this.finishOperation(operation, cause instanceof TenantDbError && cause.code === "CANCELLED" ? "cancelled" : "failed", { errorCode: cause instanceof TenantDbError ? cause.code : "TENANT_STATE_CONFLICT" });
         throw cause;
       }
@@ -743,6 +753,9 @@ export class SqliteLifecycleService {
         evidenceHash: privacyEvidenceHash({ scope, inventoryVersion: eraseOptions.inventory?.inventoryVersion ?? null }), recordVersion: 1n,
       } as ErasureRecord;
       let erasure = await this.options.runtime.directory.putErasureRecord(tombstoneBase, `${idempotencyKey}:erasure`);
+      if (erasure.state === "failed") {
+        erasure = await this.options.runtime.directory.compareAndSwapErasure(erasure.erasureId, erasure.recordVersion, { kind: "state-transition", targetState: "deleting", patch: {}, actorRef: eraseOptions.actorRef, reason: eraseOptions.reason });
+      }
       if (!["completed", "failed", "cancelled"].includes(operation.state)) {
         const artifactsBefore = await this.listArtifactsAll({ tenantKey: tenant.tenantKey });
         const legalExceptions = new Map<string, UtcTimestamp | undefined>();
@@ -765,8 +778,11 @@ export class SqliteLifecycleService {
             if ((eraseOptions.quarantineEvidence ?? false) && existsSync(paths.databasePath)) { quarantineFileSet(this.options.runtime.options.storageRoot, tenant.databaseId, paths); quarantinedEvidence = true }
             else {
               for (const p of [paths.databasePath, paths.walPath, paths.shmPath]) rmSync(p, { force: true });
-              fsyncDirectory(paths.shardDirectory); fsyncDirectory(path.dirname(paths.shardDirectory));
-              if (existsSync(paths.shardDirectory) && readdirSync(paths.shardDirectory).length === 0) { rmSync(paths.shardDirectory, { recursive: true, force: true }); fsyncDirectory(path.dirname(paths.shardDirectory)) }
+              if (existsSync(paths.shardDirectory)) {
+                fsyncDirectory(paths.shardDirectory);
+                if (readdirSync(paths.shardDirectory).length === 0) rmSync(paths.shardDirectory, { recursive: true, force: true });
+              }
+              if (existsSync(path.dirname(paths.shardDirectory))) fsyncDirectory(path.dirname(paths.shardDirectory));
             }
           } else if (tenant.isolation === "sqlite-query") {
             await this.eraseQueryTenantRows(tenant, eraseOptions.inventory!); primaryBlocked = true;
@@ -819,6 +835,7 @@ export class SqliteLifecycleService {
           erasure = await this.options.runtime.directory.compareAndSwapErasure(erasure.erasureId, erasure.recordVersion, { kind: "terminal", targetState: finalState, patch: { copyPropagation: propagation as unknown as JsonValue, completedAt: finishedAt }, actorRef: eraseOptions.actorRef, reason: eraseOptions.reason });
           operation = await this.finishOperation(operation, "completed");
         } catch (cause) {
+          if (isSqliteCrashFault(cause)) throw cause;
           try { erasure = await this.options.runtime.directory.compareAndSwapErasure(erasure.erasureId, erasure.recordVersion, { kind: "terminal", targetState: "failed", patch: {}, actorRef: eraseOptions.actorRef, reason: eraseOptions.reason }) } catch { }
           operation = await this.finishOperation(operation, cause instanceof TenantDbError && cause.code === "CANCELLED" ? "cancelled" : "failed", { errorCode: cause instanceof TenantDbError ? cause.code : "TENANT_STATE_CONFLICT" });
           throw cause;
@@ -898,6 +915,14 @@ export class SqliteLifecycleService {
       if (!["pending", "running", "blocked", "waiting-approval"].includes(operation.state)) continue;
       try {
         if (operation.kind === "delete") recovered.push(await this.recoverDeleteOperation(operation));
+        else if (operation.kind === "erase") {
+          const tombstones = await this.listErasuresAll({ tenantKey: operation.tenantKey });
+          const interrupted = tombstones.find((item) => item.state === "deleting");
+          if (interrupted !== undefined) {
+            await this.options.runtime.directory.compareAndSwapErasure(interrupted.erasureId, interrupted.recordVersion, { kind: "terminal", targetState: "failed", patch: {}, actorRef: "embedded-control-plane", reason: "erasure crash recovery" });
+          }
+          recovered.push(await this.finishOperation(operation, "failed", { errorCode: "TENANT_STATE_CONFLICT" }));
+        }
         else if ((operation.kind === "archive" || operation.kind === "export") && typeof operation.checkpoint?.artifactId === "string") {
           const artifact = await this.options.runtime.directory.getArtifactRecord(parseUuidV7(operation.checkpoint.artifactId, "artifactId"));
           if (!["available", "published"].includes(artifact.state)) throw error("BACKUP_FAILED", "sqlite.lifecycle.recover", "published artifact is absent");
@@ -907,25 +932,51 @@ export class SqliteLifecycleService {
           }
           recovered.push(await this.finishOperation(operation, "completed", { artifactIds: [artifact.artifactId] as unknown as JsonValue }));
         }
+        else if (operation.kind === "archive" || operation.kind === "export") {
+          if (operation.kind === "archive") {
+            const tenant = await this.options.runtime.directory.getTenantByKey(operation.tenantKey);
+            if (tenant.state === "archiving") {
+              const prior = operation.priorTenantState === "suspended" || operation.priorTenantState === "archived" ? operation.priorTenantState : "active";
+              await this.options.runtime.directory.compareAndSwapTenant(tenant.tenantKey, tenant.recordVersion, { kind: "state-transition", targetState: prior, actorRef: "embedded-control-plane", reason: "archive crash compensation" });
+            }
+          }
+          recovered.push(await this.finishOperation(operation, "failed", { errorCode: "BACKUP_FAILED" }));
+        }
         else if (operation.kind === "restore" && operation.checkpoint?.publicationCommitted === true) {
           const checkpoint = operation.checkpoint;
-          const tenant = await this.options.runtime.directory.getTenantByKey(operation.tenantKey);
           const databaseId = checkpoint.databaseId as DatabaseId | undefined;
           const shardId = checkpoint.shardId as VirtualShardId | undefined;
           if (databaseId === undefined || shardId === undefined || !existsSync(canonicalDatabaseFileSet(this.options.runtime.options.storageRoot, databaseId, shardId).databasePath)) throw error("RESTORE_FAILED", "sqlite.lifecycle.recover", "published restore image is absent");
+          const canonical = canonicalDatabaseFileSet(this.options.runtime.options.storageRoot, databaseId, shardId);
+          if (checkpoint.restoreKind === "same-owner-repair" || checkpoint.restoreKind === "restore-failover") {
+            const placement = await this.options.runtime.ownership.resolvePlacement(databaseId);
+            if (placement.state === "restoring") await this.options.runtime.ownership.compareAndSwapPlacement(databaseId, placement.recordVersion, { kind: "state-transition", targetState: "active", patch: { dataReadiness: "restore-verified", storageUri: `file://${canonical.databasePath}` }, actorRef: "embedded-control-plane", reason: "restart crash recovery" });
+          }
           const targetState = operation.targetTenantState ?? "active";
           const current = await this.options.runtime.directory.getTenantByKey(operation.tenantKey);
-          await this.options.runtime.directory.compareAndSwapTenant(current.tenantKey, current.recordVersion, { kind: "state-transition", targetState, patch: { databaseId, shardId, ...(checkpoint.lifecycleGeneration === undefined ? {} : { lifecycleGeneration: String(checkpoint.lifecycleGeneration) }) }, actorRef: "embedded-control-plane", reason: "restart crash recovery" });
-          void tenant;
+          if (current.state !== targetState) await this.options.runtime.directory.compareAndSwapTenant(current.tenantKey, current.recordVersion, { kind: "state-transition", targetState, patch: { databaseId, shardId, ...(checkpoint.lifecycleGeneration === undefined ? {} : { lifecycleGeneration: String(checkpoint.lifecycleGeneration) }) }, actorRef: "embedded-control-plane", reason: "restart crash recovery" });
           recovered.push(await this.finishOperation(operation, "completed"));
+        } else if (operation.kind === "restore") {
+          const checkpoint = operation.checkpoint ?? {};
+          const current = await this.options.runtime.directory.getTenantByKey(operation.tenantKey);
+          const databaseId = (checkpoint.databaseId as DatabaseId | undefined) ?? current.databaseId;
+          if ((checkpoint.restoreKind === "same-owner-repair" || checkpoint.restoreKind === "restore-failover") && databaseId !== undefined) {
+            const placement = await this.options.runtime.ownership.resolvePlacement(databaseId).catch(() => undefined);
+            if (placement !== undefined && placement.state === "restoring") await this.options.runtime.ownership.compareAndSwapPlacement(databaseId, placement.recordVersion, { kind: "state-transition", targetState: "active", patch: { dataReadiness: "unknown" }, actorRef: "embedded-control-plane", reason: "restore crash compensation" });
+          }
+          if (current.state === "restoring") {
+            const prior = operation.priorTenantState === "suspended" || operation.priorTenantState === "archived" ? operation.priorTenantState : "active";
+            await this.options.runtime.directory.compareAndSwapTenant(current.tenantKey, current.recordVersion, { kind: "state-transition", targetState: prior, actorRef: "embedded-control-plane", reason: "restore crash compensation" });
+          }
+          recovered.push(await this.finishOperation(operation, "failed", { errorCode: "RESTORE_FAILED" }));
         } else {
-          const code = operation.kind === "restore" ? "RESTORE_FAILED" : operation.kind === "archive" || operation.kind === "export" ? "BACKUP_FAILED" : "TENANT_STATE_CONFLICT";
-          recovered.push(await this.finishOperation(operation, "failed", { errorCode: code }));
+          recovered.push(await this.finishOperation(operation, "failed", { errorCode: "TENANT_STATE_CONFLICT" }));
         }
       } catch {
-        recovered.push(await this.finishOperation(operation, "failed", { errorCode: operation.kind === "restore" ? "RESTORE_FAILED" : "TENANT_STATE_CONFLICT" }).catch(() => operation));
+        recovered.push(await this.finishOperation(operation, "failed", { errorCode: operation.kind === "restore" ? "RESTORE_FAILED" : operation.kind === "archive" || operation.kind === "export" ? "BACKUP_FAILED" : "TENANT_STATE_CONFLICT" }).catch(() => operation));
       }
     }
     return recovered;
   }
+
 }

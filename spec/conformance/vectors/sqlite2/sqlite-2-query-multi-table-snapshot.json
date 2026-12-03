@@ -1,0 +1,59 @@
+[
+  {
+    "id": "TDB-SQLITE2-QUERY-MULTI-SNAPSHOT",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-conformance",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "ms",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "seed-query-shared"
+      },
+      {
+        "op": "seed-query-multi-shadow"
+      },
+      {
+        "op": "multi-table-snapshot-proof"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "seeded": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "seeded": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "baseIncluded": true,
+            "injected": true,
+            "lateExcluded": true,
+            "members": 2,
+            "rawMemberSha256": true,
+            "rowCountNumber": true,
+            "shadowRowCount": 1,
+            "singleSnapshot": true
+          }
+        }
+      ]
+    }
+  }
+]

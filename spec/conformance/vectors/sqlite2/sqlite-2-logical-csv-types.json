@@ -31,6 +31,9 @@
         "op": "logical-csv-proof"
       },
       {
+        "op": "logical-manifest-proof"
+      },
+      {
         "op": "export-import"
       },
       {
@@ -72,6 +75,14 @@
           "status": "ok",
           "value": {
             "csv": "\"id\",\"tenant_key\",\"tnull\",\"tempty\",\"tnulltext\",\"tnum\",\"i64min\",\"i64max\",\"rfrac\",\"rint\",\"b\",\"d\"\n1,\"<tenant-key>\",NULL,\"\",\"NULL\",\"123\",-9223372036854775808,9223372036854775807,1.5,1.0,X'00ff',123\n2,\"<tenant-key>\",NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,1.25\n3,\"<tenant-key>\",NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,\"dyn\"\n"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "members": 1,
+            "rawMemberSha256": true,
+            "rowCountNumber": true
           }
         },
         {

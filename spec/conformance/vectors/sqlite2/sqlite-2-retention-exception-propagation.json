@@ -1,0 +1,159 @@
+[
+  {
+    "id": "TDB-SQLITE2-RETENTION-OBJECT-VERSION",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-conformance",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "rv",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert"
+      },
+      {
+        "op": "export"
+      },
+      {
+        "op": "attach-legal-hold"
+      },
+      {
+        "op": "erase",
+        "propagationProof": true
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "artifact": {
+              "state": "available",
+              "purpose": "export",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "attached": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "tenant": "erased",
+            "erasure": "blocked",
+            "propagation": {
+              "primary": "completed",
+              "exportArtifact": "retention-exception",
+              "objectVersion": "retention-exception",
+              "objectVersionEvidence": true,
+              "objectVersionRetentionExceptionExpires": true
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQLITE2-OBJECT-VERSION-DELETE-PROPAGATION",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-conformance",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "ovc",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert"
+      },
+      {
+        "op": "export"
+      },
+      {
+        "op": "erase",
+        "propagationProof": true
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "artifact": {
+              "state": "available",
+              "purpose": "export",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "tenant": "erased",
+            "erasure": "completed",
+            "propagation": {
+              "primary": "completed",
+              "exportArtifact": "completed",
+              "objectVersion": "completed",
+              "objectVersionEvidence": false,
+              "objectVersionRetentionExceptionExpires": false
+            }
+          }
+        }
+      ]
+    }
+  }
+]

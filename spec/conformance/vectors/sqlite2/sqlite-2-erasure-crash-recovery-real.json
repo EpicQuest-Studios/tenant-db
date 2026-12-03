@@ -1,0 +1,227 @@
+[
+  {
+    "id": "TDB-SQLITE2-CRASH-ERASURE-01",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-crash-recovery",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "ce1",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert"
+      },
+      {
+        "op": "export"
+      },
+      {
+        "op": "crash-recovery-probe",
+        "lifecycle": "erasure",
+        "window": "post-tombstone-pre-destructive"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "artifact": {
+              "state": "available",
+              "purpose": "export",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "converged": true,
+            "crashed": true,
+            "erasure": "completed",
+            "operation": "completed",
+            "recovered": 1,
+            "recoveryStates": [
+              "failed"
+            ],
+            "retried": "completed",
+            "tenant": "erased"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQLITE2-CRASH-ERASURE-02",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-crash-recovery",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "ce2",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert"
+      },
+      {
+        "op": "export"
+      },
+      {
+        "op": "crash-recovery-probe",
+        "lifecycle": "erasure",
+        "window": "post-primary-pre-artifact-propagation"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "artifact": {
+              "state": "available",
+              "purpose": "export",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "converged": true,
+            "crashed": true,
+            "erasure": "completed",
+            "operation": "completed",
+            "recovered": 1,
+            "recoveryStates": [
+              "failed"
+            ],
+            "retried": "completed",
+            "tenant": "erased"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQLITE2-CRASH-ERASURE-03",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-crash-recovery",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "ce3",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert"
+      },
+      {
+        "op": "export"
+      },
+      {
+        "op": "crash-recovery-probe",
+        "lifecycle": "erasure",
+        "window": "pre-tombstone"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "artifact": {
+              "state": "available",
+              "purpose": "export",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "converged": true,
+            "crashed": true,
+            "erasure": "completed",
+            "operation": "completed",
+            "recovered": 1,
+            "recoveryStates": [
+              "failed"
+            ],
+            "retried": "completed",
+            "tenant": "erased"
+          }
+        }
+      ]
+    }
+  }
+]

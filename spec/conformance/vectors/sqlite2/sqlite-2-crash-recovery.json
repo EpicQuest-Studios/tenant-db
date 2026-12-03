@@ -20,10 +20,12 @@
         "op": "provision"
       },
       {
-        "op": "simulate-interrupted"
+        "op": "insert"
       },
       {
-        "op": "recover-interrupted"
+        "op": "crash-recovery-probe",
+        "lifecycle": "archive",
+        "window": "pre-artifact-catalog"
       }
     ],
     "expected": {
@@ -37,19 +39,20 @@
         {
           "status": "ok",
           "value": {
-            "simulated": true
+            "inserted": true
           }
         },
         {
           "status": "ok",
           "value": {
-            "count": 1,
-            "states": [
+            "converged": true,
+            "crashed": true,
+            "recovered": 1,
+            "recoveryStates": [
               "failed"
             ],
-            "errorCodes": [
-              "BACKUP_FAILED"
-            ]
+            "retried": "completed",
+            "tenant": "archived"
           }
         }
       ]

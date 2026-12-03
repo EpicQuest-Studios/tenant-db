@@ -440,3 +440,25 @@ test("two independent standalone runtimes share registry.db without losing concu
     rmSync(storageRoot, { recursive: true, force: true });
   }
 });
+
+test("two independent runtimes sharing registry.db reject duplicate active incarnations for one tenantId", async () => {
+  const storageRoot = mkdtempSync(path.join(tmpdir(), "tenant-db-shared-registry-collision-"));
+  const first = createStandaloneSqliteRuntime({ storageRoot, instanceId: "test-instance" as InstanceId, executionMode: "direct" });
+  const second = createStandaloneSqliteRuntime({ storageRoot, instanceId: "test-instance" as InstanceId, executionMode: "direct" });
+  try {
+    const schema = "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT);";
+    const provisioned = await first.runtime.provisionTenant({ tenantId: tid("same-tenant"), actorRef: "test", reason: "shared registry collision", targetSchemaVersion: 1n, desiredSchemaSql: schema }, "shared-collision-first");
+    await assert.rejects(
+      second.runtime.provisionTenant({ tenantId: tid("same-tenant"), actorRef: "test", reason: "shared registry collision", targetSchemaVersion: 1n, desiredSchemaSql: schema }, "shared-collision-second"),
+      (error: unknown) => error instanceof TenantDbError && error.code === "REGISTRY_CONFLICT",
+    );
+    const visible = await first.tenantDirectory.listTenants({ tenantId: "same-tenant" }, { limit: 10 });
+    assert.equal(visible.items.length, 1);
+    assert.equal(visible.items[0]!.tenantKey, provisioned.tenant.tenantKey);
+    assert.equal(visible.items[0]!.state, "active");
+  } finally {
+    await first.runtime.close().catch(() => undefined);
+    await second.runtime.close().catch(() => undefined);
+    rmSync(storageRoot, { recursive: true, force: true });
+  }
+});

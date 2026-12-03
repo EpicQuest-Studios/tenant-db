@@ -1,0 +1,87 @@
+[
+  {
+    "id": "TDB-SQLITE2-LIVE-HANDLE-RESTORE",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-conformance",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "lh",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "provision"
+      },
+      {
+        "op": "insert"
+      },
+      {
+        "op": "archive"
+      },
+      {
+        "op": "force-tenant-active"
+      },
+      {
+        "op": "live-handle-restore-proof"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "inserted": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "operation": "completed",
+            "tenant": "archived",
+            "artifact": {
+              "state": "available",
+              "purpose": "archive",
+              "retentionClass": "default"
+            }
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "state": "active"
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "converged": true,
+            "generationChanged": true,
+            "objects": [
+              "items",
+              "restored_extra"
+            ],
+            "operation": "completed",
+            "placementDataReadiness": "restore-verified",
+            "rows": [
+              "mine"
+            ],
+            "tenant": "active"
+          }
+        }
+      ]
+    }
+  }
+]

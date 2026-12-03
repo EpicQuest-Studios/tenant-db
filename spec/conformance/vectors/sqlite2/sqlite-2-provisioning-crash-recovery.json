@@ -1,0 +1,230 @@
+[
+  {
+    "id": "TDB-SQLITE2-CRASH-PROVISION-01",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-crash-recovery",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "cp1",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "crash-recovery-probe",
+        "lifecycle": "provision",
+        "window": "after-tenant-catalog"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "converged": true,
+            "crashed": true,
+            "operation": "completed",
+            "placement": "active",
+            "tenant": "active"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQLITE2-CRASH-PROVISION-02",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-crash-recovery",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "cp2",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "crash-recovery-probe",
+        "lifecycle": "provision",
+        "window": "after-operation-catalog"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "converged": true,
+            "crashed": true,
+            "operation": "completed",
+            "placement": "active",
+            "tenant": "active"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQLITE2-CRASH-PROVISION-03",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-crash-recovery",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "cp3",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "crash-recovery-probe",
+        "lifecycle": "provision",
+        "window": "after-placement-catalog"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "converged": true,
+            "crashed": true,
+            "operation": "completed",
+            "placement": "active",
+            "tenant": "active"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQLITE2-CRASH-PROVISION-04",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-crash-recovery",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "cp4",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "crash-recovery-probe",
+        "lifecycle": "provision",
+        "window": "pre-publication"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "converged": true,
+            "crashed": true,
+            "operation": "completed",
+            "placement": "active",
+            "tenant": "active"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQLITE2-CRASH-PROVISION-05",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-crash-recovery",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "cp5",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "crash-recovery-probe",
+        "lifecycle": "provision",
+        "window": "post-publication-placement-active"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "converged": true,
+            "crashed": true,
+            "operation": "completed",
+            "placement": "active",
+            "tenant": "active"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-SQLITE2-CRASH-PROVISION-06",
+    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "phase": "sqlite-2",
+    "capability": "sqlite-lifecycle-crash-recovery",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "standalone-single-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {
+      "tenantId": "cp6",
+      "executionMode": "direct"
+    },
+    "operations": [
+      {
+        "op": "crash-recovery-probe",
+        "lifecycle": "provision",
+        "window": "pre-placement-catalog"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "converged": true,
+            "crashed": true,
+            "operation": "completed",
+            "placement": "active",
+            "tenant": "active"
+          }
+        }
+      ]
+    }
+  }
+]
