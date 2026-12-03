@@ -168,6 +168,9 @@ type QueryExportOptions struct {
 	KeyProvider          core.KeyProvider
 	KeyID                string
 	TempDir              string
+	LocatorURI           string
+	RetentionClass       string
+	RetainUntil          *time.Time
 }
 
 type QueryExportResult struct {
@@ -560,6 +563,13 @@ func (cp *ControlPlane) ExportQueryTenant(ctx context.Context, key core.TenantKe
 	}
 	writeResult, err := core.WriteEnvelope(ctx, dst, artifactManifest, input, core.EnvelopeWriteOptions{KeyProvider: options.KeyProvider, KeyID: options.KeyID, TempDir: tempRoot})
 	if err != nil {
+		return nil, err
+	}
+	if err := catalogArtifactPublication(ctx, cp, artifactCatalogPublication{
+		TenantKey: key, ArtifactID: writeResult.Manifest.ArtifactId, Purpose: writeResult.Manifest.Purpose,
+		LocatorURI: options.LocatorURI, Manifest: writeResult.Manifest, RetentionClass: options.RetentionClass,
+		RetainUntil: options.RetainUntil, AuditEventType: "postgres.export.copy-bundle",
+	}); err != nil {
 		return nil, err
 	}
 	return &QueryExportResult{Manifest: writeResult.Manifest, Bundle: bundle, RowCount: totalRows, ByteLength: totalBytes}, nil

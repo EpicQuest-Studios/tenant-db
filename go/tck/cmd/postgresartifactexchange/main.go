@@ -257,8 +257,17 @@ func produceSchema(ctx context.Context, opts options) error {
 			return err
 		}
 	}
+	keyProvider, err := core.NewDeterministicKeyProvider(bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		return err
+	}
+	exportOptions := postgres.SchemaExportOptions{TenantKey: tenant.TenantKey, SchemaName: tenant.SchemaName}
+	if opts.encrypted {
+		exportOptions.KeyProvider = keyProvider
+		exportOptions.KeyID = opts.keyID
+	}
 	var artifact bytes.Buffer
-	exported, err := control.ExportSchemaTenant(ctx, &artifact, postgres.SchemaExportOptions{TenantKey: tenant.TenantKey, SchemaName: tenant.SchemaName})
+	exported, err := control.ExportSchemaTenant(ctx, &artifact, exportOptions)
 	if err != nil {
 		return err
 	}
@@ -305,7 +314,11 @@ func restoreSchema(ctx context.Context, opts options) error {
 		return err
 	}
 	staging := "tdb_stage_" + hexToken
-	objects, err := cluster.ControlPlane().RestoreSchemaDumpToStaging(ctx, bytes.NewReader(artifact), staging)
+	keyProvider, err := core.NewDeterministicKeyProvider(bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		return err
+	}
+	objects, err := cluster.ControlPlane().RestoreSchemaDumpToStagingWithOptions(ctx, bytes.NewReader(artifact), postgres.SchemaRestoreOptions{StagingSchema: staging, KeyProvider: keyProvider})
 	if err != nil {
 		return err
 	}

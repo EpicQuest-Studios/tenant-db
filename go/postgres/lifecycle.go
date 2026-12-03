@@ -81,7 +81,7 @@ func lifecycleTransitionAllowed(current, target core.TenantLifecycleState) bool 
 		core.TenantProvisioning: {core.TenantActive, core.TenantRestoring, core.TenantDeleting},
 		core.TenantActive:       {core.TenantSuspended, core.TenantArchiving, core.TenantRestoring, core.TenantDeleting, core.TenantErasing},
 		core.TenantSuspended:    {core.TenantActive, core.TenantArchiving, core.TenantRestoring, core.TenantDeleting, core.TenantErasing},
-		core.TenantArchiving:    {core.TenantArchived},
+		core.TenantArchiving:    {core.TenantArchived, core.TenantActive, core.TenantSuspended},
 		core.TenantArchived:     {core.TenantArchiving, core.TenantRestoring, core.TenantDeleting, core.TenantErasing, core.TenantPurging},
 		core.TenantRestoring:    {core.TenantActive, core.TenantSuspended, core.TenantArchived},
 		core.TenantDeleting:     {core.TenantDeleted},
@@ -258,7 +258,7 @@ func (cp *ControlPlane) RecreateTenantAfterErasure(ctx context.Context, tenantID
 			return nil, err
 		}
 	}
-	return cp.transitionWithoutDrain(ctx, newKey, core.TenantActive)
+	return cp.activateProvisionedTenant(ctx, newKey, ProvisionRequest{TenantID: tenantID, Isolation: isolation})
 }
 
 // ValidateLifecycleSQLAdvisoryKeyText is diagnostic evidence that the key has

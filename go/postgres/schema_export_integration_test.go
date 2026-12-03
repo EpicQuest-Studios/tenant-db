@@ -3,7 +3,6 @@ package postgres
 import (
 	"bytes"
 	"context"
-	"errors"
 	"testing"
 
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
@@ -19,19 +18,86 @@ func TestSchemaExportArchiveAndStagingRestore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("provision schema archive tenant: %v", err)
 	}
+	quotedSchema, err := QuoteIdentifier(tenant.SchemaName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pgcryptoPreexisting bool
+	if err := cluster.admin.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname='pgcrypto')`).Scan(&pgcryptoPreexisting); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cluster.admin.pool.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public`); err != nil {
+		t.Fatalf("create extension dependency fixture: %v", err)
+	}
+	if !pgcryptoPreexisting {
+		defer func() {
+			_, _ = cluster.admin.pool.Exec(context.Background(), `DROP EXTENSION IF EXISTS pgcrypto`)
+		}()
+	}
+	for _, statement := range []string{
+		"CREATE TYPE " + quotedSchema + ".archive_mood AS ENUM('ready','sealed')",
+		"ALTER TYPE " + quotedSchema + ".archive_mood OWNER TO tenantdb_owner",
+		"CREATE SEQUENCE " + quotedSchema + ".archive_rows_seq START WITH 5 INCREMENT BY 2 MINVALUE 5 MAXVALUE 999 CACHE 3",
+		"ALTER SEQUENCE " + quotedSchema + ".archive_rows_seq OWNER TO tenantdb_owner",
+		"ALTER TABLE " + quotedSchema + ".archive_rows ADD COLUMN mood " + quotedSchema + ".archive_mood NOT NULL DEFAULT 'ready'",
+		"ALTER TABLE " + quotedSchema + ".archive_rows ADD COLUMN seqval bigint NOT NULL DEFAULT nextval('" + quotedSchema + ".archive_rows_seq'::regclass)",
+	} {
+		if _, err := cluster.admin.pool.Exec(ctx, statement); err != nil {
+			t.Fatalf("schema dependency fixture: %v", err)
+		}
+	}
+	if _, err := cluster.admin.pool.Exec(ctx, "INSERT INTO "+quotedSchema+".archive_rows(id,body) VALUES(42,'archived-row')"); err != nil {
+		t.Fatalf("insert archive row: %v", err)
+	}
+	keyProvider, err := core.NewDeterministicKeyProvider(bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
 	var artifact bytes.Buffer
-	result, err := cluster.ControlPlane().ExportSchemaTenant(ctx, &artifact, SchemaExportOptions{SchemaName: tenant.SchemaName, TenantKey: tenant.TenantKey})
+	result, err := cluster.ControlPlane().ExportSchemaTenant(ctx, &artifact, SchemaExportOptions{SchemaName: tenant.SchemaName, TenantKey: tenant.TenantKey, KeyProvider: keyProvider, KeyID: "schema-test-key", LocatorURI: "tenantdb-artifact://schema-test"})
 	if err != nil {
 		t.Fatalf("schema export: %v", err)
 	}
 	if result.ByteLength == 0 || artifact.Len() == 0 || result.Manifest.ArtifactKind != core.ArtifactKindPostgresSchemaDump {
 		t.Fatalf("bad schema export result: %+v artifact=%d", result, artifact.Len())
 	}
-	objects, err := cluster.ControlPlane().RestoreSchemaDumpToStaging(ctx, bytes.NewReader(artifact.Bytes()), "")
+	if result.Manifest.Encryption == nil || result.Manifest.Encryption.KeyId != "schema-test-key" || result.Manifest.PayloadSha256 != nil {
+		t.Fatalf("schema artifact is not encrypted as authenticated evidence: %+v", result.Manifest.Encryption)
+	}
+	var cataloged, exportAudits int
+	if err := cluster.control.pool.QueryRow(ctx, `SELECT count(*) FROM tenantdb_control.artifact_catalog WHERE artifact_id=$1`, string(result.Manifest.ArtifactId)).Scan(&cataloged); err != nil {
+		t.Fatal(err)
+	}
+	if err := cluster.control.pool.QueryRow(ctx, `SELECT count(*) FROM tenantdb_control.control_audit_event WHERE artifact_id=$1 AND event_type='postgres.export.schema'`, string(result.Manifest.ArtifactId)).Scan(&exportAudits); err != nil {
+		t.Fatal(err)
+	}
+	if cataloged != 1 || exportAudits != 1 {
+		t.Fatalf("schema export catalog/audit counts %d/%d", cataloged, exportAudits)
+	}
+	var scratchBefore, stagingBefore int
+	if err := cluster.control.pool.QueryRow(ctx, `SELECT count(*) FROM pg_database WHERE datname LIKE 'tdb_stage_db_%'`).Scan(&scratchBefore); err != nil {
+		t.Fatal(err)
+	}
+	if err := cluster.control.pool.QueryRow(ctx, `SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'tdb_stage_%'`).Scan(&stagingBefore); err != nil {
+		t.Fatal(err)
+	}
+	tampered := append([]byte(nil), artifact.Bytes()...)
+	tampered[len(tampered)-1] ^= 1
+	if _, err := cluster.ControlPlane().RestoreSchemaDumpToStagingWithOptions(ctx, bytes.NewReader(tampered), SchemaRestoreOptions{KeyProvider: keyProvider}); err == nil {
+		t.Fatal("tampered encrypted schema artifact was accepted")
+	}
+	var scratchAfterTamper, stagingAfterTamper int
+	if err := cluster.control.pool.QueryRow(ctx, `SELECT count(*) FROM pg_database WHERE datname LIKE 'tdb_stage_db_%'`).Scan(&scratchAfterTamper); err != nil {
+		t.Fatal(err)
+	}
+	if err := cluster.control.pool.QueryRow(ctx, `SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'tdb_stage_%'`).Scan(&stagingAfterTamper); err != nil {
+		t.Fatal(err)
+	}
+	if scratchAfterTamper != scratchBefore || stagingAfterTamper != stagingBefore {
+		t.Fatalf("tamper refusal leaked scratch/staging objects: scratch %d->%d staging %d->%d", scratchBefore, scratchAfterTamper, stagingBefore, stagingAfterTamper)
+	}
+	objects, err := cluster.ControlPlane().RestoreSchemaDumpToStagingWithOptions(ctx, bytes.NewReader(artifact.Bytes()), SchemaRestoreOptions{KeyProvider: keyProvider})
 	if err != nil {
-		for cur := err; cur != nil; cur = errors.Unwrap(cur) {
-			t.Logf("restore layer: %#v", cur)
-		}
 		t.Fatalf("schema staging restore: %v", err)
 	}
 	if len(objects) != 1 || objects[0] != "archive_rows" {
@@ -43,5 +109,22 @@ func TestSchemaExportArchiveAndStagingRestore(t *testing.T) {
 	}
 	if schemaEvidenceHash(staging, objects) == "" {
 		t.Fatal("empty schema evidence hash")
+	}
+	var rowCount int64
+	if err := cluster.control.pool.QueryRow(ctx, "SELECT count(*) FROM "+mustQuote(staging)+".archive_rows").Scan(&rowCount); err != nil {
+		t.Fatalf("staging row-count query: %v", err)
+	}
+	if rowCount != 1 {
+		t.Fatalf("staging row count %d, want 1", rowCount)
+	}
+	var scratchAfterRestore int
+	if err := cluster.control.pool.QueryRow(ctx, `SELECT count(*) FROM pg_database WHERE datname LIKE 'tdb_stage_db_%'`).Scan(&scratchAfterRestore); err != nil {
+		t.Fatal(err)
+	}
+	if scratchAfterRestore != scratchBefore {
+		t.Fatalf("scratch database cleanup count %d before, %d after", scratchBefore, scratchAfterRestore)
+	}
+	if _, err := cluster.migrator.pool.Exec(ctx, "DROP SCHEMA IF EXISTS "+mustQuote(staging)+" CASCADE"); err != nil {
+		t.Fatalf("cleanup staging schema: %v", err)
 	}
 }

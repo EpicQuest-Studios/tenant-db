@@ -74,7 +74,7 @@ var controlSchemaDDL = []string{
 		last_error text,
 		updated_at timestamptz NOT NULL DEFAULT now()
 	)`,
-	`ALTER TABLE tenantdb_control.tenant_schema_state ADD COLUMN IF NOT EXISTS next_retry_at timestamptz`,
+	`ALTER TABLE tenantdb_control.tenant_schema_state DROP COLUMN IF EXISTS next_retry_at`,
 	`CREATE TABLE IF NOT EXISTS tenantdb_control.schema_migration_catalog (
 		schema_unit_id text PRIMARY KEY REFERENCES tenantdb_control.tenant_schema_state(schema_unit_id) ON DELETE CASCADE,
 		desired_sql text NOT NULL,
@@ -475,6 +475,51 @@ func (cp *ControlPlane) ProvisionTenant(ctx context.Context, req ProvisionReques
 	return cp.activateProvisionedTenant(ctx, key, req)
 }
 
+// validateTenantSchemaObjectGovernance is the activation-time invariant for a
+// SCHEMA tenant namespace. It deliberately fails closed rather than treating
+// reconciliation warnings as sufficient evidence: every independently owned
+// object class in the schema must be centrally owned, extension objects must
+// remain in their reviewed shared namespace, mutable roles must not gain
+// destructive table rights, SECURITY DEFINER functions must be centrally owned
+// and non-executable by runtime/control, and default privileges must not
+// reintroduce forbidden grants for future objects.
+func validateTenantSchemaObjectGovernance(ctx context.Context, tx pgx.Tx, schemaName string) error {
+	op := "postgres.control.schema-object-governance"
+	queries := []struct {
+		finding string
+		sql     string
+	}{
+		{"tenant schema contains objects not owned by tenantdb_owner", `SELECT count(*) FROM (
+			SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind IN ('r','p','v','m','S','f') AND pg_get_userbyid(c.relowner)<>'tenantdb_owner'
+			UNION ALL SELECT p.oid FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND pg_get_userbyid(p.proowner)<>'tenantdb_owner'
+			UNION ALL SELECT t.oid FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname=$1 AND pg_get_userbyid(t.typowner)<>'tenantdb_owner'
+			UNION ALL SELECT co.oid FROM pg_collation co JOIN pg_namespace n ON n.oid=co.collnamespace WHERE n.nspname=$1 AND pg_get_userbyid(co.collowner)<>'tenantdb_owner'
+			UNION ALL SELECT op.oid FROM pg_operator op JOIN pg_namespace n ON n.oid=op.oprnamespace WHERE n.nspname=$1 AND pg_get_userbyid(op.oprowner)<>'tenantdb_owner'
+		) drift`},
+		{"tenant schema contains extension-owned objects", `SELECT count(*) FROM (
+			SELECT d.objid FROM pg_depend d JOIN pg_class c ON c.oid=d.objid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE d.deptype='e' AND n.nspname=$1
+			UNION ALL SELECT d.objid FROM pg_depend d JOIN pg_proc p ON p.oid=d.objid JOIN pg_namespace n ON n.oid=p.pronamespace WHERE d.deptype='e' AND n.nspname=$1
+			UNION ALL SELECT d.objid FROM pg_depend d JOIN pg_type t ON t.oid=d.objid JOIN pg_namespace n ON n.oid=t.typnamespace WHERE d.deptype='e' AND n.nspname=$1
+		) extension_objects`},
+		{"tenant schema contains unsupported foreign tables", `SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='f'`},
+		{"runtime/control destructive table grants detected", `SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace CROSS JOIN LATERAL aclexplode(c.relacl) acl JOIN pg_roles grantee ON grantee.oid=acl.grantee WHERE n.nspname=$1 AND c.relkind IN ('r','p') AND grantee.rolname IN ('tenantdb_runtime','tenantdb_control') AND acl.privilege_type IN ('TRUNCATE','REFERENCES','TRIGGER')`},
+		{"security-definer governance drift detected", `SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND p.prosecdef AND (pg_get_userbyid(p.proowner)<>'tenantdb_owner' OR p.proacl IS NULL OR EXISTS(SELECT 1 FROM aclexplode(p.proacl) acl JOIN pg_roles r ON r.oid=acl.grantee WHERE acl.privilege_type='EXECUTE' AND r.rolname IN ('tenantdb_runtime','tenantdb_control','public')))`},
+		{"function execute drift detected", `SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND (p.proacl IS NULL OR EXISTS(SELECT 1 FROM aclexplode(p.proacl) acl JOIN pg_roles r ON r.oid=acl.grantee WHERE acl.privilege_type='EXECUTE' AND r.rolname IN ('tenantdb_runtime','tenantdb_control')))`},
+		{"sequence ownership or destructive privilege drift detected", `SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='S' AND (pg_get_userbyid(c.relowner)<>'tenantdb_owner' OR EXISTS(SELECT 1 FROM aclexplode(c.relacl) acl JOIN pg_roles r ON r.oid=acl.grantee WHERE r.rolname IN ('tenantdb_runtime','tenantdb_control') AND acl.privilege_type NOT IN ('SELECT','USAGE')))`},
+		{"default privileges reintroduce forbidden mutable-role rights", `SELECT count(*) FROM pg_default_acl d JOIN pg_namespace n ON n.oid=d.defaclnamespace CROSS JOIN LATERAL aclexplode(d.defaclacl) acl JOIN pg_roles r ON r.oid=acl.grantee WHERE n.nspname=$1 AND r.rolname IN ('tenantdb_runtime','tenantdb_control') AND (acl.privilege_type IN ('TRUNCATE','REFERENCES','TRIGGER') OR (d.defaclobjtype='f' AND acl.privilege_type='EXECUTE'))`},
+	}
+	for _, check := range queries {
+		var count int
+		if err := tx.QueryRow(ctx, check.sql, schemaName).Scan(&count); err != nil {
+			return classifyPGError(op, err)
+		}
+		if count != 0 {
+			return core.NewError(core.ErrorCodeProvisioningBlocked, op, check.finding, false)
+		}
+	}
+	return nil
+}
+
 // activateProvisionedTenant is the validated provisioning boundary: it takes the
 // tenant lifecycle advisory lock, proves the expected schema/reconciliation and
 // ownership evidence, then performs the provisioning -> active CAS inside one
@@ -525,6 +570,9 @@ func (cp *ControlPlane) activateProvisionedTenant(ctx context.Context, key core.
 		}
 		if unsafe != 0 {
 			return nil, core.NewError(core.ErrorCodeProvisioningBlocked, op, "tenant schema ownership validation failed before activation", false)
+		}
+		if err := validateTenantSchemaObjectGovernance(ctx, tx, schemaName); err != nil {
+			return nil, err
 		}
 	}
 	if strings.TrimSpace(req.DesiredSchemaSQL) != "" {
@@ -619,14 +667,4 @@ func (cp *ControlPlane) EnsureSchemaNamespace(ctx context.Context, schemaName st
 		return core.NewError(core.ErrorCodeMigrationFailed, op, "tenant schema is not owned by tenantdb_owner", false)
 	}
 	return nil
-}
-
-func (cp *ControlPlane) transitionWithoutDrain(ctx context.Context, key core.TenantKey, target core.TenantLifecycleState) (*Tenant, error) {
-	op := "postgres.control.tenant.activate"
-	if _, err := cp.cluster.control.pool.Exec(ctx, `UPDATE tenantdb_control.tenant_lifecycle
-		SET state = $2, record_version = record_version + 1, updated_at = now()
-		WHERE tenant_key = $1::uuid`, string(key), string(target)); err != nil {
-		return nil, classifyPGError(op, err)
-	}
-	return cp.GetTenantByKey(ctx, key)
 }
