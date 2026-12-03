@@ -13,6 +13,7 @@ import (
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
 	"github.com/EpicQuest-Studios/tenant-db/go/ownership"
 	"github.com/EpicQuest-Studios/tenant-db/go/sqlite"
+	"github.com/EpicQuest-Studios/tenant-db/go/transfer"
 )
 
 // StandaloneConfig wires the `standalone-single-process` deployment profile:
@@ -26,14 +27,23 @@ type StandaloneConfig struct {
 	Manager                  sqlite.Config
 	ReplicationAdapter       core.ReplicationAdapter
 	ReplicaTechnologyVersion string
+	ArtifactTransport        core.TransferTransport
+	KeyProvider              core.KeyProvider
+	AuditSink                core.AuditSink
 }
 
 // Standalone composes the Phase 1 embedded control plane and SQLite data plane.
 type Standalone struct {
-	cfg         StandaloneConfig
-	Store       *sqlite.EmbeddedStore
-	Manager     *sqlite.Manager
-	provisionMu sync.Mutex
+	cfg                  StandaloneConfig
+	Store                *sqlite.EmbeddedStore
+	Manager              *sqlite.Manager
+	Artifacts            core.TransferTransport
+	Keys                 core.KeyProvider
+	Audit                core.AuditSink
+	provisionMu          sync.Mutex
+	lifecycleMu          sync.Mutex
+	lifecycleExecutionMu sync.Mutex
+	cancels              map[core.OperationId]context.CancelFunc
 }
 
 func OpenStandalone(ctx context.Context, cfg StandaloneConfig) (*Standalone, error) {
@@ -59,7 +69,16 @@ func OpenStandalone(ctx context.Context, cfg StandaloneConfig) (*Standalone, err
 		_ = store.Close(ctx)
 		return nil, err
 	}
-	return &Standalone{cfg: cfg, Store: store, Manager: manager}, nil
+	artifactTransport := cfg.ArtifactTransport
+	if artifactTransport == nil {
+		artifactTransport, err = transfer.NewLocalFSTransferTransport(ctx, transfer.LocalFSConfig{Root: filepath.Join(cfg.StorageRoot, "artifact-transport")})
+		if err != nil {
+			_ = manager.Close(ctx)
+			_ = store.Close(ctx)
+			return nil, err
+		}
+	}
+	return &Standalone{cfg: cfg, Store: store, Manager: manager, Artifacts: artifactTransport, Keys: cfg.KeyProvider, Audit: cfg.AuditSink, cancels: make(map[core.OperationId]context.CancelFunc)}, nil
 }
 
 func (s *Standalone) Close(ctx context.Context) error {
@@ -615,7 +634,7 @@ func (s *Standalone) OpenTenantDatabase(ctx context.Context, tenantKey core.Tena
 // DeleteTenant implements crash-recoverable operational deletion fencing for
 // Phase 1 standalone mode: tombstone first, local handle fence/verified close,
 // then one-file-set quarantine and final tombstone.
-func (s *Standalone) DeleteTenant(ctx context.Context, tenantKey core.TenantKey, reason string) (*core.TenantRecord, error) {
+func (s *Standalone) deleteTenantFileSetInternal(ctx context.Context, tenantKey core.TenantKey, reason string) (*core.TenantRecord, error) {
 	op := "controlplane.tenant.delete"
 	tenant, err := s.Store.GetTenantByKey(ctx, tenantKey)
 	if err != nil {
@@ -681,6 +700,17 @@ func (s *Standalone) DeleteTenant(ctx context.Context, tenantKey core.TenantKey,
 		}
 	}
 	return tenant, nil
+}
+
+// DeleteTenant is retained as the simple standalone deletion facade. It now
+// delegates to the durable/idempotent lifecycle operation implementation using
+// a stable per-incarnation idempotency key.
+func (s *Standalone) DeleteTenant(ctx context.Context, tenantKey core.TenantKey, reason string) (*core.TenantRecord, error) {
+	result, err := s.DeleteTenantWithOptions(ctx, tenantKey, DeleteOptions{Reason: reason}, "legacy-delete:"+string(tenantKey))
+	if err != nil {
+		return nil, err
+	}
+	return &result.Tenant, nil
 }
 
 // ReconcileTenantSchemaOptions controls one tenant schema reconciliation run.

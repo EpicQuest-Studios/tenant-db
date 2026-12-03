@@ -1884,6 +1884,12 @@ var conformanceZstdErr error
 func ensureConformanceZstdCodec() error {
 	conformanceZstdOnce.Do(func() {
 		conformanceZstdErr = core.RegisterCompressionCodec("zstd", conformanceZstdCodec{})
+		// transfer.EnsureZstdCodec installs the same byte-compatible transformer in
+		// control-plane integration tests. Codec registration is process-global, so
+		// an already-registered compatible zstd hook is success for conformance.
+		if conformanceZstdErr != nil && strings.Contains(conformanceZstdErr.Error(), "already registered") {
+			conformanceZstdErr = nil
+		}
 	})
 	return conformanceZstdErr
 }

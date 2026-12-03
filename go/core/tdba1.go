@@ -618,3 +618,33 @@ func envelopeReadDataKey(ctx context.Context, encryption *ArtifactEncryption, op
 	}
 	return options.KeyProvider.UnwrapDataKey(ctx, encryption.KeyId, wrapped)
 }
+
+// ReadEnvelopeHeader consumes and validates exactly the tdba1 magic, uint32be
+// header length, and canonical manifest header from r. Payload bytes remain
+// unread. This is a transport/catalog operation only; it does not authenticate
+// or validate the payload stream.
+func ReadEnvelopeHeader(r io.Reader) (*TenantArtifactManifest, error) {
+	if r == nil {
+		return nil, NewError(ErrorCodeArtifactFormatUnsupported, "tdba1.header", "nil artifact stream", false)
+	}
+	magic := make([]byte, len(TDBA1Magic))
+	if _, err := io.ReadFull(r, magic); err != nil {
+		return nil, WrapError(ErrorCodeArtifactCorrupt, "tdba1.header", "truncated artifact envelope magic", false, err)
+	}
+	if string(magic) != TDBA1Magic {
+		return nil, NewError(ErrorCodeArtifactFormatUnsupported, "tdba1.header", "unsupported artifact envelope magic", false)
+	}
+	var lengthBytes [4]byte
+	if _, err := io.ReadFull(r, lengthBytes[:]); err != nil {
+		return nil, WrapError(ErrorCodeArtifactCorrupt, "tdba1.header", "truncated artifact header length", false, err)
+	}
+	headerLength := binary.BigEndian.Uint32(lengthBytes[:])
+	if headerLength == 0 || headerLength > MaxTDBA1HeaderBytes {
+		return nil, NewError(ErrorCodeArtifactFormatUnsupported, "tdba1.header", "artifact header length outside accepted bounds", false)
+	}
+	header := make([]byte, int(headerLength))
+	if _, err := io.ReadFull(r, header); err != nil {
+		return nil, WrapError(ErrorCodeArtifactCorrupt, "tdba1.header", "truncated artifact canonical header", false, err)
+	}
+	return parseEnvelopeManifestHeader(header)
+}
