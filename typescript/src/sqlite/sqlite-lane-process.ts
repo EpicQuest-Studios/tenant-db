@@ -19,17 +19,22 @@ const statementCacheCap = typeof process.env.TENANT_DB_SQLITE_STATEMENT_CACHE_CA
   : 512;
 const core = new LocalSqliteBackendCore(Number.isSafeInteger(statementCacheCap) && statementCacheCap > 0 ? statementCacheCap : 512);
 
+if (typeof process.send !== "function") throw new Error("sqlite lane must be started as a child process with IPC");
+const send = process.send.bind(process);
+
 process.on("message", (envelope: LaneEnvelope) => {
   if (envelope.type === "shutdown") {
     void core.closeAll().finally(() => process.exit(0));
     return;
   }
+  if (envelope.type !== "request") return;
+  send({ type: "started", id: envelope.id });
   void (async () => {
     try {
       const value = await core.handle(envelope.request);
-      process.send!({ type: "response", id: envelope.id, ok: true, value });
+      send({ type: "response", id: envelope.id, ok: true, value });
     } catch (error) {
-      process.send!({ type: "response", id: envelope.id, ok: false, error: serializeWorkerError(error, `sqlite.worker.${envelope.request.kind}`) });
+      send({ type: "response", id: envelope.id, ok: false, error: serializeWorkerError(error, `sqlite.worker.${envelope.request.kind}`) });
     }
   })();
 });

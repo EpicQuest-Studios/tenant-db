@@ -240,11 +240,14 @@ Benchmarks must report measured results and machine/runtime configuration. Initi
 
 | Target hypothesis | Target | Measurement status initially |
 |---|---:|---|
-| Worker round-trip added latency, small transaction | p99 < 500 µs vs direct | unmeasured target |
+| Worker round-trip added latency, small transaction | p99 < 500 µs vs direct | worker-thread hypothesis only; not applied as a process-lane gate |
+| OS-process lane round-trip latency, small transaction | measured baseline, no fixed Draft 0.2.0 target | measured with machine/runtime metadata |
 | Event-loop p99 delay under declared workload | < 5 ms | unmeasured target |
 | 128 open databases memory/page-cache arithmetic | within model + measured overhead | unmeasured target |
 | Tenant provisioning p95 for simple schema | target to be set after first measurement | unmeasured |
 | 500 reopen/recovery benchmark | target to be set after first measurement | unmeasured |
+
+TypeScript `worker` execution mode is implemented with a dedicated terminable OS-process lane per open database because `node:sqlite` is synchronous and worker-thread termination cannot preempt native SQLite work. Benchmarks therefore report measured direct versus process-lane latency plus machine/runtime JSON honestly. They must not subtract independently noisy direct and lane percentiles and then fail on the legacy `<500µs` worker-thread hypothesis; that hypothesis is evidence input for future optimization, not a Phase 1 pass/fail gate.
 
 ### Exit gate
 

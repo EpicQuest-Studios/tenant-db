@@ -10,3 +10,4 @@ export * from "./tdbtar1.js";
 export * from "./ports.js";
 export * from "./tenant-api.js";
 export * from "./lifecycle-validation.js";
+export * from "./embedded-registry.js";

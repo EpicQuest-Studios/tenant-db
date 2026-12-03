@@ -275,7 +275,7 @@ test("worker forced close is wall-clock bounded while a long SQLite operation is
     const result = await provision(f.standalone);
     let operationError: unknown;
     const operation = f.standalone.runtime.withTenant(tid("acme"), async (db) => {
-      await db.query("WITH RECURSIVE cnt(x) AS (SELECT 0 UNION ALL SELECT x+1+_tenant_db_scheduling_checkpoint() FROM cnt WHERE x < 2000000000) SELECT count(*) AS c FROM cnt");
+      await db.query("WITH RECURSIVE cnt(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM cnt WHERE x < 2000000000) SELECT count(*) AS c FROM cnt");
     }).catch((error) => { operationError = error; });
     await (f.standalone.runtime.backend as unknown as { waitForOperationStart(databaseId: string): Promise<void> }).waitForOperationStart(result.databaseId);
     assert.equal(f.standalone.runtime.backend.queueMetrics().running, 1);
@@ -383,5 +383,60 @@ test("standalone embedded registry is durable across restart and uses canonical 
     }
   } finally {
     rmSync(f.storageRoot, { recursive: true, force: true });
+  }
+});
+
+test("two independent standalone runtimes share registry.db without losing concurrent tenant rows", async () => {
+  const storageRoot = mkdtempSync(path.join(tmpdir(), "tenant-db-shared-registry-test-"));
+  const first = createStandaloneSqliteRuntime({ storageRoot, instanceId: "test-instance" as InstanceId, executionMode: "direct" });
+  const second = createStandaloneSqliteRuntime({ storageRoot, instanceId: "test-instance" as InstanceId, executionMode: "direct" });
+  let provisionedA: Awaited<ReturnType<typeof first.runtime.provisionTenant>> | undefined;
+  let provisionedB: Awaited<ReturnType<typeof second.runtime.provisionTenant>> | undefined;
+  try {
+    const schema = "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT);";
+    [provisionedA, provisionedB] = await Promise.all([
+      first.runtime.provisionTenant({ tenantId: tid("tenant-a"), actorRef: "test", reason: "shared registry", targetSchemaVersion: 1n, desiredSchemaSql: schema }, "shared-provision-a"),
+      second.runtime.provisionTenant({ tenantId: tid("tenant-b"), actorRef: "test", reason: "shared registry", targetSchemaVersion: 1n, desiredSchemaSql: schema }, "shared-provision-b"),
+    ]);
+    assert.notEqual(provisionedA.databaseId, provisionedB.databaseId);
+    await first.runtime.close();
+    await second.runtime.close();
+
+    const reloaded = createStandaloneSqliteRuntime({ storageRoot, instanceId: "test-instance" as InstanceId, executionMode: "direct" });
+    try {
+      const tenantA = await reloaded.tenantDirectory.getTenantById(tid("tenant-a"));
+      const tenantB = await reloaded.tenantDirectory.getTenantById(tid("tenant-b"));
+      assert.equal(tenantA.state, "active");
+      assert.equal(tenantB.state, "active");
+      assert.equal(tenantA.databaseId, provisionedA.databaseId);
+      assert.equal(tenantB.databaseId, provisionedB.databaseId);
+      const operationA = await reloaded.tenantDirectory.getLifecycleOperation(provisionedA.operation.operationId);
+      const operationB = await reloaded.tenantDirectory.getLifecycleOperation(provisionedB.operation.operationId);
+      assert.equal(operationA.state, "completed");
+      assert.equal(operationB.state, "completed");
+      const placementA = await reloaded.ownershipStore.getPlacement(provisionedA.databaseId);
+      const placementB = await reloaded.ownershipStore.getPlacement(provisionedB.databaseId);
+      assert.equal(placementA.state, "active");
+      assert.equal(placementB.state, "active");
+    } finally {
+      await reloaded.runtime.close().catch(() => undefined);
+    }
+
+    const DatabaseSync = (await import("node:sqlite")).DatabaseSync;
+    const registry = new DatabaseSync(path.join(storageRoot, "controlplane", "registry.db"));
+    try {
+      const rows = registry.prepare("SELECT scope,idempotency_key,record_table,record_key FROM _tenant_registry_idempotency ORDER BY scope,idempotency_key,record_table").all() as { scope: string; idempotency_key: string; record_table: string; record_key: string }[];
+      const keys = new Set(rows.map((row) => `${row.scope}\0${row.idempotency_key}\0${row.record_table}`));
+      assert.equal(keys.has("provision:tenant-a\0shared-provision-a\0tenant_records"), true);
+      assert.equal(keys.has("provision:tenant-b\0shared-provision-b\0tenant_records"), true);
+      assert.equal(rows.filter((row) => row.idempotency_key === "shared-provision-a").length >= 3, true);
+      assert.equal(rows.filter((row) => row.idempotency_key === "shared-provision-b").length >= 3, true);
+    } finally {
+      registry.close();
+    }
+  } finally {
+    await first.runtime.close().catch(() => undefined);
+    await second.runtime.close().catch(() => undefined);
+    rmSync(storageRoot, { recursive: true, force: true });
   }
 });

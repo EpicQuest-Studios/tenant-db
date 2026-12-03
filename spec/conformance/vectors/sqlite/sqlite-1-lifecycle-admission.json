@@ -8,7 +8,8 @@
     "backend": "sqlite",
     "deploymentProfile": "standalone-single-process",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "sqlite-tck-tenant",
@@ -40,7 +41,8 @@
     "backend": "sqlite",
     "deploymentProfile": "standalone-single-process",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "sqlite-tck-tenant",
@@ -72,7 +74,8 @@
     "backend": "sqlite",
     "deploymentProfile": "standalone-single-process",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "sqlite-tck-tenant",
@@ -104,7 +107,8 @@
     "backend": "sqlite",
     "deploymentProfile": "standalone-single-process",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "sqlite-tck-tenant",
@@ -136,7 +140,8 @@
     "backend": "sqlite",
     "deploymentProfile": "standalone-single-process",
     "languages": [
-      "typescript"
+      "typescript",
+      "go"
     ],
     "setup": {
       "tenantId": "sqlite-tck-tenant",

@@ -192,7 +192,7 @@ async function execute(operation: JsonObject, context: Context): Promise<TckResu
         const provisioned = await ensureTckProvisioned(context);
         const backend = rt.backend as unknown as { waitForOperationStart(databaseId: string): Promise<void> };
         const longOperation = rt.withTenant(context.tenantId, async (db) => {
-          await db.query("WITH RECURSIVE cnt(x) AS (SELECT 0 UNION ALL SELECT x+1+_tenant_db_scheduling_checkpoint() FROM cnt WHERE x < 2000000000) SELECT count(*) AS c FROM cnt");
+          await db.query("WITH RECURSIVE cnt(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM cnt WHERE x < 2000000000) SELECT count(*) AS c FROM cnt");
         }).catch(() => undefined);
         await backend.waitForOperationStart(provisioned.databaseId);
         const controller = new AbortController();
@@ -239,9 +239,34 @@ async function execute(operation: JsonObject, context: Context): Promise<TckResu
         catch (error) { errorCode = error instanceof TenantDbError ? error.code : "unexpected"; }
         return ok({ errorCode, outcome: "pass" });
       }
-      case "cross-language-field-expectation":
+      case "cross-language-field-expectation": {
         await ensureTckProvisioned(context);
-        return ok({ integerRepresentation: "sqlite-int64", outcome: "pass", requiredTables: ["_tenant_db_identity", "_tenant_db_schema_state"] });
+        const inspection = await rt.withTenant(context.tenantId, async (db) => {
+          const tables = await db.query<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('_tenant_db_identity','_tenant_db_schema_state') ORDER BY name");
+          const identityColumns = await db.query<{ name: string; type: string }>("PRAGMA table_info(_tenant_db_identity)");
+          const schemaColumns = await db.query<{ name: string; type: string }>("PRAGMA table_info(_tenant_db_schema_state)");
+          const identityRow = (await db.query<Record<string, unknown>>("SELECT shard_id,lifecycle_generation,metadata_version,created_at_unix_ms FROM _tenant_db_identity WHERE singleton=1"))[0] ?? {};
+          const schemaRow = (await db.query<Record<string, unknown>>("SELECT target_schema_version,applied_schema_version,minimum_tolerated_schema_version,updated_at_unix_ms FROM _tenant_db_schema_state WHERE singleton=1"))[0] ?? {};
+          const integerColumnExpectations: readonly (readonly [readonly { name: string; type: string }[], string])[] = [
+            [identityColumns, "shard_id"], [identityColumns, "lifecycle_generation"], [identityColumns, "metadata_version"], [identityColumns, "created_at_unix_ms"],
+            [schemaColumns, "target_schema_version"], [schemaColumns, "applied_schema_version"], [schemaColumns, "minimum_tolerated_schema_version"], [schemaColumns, "updated_at_unix_ms"],
+          ];
+          const integerMetadataPresent = integerColumnExpectations.every(([columns, name]) => columns.some((column) => column.name === name && column.type.toUpperCase() === "INTEGER"));
+          const runtimeIntegerValues = [
+            identityRow.shard_id, identityRow.lifecycle_generation, identityRow.metadata_version, identityRow.created_at_unix_ms,
+            schemaRow.target_schema_version, schemaRow.applied_schema_version, schemaRow.minimum_tolerated_schema_version, schemaRow.updated_at_unix_ms,
+          ].filter((value) => value !== null && value !== undefined);
+          const integerValuesExact = runtimeIntegerValues.length === 8 && runtimeIntegerValues.every((value) => typeof value === "bigint");
+          const requiredTables = tables.map((row) => row.name);
+          const valid = integerMetadataPresent && integerValuesExact && requiredTables.length === 2;
+          return {
+            integerRepresentation: integerMetadataPresent && integerValuesExact ? "sqlite-int64" : "unexpected",
+            outcome: valid ? "pass" : "fail",
+            requiredTables,
+          };
+        });
+        return ok(inspection);
+      }
       case "schema-converges": {
         const provisioned = await provisionTck(context, null);
         const result = await rt.reconcileTenantSchema(context.tenantId, { desiredSql: tckSchemaSql, targetSchemaVersion: 1n });

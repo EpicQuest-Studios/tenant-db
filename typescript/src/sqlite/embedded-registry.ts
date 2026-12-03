@@ -2,6 +2,7 @@ import { chmodSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { canonicalJson, type JsonObject } from "../core/canonical-json.js";
+import type { EmbeddedRegistryIdempotencyEntry, EmbeddedRegistryPersistence, EmbeddedRegistryTable, EmbeddedRegistryTransaction } from "../core/embedded-registry.js";
 
 export const RegistrySchemaSQL = `CREATE TABLE IF NOT EXISTS _tenant_registry_metadata (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -44,73 +45,105 @@ CREATE TABLE IF NOT EXISTS redistribution_plans (record_key TEXT PRIMARY KEY, re
 CREATE TABLE IF NOT EXISTS shard_movement_batches (record_key TEXT PRIMARY KEY, record_json TEXT NOT NULL, record_version INTEGER NOT NULL, state TEXT NOT NULL, updated_at_unix_ms INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_shard_movement_batches_state ON shard_movement_batches(state, record_key);`;
 
-function jsonable(value: unknown): unknown {
-  if (typeof value === "bigint") return value.toString(10);
-  if (Array.isArray(value)) return value.map(jsonable);
-  if (typeof value === "object" && value !== null) {
-    return Object.fromEntries(Object.entries(value).filter(([,v])=>v!==undefined).map(([k,v])=>[k,jsonable(v)]));
+export type { EmbeddedRegistryIdempotencyEntry, EmbeddedRegistryPersistence, EmbeddedRegistryTable, EmbeddedRegistryTransaction } from "../core/embedded-registry.js";
+export type SqliteRegistryIdempotencyEntry = EmbeddedRegistryIdempotencyEntry;
+
+function recordVersion(record: JsonObject): number {
+  return Number(BigInt(String(record.recordVersion ?? "0")));
+}
+
+function recordState(record: JsonObject): string {
+  return typeof record.state === "string" ? record.state : "";
+}
+
+function encodeRecord(record: JsonObject): string {
+  return canonicalJson(record);
+}
+
+class SqliteRegistryTransaction implements EmbeddedRegistryTransaction {
+  constructor(private readonly db: DatabaseSync) {}
+
+  readRecord(table: EmbeddedRegistryTable, key: string): JsonObject | undefined {
+    const row = this.db.prepare(`SELECT record_json FROM ${table} WHERE record_key = ?`).get(key) as { record_json: string } | undefined;
+    return row === undefined ? undefined : JSON.parse(row.record_json) as JsonObject;
   }
-  return value;
+
+  listRecords(table: EmbeddedRegistryTable): JsonObject[] {
+    return this.db.prepare(`SELECT record_json FROM ${table} ORDER BY record_key`).all().map((row) => JSON.parse((row as { record_json: string }).record_json) as JsonObject);
+  }
+
+  insertRecord(table: EmbeddedRegistryTable, key: string, record: JsonObject): void {
+    this.db.prepare(`INSERT INTO ${table}(record_key,record_json,record_version,state,updated_at_unix_ms) VALUES(?,?,?,?,?)`)
+      .run(key, encodeRecord(record), recordVersion(record), recordState(record), Date.now());
+  }
+
+  updateRecordCas(table: EmbeddedRegistryTable, key: string, expectedRecordVersion: bigint, record: JsonObject): boolean {
+    const result = this.db.prepare(`UPDATE ${table} SET record_json = ?, record_version = ?, state = ?, updated_at_unix_ms = ? WHERE record_key = ? AND record_version = ?`)
+      .run(encodeRecord(record), recordVersion(record), recordState(record), Date.now(), key, expectedRecordVersion);
+    return Number(result.changes) === 1;
+  }
+
+  readIdempotency(scope: string, idempotencyKey: string): EmbeddedRegistryIdempotencyEntry | undefined {
+    const row = this.db.prepare("SELECT scope,idempotency_key,record_table,record_key,created_at_unix_ms FROM _tenant_registry_idempotency WHERE scope = ? AND idempotency_key = ?").get(scope, idempotencyKey) as { scope: string; idempotency_key: string; record_table: string; record_key: string; created_at_unix_ms: number | bigint } | undefined;
+    return row === undefined ? undefined : idempotencyRow(row);
+  }
+
+  listIdempotency(): EmbeddedRegistryIdempotencyEntry[] {
+    return this.db.prepare("SELECT scope,idempotency_key,record_table,record_key,created_at_unix_ms FROM _tenant_registry_idempotency ORDER BY scope,idempotency_key").all().map((row) => idempotencyRow(row as { scope: string; idempotency_key: string; record_table: string; record_key: string; created_at_unix_ms: number | bigint }));
+  }
+
+  insertIdempotency(entry: EmbeddedRegistryIdempotencyEntry): void {
+    this.db.prepare("INSERT INTO _tenant_registry_idempotency(scope,idempotency_key,record_table,record_key,created_at_unix_ms) VALUES(?,?,?,?,?)")
+      .run(entry.scope, entry.idempotencyKey, entry.recordTable, entry.recordKey, entry.createdAtUnixMs);
+  }
 }
 
-export interface SqliteRegistryIdempotencyEntry {
-  readonly scope: string;
-  readonly idempotencyKey: string;
-  readonly recordTable: string;
-  readonly recordKey: string;
-  readonly createdAtUnixMs: number;
+function idempotencyRow(row: { scope: string; idempotency_key: string; record_table: string; record_key: string; created_at_unix_ms: number | bigint }): EmbeddedRegistryIdempotencyEntry {
+  return { scope: row.scope, idempotencyKey: row.idempotency_key, recordTable: row.record_table, recordKey: row.record_key, createdAtUnixMs: Number(row.created_at_unix_ms) };
 }
 
-export class SqliteEmbeddedRegistryPersistence {
+export class SqliteEmbeddedRegistryPersistence implements EmbeddedRegistryPersistence {
   private readonly db: DatabaseSync;
+  private activeTransaction: SqliteRegistryTransaction | undefined;
+
   constructor(readonly registryPath: string) {
     mkdirSync(path.dirname(registryPath), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(registryPath);
-    this.db.exec("PRAGMA journal_mode = WAL"); this.db.exec("PRAGMA synchronous = FULL"); this.db.exec("PRAGMA busy_timeout = 5000");
+    this.db.exec("PRAGMA journal_mode = WAL");
+    this.db.exec("PRAGMA synchronous = FULL");
+    this.db.exec("PRAGMA busy_timeout = 5000");
     for (const statement of RegistrySchemaSQL.split(";")) if (statement.trim().length > 0) this.db.exec(statement);
     this.db.prepare("INSERT INTO _tenant_registry_metadata(singleton,registry_schema_version,created_at_unix_ms) VALUES(1,1,?) ON CONFLICT(singleton) DO NOTHING").run(Date.now());
     this.db.exec("PRAGMA user_version = 1");
     chmodSync(registryPath, 0o600);
   }
-  readTable(table: string): JsonObject[] {
-    return this.db.prepare(`SELECT record_json FROM ${table}`).all().map((row) => JSON.parse((row as {record_json:string}).record_json) as JsonObject);
-  }
-  readIdempotency(): SqliteRegistryIdempotencyEntry[] {
-    return this.db.prepare("SELECT scope,idempotency_key,record_table,record_key,created_at_unix_ms FROM _tenant_registry_idempotency ORDER BY scope,idempotency_key").all().map((row) => {
-      const value = row as {scope:string;idempotency_key:string;record_table:string;record_key:string;created_at_unix_ms:number|bigint};
-      return { scope: value.scope, idempotencyKey: value.idempotency_key, recordTable: value.record_table, recordKey: value.record_key, createdAtUnixMs: Number(value.created_at_unix_ms) };
-    });
-  }
-  replaceTable(table: string, records: readonly {key:string;record:object}[]): void {
+
+  transaction<T>(callback: (transaction: EmbeddedRegistryTransaction) => T): T {
+    if (this.activeTransaction !== undefined) return callback(this.activeTransaction);
+    const transaction = new SqliteRegistryTransaction(this.db);
+    this.activeTransaction = transaction;
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      this.db.prepare(`DELETE FROM ${table}`).run();
-      const insert = this.db.prepare(`INSERT INTO ${table}(record_key,record_json,record_version,state,updated_at_unix_ms) VALUES(?,?,?,?,?)`);
-      for (const row of records) {
-        const wire = jsonable(row.record) as Record<string,unknown>;
-        insert.run(row.key, canonicalJson(wire as JsonObject), Number(BigInt(String(wire.recordVersion ?? "0"))), String(wire.state ?? ""), Date.now());
-      }
+      const result = callback(transaction);
       this.db.exec("COMMIT");
-    } catch (error) { try { this.db.exec("ROLLBACK"); } catch {} throw error; }
+      return result;
+    } catch (error) {
+      try { this.db.exec("ROLLBACK"); } catch { /* preserve transaction failure */ }
+      throw error;
+    } finally {
+      this.activeTransaction = undefined;
+    }
   }
-  replaceAll(groups: Readonly<Record<string, readonly {key:string;record:object}[]>>, idempotency: readonly SqliteRegistryIdempotencyEntry[] = []): void {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      for (const [table, records] of Object.entries(groups)) {
-        this.db.prepare(`DELETE FROM ${table}`).run();
-        const insert = this.db.prepare(`INSERT INTO ${table}(record_key,record_json,record_version,state,updated_at_unix_ms) VALUES(?,?,?,?,?)`);
-        for (const row of records) {
-          const wire = jsonable(row.record) as Record<string,unknown>;
-          insert.run(row.key, canonicalJson(wire as JsonObject), Number(BigInt(String(wire.recordVersion ?? "0"))), String(wire.state ?? ""), Date.now());
-        }
-      }
-      this.db.prepare("DELETE FROM _tenant_registry_idempotency").run();
-      const insertIdempotency = this.db.prepare("INSERT INTO _tenant_registry_idempotency(scope,idempotency_key,record_table,record_key,created_at_unix_ms) VALUES(?,?,?,?,?)");
-      for (const row of [...idempotency].sort((left, right) => `${left.scope}\0${left.idempotencyKey}`.localeCompare(`${right.scope}\0${right.idempotencyKey}`))) {
-        insertIdempotency.run(row.scope, row.idempotencyKey, row.recordTable, row.recordKey, row.createdAtUnixMs);
-      }
-      this.db.exec("COMMIT");
-    } catch (error) { try { this.db.exec("ROLLBACK"); } catch {} throw error; }
+
+  readTable(table: EmbeddedRegistryTable): JsonObject[] {
+    return this.db.prepare(`SELECT record_json FROM ${table} ORDER BY record_key`).all().map((row) => JSON.parse((row as { record_json: string }).record_json) as JsonObject);
   }
-  close(): void { this.db.close(); }
+
+  readIdempotency(): EmbeddedRegistryIdempotencyEntry[] {
+    return new SqliteRegistryTransaction(this.db).listIdempotency();
+  }
+
+  close(): void {
+    this.db.close();
+  }
 }
