@@ -73,6 +73,32 @@ func lockTimeoutMilliseconds(deadline time.Duration) string {
 	return strconv.FormatInt(deadline.Milliseconds(), 10) + "ms"
 }
 
+func lifecycleTransitionAllowed(current, target core.TenantLifecycleState) bool {
+	if current == target {
+		return true
+	} // idempotent completion of the same operation
+	allowed := map[core.TenantLifecycleState][]core.TenantLifecycleState{
+		core.TenantProvisioning: {core.TenantActive, core.TenantRestoring, core.TenantDeleting},
+		core.TenantActive:       {core.TenantSuspended, core.TenantArchiving, core.TenantRestoring, core.TenantDeleting, core.TenantErasing},
+		core.TenantSuspended:    {core.TenantActive, core.TenantArchiving, core.TenantRestoring, core.TenantDeleting, core.TenantErasing},
+		core.TenantArchiving:    {core.TenantArchived},
+		core.TenantArchived:     {core.TenantArchiving, core.TenantRestoring, core.TenantDeleting, core.TenantErasing, core.TenantPurging},
+		core.TenantRestoring:    {core.TenantActive, core.TenantSuspended, core.TenantArchived},
+		core.TenantDeleting:     {core.TenantDeleted},
+		core.TenantDeleted:      {core.TenantRestoring, core.TenantErasing, core.TenantPurging},
+		core.TenantPurging:      {core.TenantPurged},
+		core.TenantPurged:       {core.TenantErasing, core.TenantPurging},
+		core.TenantErasing:      {core.TenantErased},
+		core.TenantErased:       {},
+	}
+	for _, next := range allowed[current] {
+		if next == target {
+			return true
+		}
+	}
+	return false
+}
+
 // TransitionTenant performs write quiescence and the atomic lifecycle CAS. The
 // exclusive transaction advisory lock waits behind every strict READ WRITE and
 // READ ONLY transaction; after lock acquisition the state transition and commit
@@ -134,6 +160,10 @@ func (cp *ControlPlane) TransitionTenant(ctx context.Context, key core.TenantKey
 				return nil, core.NewError(core.ErrorCodeTenantNotFound, op, "tenant lifecycle row does not exist", false)
 			}
 			return nil, classifyPGError(op, err)
+		}
+		if !lifecycleTransitionAllowed(core.TenantLifecycleState(currentState), target) {
+			rollback()
+			return nil, core.NewError(core.ErrorCodeLifecycleOperationConflict, op, fmt.Sprintf("tenant lifecycle transition %s -> %s is forbidden", currentState, target), false)
 		}
 		tag, err := tx.Exec(ctx, `UPDATE tenantdb_control.tenant_lifecycle
 			SET state = $3, record_version = record_version + 1, updated_at = now()

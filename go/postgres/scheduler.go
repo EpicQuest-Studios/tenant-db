@@ -16,6 +16,7 @@ type SchemaSchedulerConfig struct {
 	RetryBackoff          time.Duration
 	PermitCount           int
 	InventoryBySchemaUnit map[core.SchemaUnitId]core.TenantDataInventory
+	MaxAttempts           int
 }
 
 type SchemaScheduler struct {
@@ -41,6 +42,12 @@ func (cp *ControlPlane) NewSchemaScheduler(cfg SchemaSchedulerConfig) (*SchemaSc
 	}
 	if cfg.PermitCount < 1 || cfg.PermitCount > 8 {
 		return nil, fmt.Errorf("schema scheduler permit count must be in [1,8]")
+	}
+	if cfg.MaxAttempts == 0 {
+		cfg.MaxAttempts = 5
+	}
+	if cfg.MaxAttempts < 1 || cfg.MaxAttempts > 100 {
+		return nil, fmt.Errorf("schema scheduler max attempts must be in [1,100]")
 	}
 	return &SchemaScheduler{control: cp, cfg: cfg}, nil
 }
@@ -121,7 +128,8 @@ func (s *SchemaScheduler) claimOne(ctx context.Context) (*ClaimedSchemaUnit, err
 		}
 	}()
 	rows, err := tx.Query(ctx, `SELECT schema_unit_id FROM tenantdb_control.tenant_schema_state
-		WHERE status IN ('pending','failed-retryable')
+		WHERE status = 'pending'
+		   OR (status = 'failed-retryable' AND (claim_expires_at IS NULL OR claim_expires_at <= now()))
 		   OR (status IN ('claimed','reconciling','verifying') AND claim_expires_at IS NOT NULL AND claim_expires_at < now())
 		ORDER BY schema_unit_id LIMIT 1 FOR UPDATE SKIP LOCKED`)
 	if err != nil {
@@ -173,6 +181,17 @@ func (s *SchemaScheduler) ClaimOne(ctx context.Context) (*ClaimedSchemaUnit, err
 	return s.claimOne(ctx)
 }
 
+// RenewPermit performs the global permit lease CAS.
+func (s *SchemaScheduler) RenewPermit(ctx context.Context, permitID int, token string) (bool, error) {
+	tag, err := s.control.cluster.control.pool.Exec(ctx, `UPDATE tenantdb_control.migration_permit
+		SET lease_expires_at = now() + ($3::bigint * interval '1 millisecond'), updated_at = now()
+		WHERE permit_id = $1 AND lease_token = $2::uuid AND leased_by = $4`, permitID, token, s.cfg.LeaseDuration.Milliseconds(), s.cfg.WorkerID)
+	if err != nil {
+		return false, classifyPGError("postgres.scheduler.permit.renew", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 // RenewClaim performs the lease CAS. A false result means recovery ownership
 // has moved and the worker must stop safely.
 func (s *SchemaScheduler) RenewClaim(ctx context.Context, unit core.SchemaUnitId, token string) (bool, error) {
@@ -210,9 +229,11 @@ func (s *SchemaScheduler) finishClaim(ctx context.Context, unit core.SchemaUnitI
 			WHERE schema_unit_id=$1 AND claim_token=$5::uuid AND claimed_by=$6`, string(unit), status, appliedVersion, string(fingerprint), token, s.cfg.WorkerID)
 	} else {
 		tag, err = s.control.cluster.control.pool.Exec(ctx, `UPDATE tenantdb_control.tenant_schema_state
-			SET status=$2, claimed_by=NULL, claim_token=NULL, claim_expires_at=now()+($3::bigint*interval '1 millisecond'),
+			SET status=CASE WHEN attempts >= $7 THEN 'failed-final' ELSE $2 END,
+				claimed_by=NULL, claim_token=NULL,
+				claim_expires_at=CASE WHEN attempts >= $7 THEN NULL ELSE now()+($3::bigint*interval '1 millisecond') END,
 				lease_renewed_at=NULL, last_error=$4, updated_at=now()
-			WHERE schema_unit_id=$1 AND claim_token=$5::uuid AND claimed_by=$6`, string(unit), status, s.cfg.RetryBackoff.Milliseconds(), lastError, token, s.cfg.WorkerID)
+			WHERE schema_unit_id=$1 AND claim_token=$5::uuid AND claimed_by=$6`, string(unit), status, s.cfg.RetryBackoff.Milliseconds(), lastError, token, s.cfg.WorkerID, s.cfg.MaxAttempts)
 	}
 	if err != nil {
 		return classifyPGError("postgres.scheduler.finish", err)
@@ -243,7 +264,7 @@ func (s *SchemaScheduler) CompleteClaim(ctx context.Context, unit core.SchemaUni
 // namespace advisory lock second (inside executePostgresReconciler).
 func (s *SchemaScheduler) RunOnce(ctx context.Context) (bool, error) {
 	op := "postgres.scheduler.run"
-	if err := ValidateMigratorPooler(s.control.cluster.config.PoolerMode); err != nil {
+	if err := ValidateMigratorPooler(s.control.cluster.config.MigratorPoolerMode); err != nil {
 		return false, err
 	}
 	permitToken, permitID, err := s.acquirePermit(ctx)
@@ -259,7 +280,9 @@ func (s *SchemaScheduler) RunOnce(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	unit := core.SchemaUnitId(claimed.Row.SchemaUnitID)
-	runCtx, cancel := context.WithTimeout(ctx, s.cfg.MaximumRunTime)
+	timeoutCtx, stopTimeout := context.WithTimeout(ctx, s.cfg.MaximumRunTime)
+	defer stopTimeout()
+	runCtx, cancel := context.WithCancel(timeoutCtx)
 	defer cancel()
 	stopRenew := make(chan struct{})
 	renewLost := make(chan error, 1)
@@ -271,11 +294,21 @@ func (s *SchemaScheduler) RunOnce(ctx context.Context) (bool, error) {
 			case <-stopRenew:
 				return
 			case <-ticker.C:
-				ok, err := s.RenewClaim(runCtx, unit, claimed.Token)
-				if err != nil || !ok {
-					if err == nil {
-						err = core.NewError(core.ErrorCodeLifecycleOperationConflict, "postgres.scheduler.renew", "schema scheduler lease was lost", true)
-					}
+				s.control.cluster.observeMigrationWorkerConnections()
+				rowOK, rowErr := s.RenewClaim(runCtx, unit, claimed.Token)
+				permitOK, permitErr := s.RenewPermit(runCtx, permitID, permitToken)
+				var err error
+				if rowErr != nil {
+					err = rowErr
+				}
+				if permitErr != nil && err == nil {
+					err = permitErr
+				}
+				if err == nil && (!rowOK || !permitOK) {
+					err = core.NewError(core.ErrorCodeLifecycleOperationConflict, "postgres.scheduler.renew", "schema scheduler lease or permit was lost", true)
+				}
+				if err != nil {
+					cancel() // fence immediately; in-flight DDL observes context cancellation
 					select {
 					case renewLost <- err:
 					default:
@@ -294,11 +327,15 @@ func (s *SchemaScheduler) RunOnce(ctx context.Context) (bool, error) {
 	skipped := claimed.Row.AppliedVersion != nil && *claimed.Row.AppliedVersion >= claimed.Row.TargetVersion
 	fingerprint := desiredSQLFingerprint(desired)
 	if !skipped {
+		s.control.cluster.observeMigrationWorkerConnections()
 		result, err = executePostgresReconciler(runCtx, s.control.cluster, claimed.Row.SchemaName, desired, s.control.cluster.config.LockTimeout, s.control.cluster.config.StatementTimeout)
 		if err == nil {
 			fingerprint = result.SchemaFingerprint
-			if inventory, ok := s.cfg.InventoryBySchemaUnit[unit]; ok && claimed.Row.Scope == string(core.SchemaUnitScopePostgresQueryShared) {
-				if err = s.control.enforceQueryTableSecurity(runCtx, inventory); err == nil {
+			if claimed.Row.Scope == string(core.SchemaUnitScopePostgresQueryShared) {
+				inventory, ok := s.cfg.InventoryBySchemaUnit[unit]
+				if !ok {
+					err = core.NewError(core.ErrorCodePrivacyInventoryMissing, op, "QUERY RLS verification requires tenant data inventory before activation", false)
+				} else if err = s.control.enforceQueryTableSecurity(runCtx, inventory); err == nil {
 					_, err = s.control.VerifyRLS(runCtx, inventory)
 				}
 			}

@@ -2,15 +2,15 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
 	"github.com/jackc/pgx/v5"
+	pgquery "github.com/pganalyze/pg_query_go/v6"
 )
 
 // TenantReference selects either an internal TenantKey or an external TenantId
@@ -104,6 +104,13 @@ func admitStrict(ctx context.Context, tx pgx.Tx, key core.TenantKey, isolation c
 		if schemaName == nil || ValidateSchemaName(*schemaName) != nil {
 			return nil, core.NewError(core.ErrorCodeTenantStateConflict, op, "postgres-schema lifecycle row lacks a valid tenant schema name", false)
 		}
+		expectedSchema, schemaErr := SchemaNameForTenantKey(key)
+		if schemaErr != nil {
+			return nil, schemaErr
+		}
+		if *schemaName != expectedSchema {
+			return nil, core.NewError(core.ErrorCodeTenantStateConflict, op, "postgres-schema lifecycle schema name is not bound to the tenant key", false)
+		}
 		quoted, err := QuoteIdentifier(*schemaName)
 		if err != nil {
 			return nil, err
@@ -146,6 +153,8 @@ type Tx struct {
 	admission   *tenantAdmission
 	active      bool
 	savepointID int
+	allowUnsafe bool
+	contextErr  error
 }
 
 // CurrentSearchPath exposes the transaction-local setting for conformance and
@@ -191,150 +200,226 @@ func (tx *Tx) validateActive() error {
 
 var errForbiddenTenantSQL = errors.New("SQL statement is outside the tenant-safe scoped profile")
 
-// validateTenantSQL rejects multiple statements and session/catalog mutation
-// classes while permitting tenant DML/selects. This is not the isolation
-// boundary — PostgreSQL RLS and least-privilege roles are — but it closes the
-// API surface needed for controlled reset proofs.
-func validateTenantSQL(query string) error {
-	tokens, trailing, err := sqlLexicalTokens(query)
+// validateTenantSQL parses SQL with the real PostgreSQL grammar and admits
+// only one tenant data statement in the closed strong-isolation profile. This
+// is deliberately not a handwritten lexer: comments, quoted strings,
+// dollar-quoted bodies, and ambiguous spellings are tokenized and parsed by
+// PostgreSQL itself before the node shape is inspected.
+func validateTenantSQL(query string, allowUnsafe bool) error {
+	if allowUnsafe {
+		if strings.TrimSpace(query) == "" {
+			return fmt.Errorf("SQL text must not be empty")
+		}
+		return nil
+	}
+	text, err := pgquery.ParseToJSON(query)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: PostgreSQL parse failed: %v", errForbiddenTenantSQL, err)
 	}
-	if trailing {
-		return fmt.Errorf("%w: multiple SQL statements are forbidden", errForbiddenTenantSQL)
+	var root struct {
+		Statements []struct {
+			Statement map[string]any `json:"stmt"`
+		} `json:"stmts"`
 	}
-	if len(tokens) == 0 {
-		return fmt.Errorf("SQL text must not be empty")
+	if err := json.Unmarshal([]byte(text), &root); err != nil {
+		return fmt.Errorf("%w: PostgreSQL parse tree is malformed", errForbiddenTenantSQL)
 	}
-	forbidden := map[string]bool{
-		"alter": true, "analyze": true, "call": true, "close": true, "cluster": true, "copy": true,
-		"create": true, "deallocate": true, "declare": true, "discard": true, "do": true, "drop": true,
-		"fetch": true, "grant": true, "listen": true, "notify": true, "prepare": true, "refresh": true,
-		"reset": true, "revoke": true, "security": true, "set": true, "truncate": true, "unlisten": true,
-		"vacuum": true, "pg_advisory_lock": true, "pg_advisory_unlock": true, "pg_advisory_xact_lock": true,
-		"set role": true, "set session": true,
+	if len(root.Statements) != 1 {
+		return fmt.Errorf("%w: exactly one SQL statement is required", errForbiddenTenantSQL)
 	}
-	for _, token := range tokens {
-		if forbidden[token] {
-			return fmt.Errorf("%w: %s", errForbiddenTenantSQL, token)
+	stmt := unwrapPgNode(root.Statements[0].Statement)
+	if len(stmt) != 1 {
+		return fmt.Errorf("%w: malformed statement node", errForbiddenTenantSQL)
+	}
+	kind := ""
+	for key := range stmt {
+		kind = key
+	}
+	switch kind {
+	case "SelectStmt", "InsertStmt", "UpdateStmt", "DeleteStmt":
+	default:
+		return fmt.Errorf("%w: %s statements are forbidden", errForbiddenTenantSQL, kind)
+	}
+	if selectStmt, ok := stmt[kind].(map[string]any); ok && kind == "SelectStmt" {
+		if _, exists := selectStmt["intoClause"]; exists {
+			return fmt.Errorf("%w: SELECT INTO is forbidden", errForbiddenTenantSQL)
+		}
+	}
+	return inspectTenantSQLNode(stmt)
+}
+
+func unwrapPgNode(node map[string]any) map[string]any {
+	if node == nil {
+		return nil
+	}
+	if inner, ok := node["Node"].(map[string]any); ok {
+		return inner
+	}
+	return node
+}
+
+var forbiddenTenantFunctions = map[string]bool{
+	"set_config":       true,
+	"pg_advisory_lock": true, "pg_advisory_lock_shared": true, "pg_advisory_unlock": true,
+	"pg_advisory_unlock_all": true, "pg_advisory_unlock_shared": true, "pg_advisory_xact_lock": true,
+	"pg_advisory_xact_lock_shared": true, "pg_try_advisory_lock": true, "pg_try_advisory_lock_shared": true,
+	"pg_try_advisory_xact_lock": true, "pg_try_advisory_xact_lock_shared": true,
+	"pg_cancel_backend": true, "pg_terminate_backend": true, "pg_reload_conf": true, "pg_rotate_logfile": true,
+	"pg_read_file": true, "pg_read_binary_file": true, "pg_stat_file": true, "pg_ls_dir": true,
+	"pg_ls_logdir": true, "pg_ls_waldir": true, "pg_ls_archive_statusdir": true, "pg_ls_tmpdir": true,
+	"lo_import": true, "lo_export": true, "lo_unlink": true, "pg_sleep": true,
+	"pg_notify": true, "pg_create_restore_point": true, "pg_switch_wal": true, "pg_backup_start": true,
+	"pg_backup_stop": true, "pg_promote": true, "pg_log_backend_memory_contexts": true,
+}
+
+// reviewedTenantFunctions are ordinary built-in scalar/aggregate functions that
+// cannot mutate session state, server files, roles, transactions, or process
+// state. Unqualified names are safe because pg_catalog precedes application
+// schemas in every tenant search path; explicitly schema-qualified calls outside
+// pg_catalog remain unaudited and are rejected.
+var reviewedTenantFunctions = map[string]bool{
+	"abs": true, "acos": true, "acosd": true, "age": true, "array_agg": true, "array_append": true,
+	"array_cat": true, "array_length": true, "array_lower": true, "array_ndims": true, "array_position": true,
+	"array_positions": true, "array_prepend": true, "array_remove": true, "array_replace": true,
+	"array_to_string": true, "array_upper": true, "ascii": true, "asin": true, "asind": true, "atan": true,
+	"atan2": true, "atan2d": true, "atand": true, "avg": true, "bit_and": true, "bit_count": true,
+	"bit_length": true, "bit_or": true, "bool_and": true, "bool_or": true, "boolxor_agg": true, "btrim": true,
+	"cardinality": true, "cbrt": true, "ceil": true, "ceiling": true, "char_length": true, "character_length": true,
+	"chr": true, "clock_timestamp": true, "coalesce": true, "concat": true, "concat_ws": true, "corr": true,
+	"cos": true, "cosd": true, "cot": true, "cotd": true, "count": true, "covar_pop": true, "covar_samp": true,
+	"current_database": true, "current_query": true, "current_schema": true, "current_schemas": true,
+	"current_setting": true, "current_user": true, "date_bin": true, "date_part": true, "date_trunc": true,
+	"degrees": true, "div": true, "encode": true, "decode": true, "every": true, "exp": true, "extract": true,
+	"factorial": true, "floor": true, "format": true, "gcd": true, "gen_random_uuid": true, "greatest": true,
+	"grouping": true, "initcap": true, "json_agg": true, "json_array_length": true, "json_build_array": true,
+	"json_build_object": true, "json_extract_path": true, "json_extract_path_text": true, "json_object": true,
+	"json_object_agg": true, "json_strip_nulls": true, "json_typeof": true, "jsonb_agg": true,
+	"jsonb_array_length": true, "jsonb_build_array": true, "jsonb_build_object": true, "jsonb_extract_path": true,
+	"jsonb_extract_path_text": true, "jsonb_object": true, "jsonb_object_agg": true, "jsonb_path_exists": true,
+	"jsonb_path_match": true, "jsonb_path_query": true, "jsonb_path_query_array": true, "jsonb_path_query_first": true,
+	"jsonb_strip_nulls": true, "jsonb_typeof": true, "lcm": true, "least": true, "left": true, "length": true,
+	"ln": true, "localtime": true, "localtimestamp": true, "log": true, "log10": true, "lower": true, "lpad": true,
+	"ltrim": true, "max": true, "md5": true, "min": true, "mod": true, "now": true, "nullif": true,
+	"octet_length": true, "overlay": true, "parse_ident": true, "pg_typeof": true, "pi": true, "position": true,
+	"power": true, "quote_ident": true, "quote_literal": true, "quote_nullable": true, "radians": true,
+	"random": true, "regexp_replace": true, "repeat": true, "replace": true, "reverse": true, "right": true,
+	"round": true, "row_number": true, "rpad": true, "rtrim": true, "session_user": true, "sha1": true,
+	"sha224": true, "sha256": true, "sha384": true, "sha512": true, "sign": true, "sin": true, "sind": true,
+	"split_part": true, "sqrt": true, "statement_timestamp": true, "stddev": true, "stddev_pop": true,
+	"stddev_samp": true, "string_agg": true, "string_to_array": true, "strpos": true, "substr": true,
+	"substring": true, "sum": true, "tan": true, "tand": true, "timeofday": true, "timezone": true,
+	"to_ascii": true, "to_char": true, "to_date": true, "to_hex": true, "to_json": true, "to_jsonb": true,
+	"to_number": true, "to_regclass": true, "to_timestamp": true, "transaction_timestamp": true, "translate": true,
+	"trim": true, "trunc": true, "unistr": true, "upper": true, "uuid_extract_timestamp": true,
+	"uuid_extract_version": true, "var_pop": true, "var_samp": true, "variance": true, "version": true,
+	"width_bucket": true, "xmlagg": true,
+}
+
+func inspectTenantSQLNode(value any) error {
+	switch typed := value.(type) {
+	case map[string]any:
+		node := unwrapPgNode(typed)
+		if call, ok := node["FuncCall"].(map[string]any); ok {
+			parts := make([]string, 0, 2)
+			if names, ok := call["funcname"].([]any); ok {
+				for _, item := range names {
+					part := ""
+					switch v := unwrapPgNodeValue(item).(type) {
+					case map[string]any:
+						if stringNode, ok := v["String"].(map[string]any); ok {
+							part, _ = stringNode["sval"].(string)
+						}
+					}
+					parts = append(parts, strings.ToLower(part))
+				}
+			}
+			name := ""
+			if len(parts) != 0 {
+				name = parts[len(parts)-1]
+			}
+			if name == "" || forbiddenTenantFunctions[name] || !reviewedTenantFunctions[name] {
+				return fmt.Errorf("%w: unaudited or forbidden function call %q", errForbiddenTenantSQL, name)
+			}
+			if len(parts) > 1 {
+				for _, qualifier := range parts[:len(parts)-1] {
+					if qualifier != "pg_catalog" {
+						return fmt.Errorf("%w: function calls outside pg_catalog are unaudited", errForbiddenTenantSQL)
+					}
+				}
+			}
+		}
+		if expr, ok := node["A_Expr"].(map[string]any); ok {
+			if names, ok := expr["name"].([]any); ok {
+				for _, item := range names {
+					if object, ok := unwrapPgNodeValue(item).(map[string]any); ok {
+						if stringNode, ok := object["String"].(map[string]any); ok {
+							if sval, _ := stringNode["sval"].(string); strings.Contains(sval, ".") {
+								return fmt.Errorf("%w: schema-qualified operators are unaudited", errForbiddenTenantSQL)
+							}
+						}
+					}
+				}
+			}
+		}
+		for key, child := range node {
+			if key == "A_Const" || key == "String" || key == "Integer" || key == "Float" || key == "Boolean" || key == "BitString" || key == "Null" {
+				continue
+			}
+			if err := inspectTenantSQLNode(child); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, child := range typed {
+			if err := inspectTenantSQLNode(child); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
-func sqlLexicalTokens(input string) ([]string, bool, error) {
-	tokens := []string{}
-	semanticTrailingSemicolon := false
-	var current strings.Builder
-	flush := func() {
-		if current.Len() != 0 {
-			tokens = append(tokens, strings.ToLower(current.String()))
-			current.Reset()
-		}
+func unwrapPgNodeValue(value any) any {
+	object, ok := value.(map[string]any)
+	if !ok {
+		return value
 	}
-	for i := 0; i < len(input); {
-		c := input[i]
-		if c == '-' && i+1 < len(input) && input[i+1] == '-' {
-			flush()
-			for i < len(input) && input[i] != '\n' {
-				i++
-			}
-			continue
-		}
-		if c == '/' && i+1 < len(input) && input[i+1] == '*' {
-			flush()
-			end := strings.Index(input[i+2:], "*/")
-			if end < 0 {
-				return nil, false, fmt.Errorf("unterminated SQL block comment")
-			}
-			i += 2 + end + 2
-			continue
-		}
-		if c == '\'' {
-			flush()
-			i++
-			for i < len(input) {
-				if input[i] == '\'' {
-					if i+1 < len(input) && input[i+1] == '\'' {
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				i++
-			}
-			if i > len(input) {
-				return nil, false, fmt.Errorf("unterminated SQL string")
-			}
-			continue
-		}
-		if c == '"' {
-			flush()
-			i++
-			for i < len(input) {
-				if input[i] == '"' {
-					if i+1 < len(input) && input[i+1] == '"' {
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				i++
-			}
-			continue
-		}
-		if c == '$' {
-			// Dollar-quoted payloads are string content, including application JSON
-			// literals that may themselves contain semicolons or keywords.
-			endTag := 1
-			for i+endTag < len(input) {
-				r, _ := utf8.DecodeRuneInString(input[i+endTag:])
-				if r == '$' {
-					break
-				}
-				if !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_') {
-					break
-				}
-				endTag += len(string(r))
-			}
-			if i+endTag < len(input) && input[i+endTag] == '$' {
-				tag := input[i : i+endTag+1]
-				end := strings.Index(input[i+endTag+1:], tag)
-				if end < 0 {
-					return nil, false, fmt.Errorf("unterminated SQL dollar-quoted string")
-				}
-				flush()
-				i = i + endTag + 1 + end + len(tag)
-				continue
-			}
-		}
-		if c == ';' {
-			flush()
-			if strings.TrimSpace(input[i+1:]) != "" {
-				semanticTrailingSemicolon = true
-			}
-			i++
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(input[i:])
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '.' {
-			current.WriteRune(unicode.ToLower(r))
-		} else {
-			flush()
-		}
-		i += size
+	if inner, ok := object["Node"]; ok {
+		return inner
 	}
-	flush()
-	for index, token := range tokens {
-		if strings.Contains(token, ".") {
-			parts := strings.Split(token, ".")
-			tokens = append(tokens, parts...)
-			tokens[index] = parts[0]
-		}
+	return value
+}
+
+func (tx *Tx) verifyTenantContext(ctx context.Context) error {
+	if tx == nil || tx.admission == nil {
+		return core.NewError(core.ErrorCodeTenantContextMissing, "postgres.tx.context", "tenant admission context is missing", false)
 	}
-	return tokens, semanticTrailingSemicolon, nil
+	var actual string
+	if err := tx.tx.QueryRow(ctx, "SELECT current_setting('tenantdb.tenant_key', true)").Scan(&actual); err != nil {
+		return classifyPGError("postgres.tx.context", err)
+	}
+	if actual != string(tx.admission.tenantKey) {
+		tx.contextErr = core.NewError(core.ErrorCodeTenantUnauthorized, "postgres.tx.context", "tenant context GUC drifted inside the pinned transaction", false)
+		return tx.contextErr
+	}
+	return nil
+}
+
+func (tx *Tx) validateExecutable(ctx context.Context) error {
+	if err := tx.validateActive(); err != nil {
+		return err
+	}
+	if tx.contextErr != nil {
+		return tx.contextErr
+	}
+	return tx.verifyTenantContext(ctx)
+}
+
+func (tx *Tx) finishTenantStatement(ctx context.Context) error {
+	if err := tx.verifyTenantContext(ctx); err != nil {
+		return err
+	}
+	return nil
 }
 
 // Exec executes tenant-scoped SQL inside the pinned transaction. Bind values
@@ -342,15 +427,18 @@ func sqlLexicalTokens(input string) ([]string, bool, error) {
 // tenant-safe profile so controlled connection release remains meaningful.
 func (tx *Tx) Exec(ctx context.Context, query string, args ...any) (CommandTag, error) {
 	op := "postgres.tx.exec"
-	if err := tx.validateActive(); err != nil {
+	if err := tx.validateExecutable(ctx); err != nil {
 		return CommandTag{}, err
 	}
-	if err := validateTenantSQL(query); err != nil {
+	if err := validateTenantSQL(query, tx.allowUnsafe); err != nil {
 		return CommandTag{}, err
 	}
 	tag, err := tx.tx.Exec(ctx, query, args...)
 	if err != nil {
 		return CommandTag{}, classifyPGError(op, err)
+	}
+	if err := tx.finishTenantStatement(ctx); err != nil {
+		return CommandTag{}, err
 	}
 	return CommandTag{Tag: tag.String(), RowsAffected: tag.RowsAffected()}, nil
 }
@@ -359,13 +447,13 @@ func (tx *Tx) Exec(ctx context.Context, query string, args ...any) (CommandTag, 
 // are closed before this method returns.
 func (tx *Tx) Query(ctx context.Context, query string, args []any, fn func(*Rows) error) error {
 	op := "postgres.tx.query"
-	if err := tx.validateActive(); err != nil {
+	if err := tx.validateExecutable(ctx); err != nil {
 		return err
 	}
 	if fn == nil {
 		return fmt.Errorf("rows callback must not be nil")
 	}
-	if err := validateTenantSQL(query); err != nil {
+	if err := validateTenantSQL(query, tx.allowUnsafe); err != nil {
 		return err
 	}
 	raw, err := tx.tx.Query(ctx, query, args...)
@@ -377,22 +465,25 @@ func (tx *Tx) Query(ctx context.Context, query string, args []any, fn func(*Rows
 	if err := raw.Err(); err != nil && callbackErr == nil {
 		callbackErr = classifyPGError(op, err)
 	}
+	if err := tx.finishTenantStatement(ctx); err != nil && callbackErr == nil {
+		callbackErr = err
+	}
 	return callbackErr
 }
 
 // QueryRow is a convenience helper for materialized single-row reads.
 func (tx *Tx) QueryRow(ctx context.Context, query string, args []any, dest ...any) error {
 	op := "postgres.tx.query-row"
-	if err := tx.validateActive(); err != nil {
+	if err := tx.validateExecutable(ctx); err != nil {
 		return err
 	}
-	if err := validateTenantSQL(query); err != nil {
+	if err := validateTenantSQL(query, tx.allowUnsafe); err != nil {
 		return err
 	}
 	if err := tx.tx.QueryRow(ctx, query, args...).Scan(dest...); err != nil {
 		return classifyPGError(op, err)
 	}
-	return nil
+	return tx.finishTenantStatement(ctx)
 }
 
 func callTenantTxCallback(fn func() error) (err error, panicValue any) {
@@ -420,7 +511,7 @@ func (tx *Tx) Transaction(ctx context.Context, fn func(*Tx) error) error {
 	if _, err := tx.tx.Exec(ctx, "SAVEPOINT "+name); err != nil {
 		return classifyPGError(op, err)
 	}
-	nested := &Tx{tx: tx.tx, admission: tx.admission, active: true, savepointID: tx.savepointID}
+	nested := &Tx{tx: tx.tx, admission: tx.admission, active: true, savepointID: tx.savepointID, allowUnsafe: tx.allowUnsafe}
 	callbackErr, panicValue := callTenantTxCallback(func() error { return fn(nested) })
 	nested.active = false
 	tx.savepointID = nested.savepointID
@@ -488,7 +579,12 @@ func (r *Runtime) Transaction(ctx context.Context, ref TenantReference, options 
 		_ = rawTx.Rollback(context.Background())
 		return err
 	}
-	tx := &Tx{tx: rawTx, admission: admission, active: true}
+	tx := &Tx{tx: rawTx, admission: admission, active: true, allowUnsafe: r.cluster.config.RawSQL}
+	if err := tx.verifyTenantContext(txCtx); err != nil {
+		r.cluster.runtime.metrics.TenantContextFailures.Add(1)
+		_ = rawTx.Rollback(context.Background())
+		return err
+	}
 	callbackErr, panicValue := callTenantTxCallback(func() error { return fn(tx) })
 	tx.active = false
 	if panicValue != nil {
@@ -500,6 +596,15 @@ func (r *Runtime) Transaction(ctx context.Context, ref TenantReference, options 
 		return errors.Join(callbackErr, classifyPGError(op, rbErr))
 	}
 	if err := core.ContextError(op, txCtx.Err()); err != nil {
+		_ = rawTx.Rollback(context.Background())
+		return err
+	}
+	if tx.contextErr != nil {
+		_ = rawTx.Rollback(context.Background())
+		return tx.contextErr
+	}
+	if err := tx.verifyTenantContext(txCtx); err != nil {
+		r.cluster.runtime.metrics.TenantContextFailures.Add(1)
 		_ = rawTx.Rollback(context.Background())
 		return err
 	}

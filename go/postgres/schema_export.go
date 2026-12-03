@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/url"
@@ -46,6 +45,42 @@ func pgCommandEnvironment(rawURL string) ([]string, error) {
 	return env, nil
 }
 
+func pgConnectionParts(rawURL string) (env []string, host, port, user, database string, err error) {
+	u, parseErr := url.Parse(rawURL)
+	if parseErr != nil {
+		err = parseErr
+		return
+	}
+	env = os.Environ()
+	if u.User != nil {
+		if pw, ok := u.User.Password(); ok {
+			env = append(env, "PGPASSWORD="+pw)
+		}
+	}
+	host, port, database = u.Hostname(), u.Port(), strings.TrimPrefix(u.Path, "/")
+	if u.User != nil {
+		user = u.User.Username()
+	}
+	if host == "" || port == "" || user == "" || database == "" {
+		err = fmt.Errorf("PostgreSQL URL requires host, port, user, and database")
+	}
+	return
+}
+
+func validatePostgreSQL18Tool(ctx context.Context, toolPath, toolName string) (string, error) {
+	cmd := exec.CommandContext(ctx, toolPath, "--version")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("%s --version failed: %w", toolName, err)
+	}
+	version := strings.TrimSpace(string(out))
+	m := regexp.MustCompile(`^` + regexp.QuoteMeta(toolName) + ` \(PostgreSQL\) ([0-9]+)\.`).FindStringSubmatch(version)
+	if len(m) != 2 || m[1] != "18" {
+		return "", fmt.Errorf("%s major version is not PostgreSQL 18: %s", toolName, version)
+	}
+	return version, nil
+}
+
 // ExportSchemaTenant runs the pinned PostgreSQL 18 pg_dump adapter for exactly
 // one validated tenant schema and packages the custom-format dump plus a shared
 // dependency manifest in tdbtar1/tdba1. The dump is operational archive evidence,
@@ -77,17 +112,53 @@ func (cp *ControlPlane) ExportSchemaTenant(ctx context.Context, dst io.Writer, o
 	if options.TempDir == "" {
 		options.TempDir = os.TempDir()
 	}
+	expectedSchema, schemaErr := SchemaNameForTenantKey(options.TenantKey)
+	if schemaErr != nil {
+		return nil, schemaErr
+	}
+	if options.SchemaName != expectedSchema {
+		return nil, core.NewError(core.ErrorCodeTenantStateConflict, op, "schema export schema is not bound to the authenticated tenant key", false)
+	}
+	lockKey, lockErr := LifecycleAdvisoryLockKey(options.TenantKey)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	// Hold the lifecycle shared lock for the duration of pg_dump so lifecycle
+	// quiescence cannot race publication of the archive evidence.
+	lockConn, err := cp.cluster.control.pool.Acquire(ctx)
+	if err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	defer lockConn.Release()
+	if _, err := lockConn.Exec(ctx, `SELECT pg_advisory_lock_shared($1)`, lockKey); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	defer func() {
+		_, _ = lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock_shared($1)`, lockKey)
+	}()
+	var lifecycleState core.TenantLifecycleState
+	if err := lockConn.QueryRow(ctx, `SELECT state FROM tenantdb_control.tenant_lifecycle WHERE tenant_key=$1::uuid`, string(options.TenantKey)).Scan(&lifecycleState); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	if lifecycleState == core.TenantErasing || lifecycleState == core.TenantErased || lifecycleState == core.TenantDeleting || lifecycleState == core.TenantDeleted {
+		return nil, lifecycleStateError(op, lifecycleState)
+	}
+	pgDumpVersion, err := validatePostgreSQL18Tool(ctx, options.PgDumpPath, "pg_dump")
+	if err != nil {
+		return nil, err
+	}
 	work, err := os.MkdirTemp(options.TempDir, "tenantdb-pg-schema-export-*")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(work)
 	dumpPath := filepath.Join(work, "schema.dump")
-	env, err := pgCommandEnvironment(cp.cluster.config.ControlURL)
+	env, host, port, user, database, err := pgConnectionParts(cp.cluster.config.ControlURL)
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, options.PgDumpPath, "--format=custom", "--schema="+options.SchemaName, "--file="+dumpPath, "--dbname="+cp.cluster.config.ControlURL)
+	args := []string{"--format=custom", "--schema=" + options.SchemaName, "--file=" + dumpPath, "-h", host, "-p", port, "-U", user, "-d", database}
+	cmd := exec.CommandContext(ctx, options.PgDumpPath, args...)
 	cmd.Env = env
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -96,16 +167,24 @@ func (cp *ControlPlane) ExportSchemaTenant(ctx context.Context, dst io.Writer, o
 	}
 	deps := []string{}
 	rows, err := cp.cluster.control.pool.Query(ctx, `SELECT DISTINCT 'extension:'||e.extname FROM pg_extension e WHERE e.extname <> 'plpgsql' UNION ALL SELECT 'type:'||n.nspname||'.'||t.typname FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname='public' ORDER BY 1`)
-	if err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var s string
-			if rows.Scan(&s) == nil {
-				deps = append(deps, s)
-			}
-		}
+	if err != nil {
+		return nil, classifyPGError(op, err)
 	}
-	depBytes, _ := json.Marshal(map[string]any{"schema": options.SchemaName, "dependencies": deps, "pgDumpVersion": "18", "generatedAt": time.Now().UTC().Truncate(time.Millisecond)})
+	defer rows.Close()
+	for rows.Next() {
+		var dep string
+		if err := rows.Scan(&dep); err != nil {
+			return nil, classifyPGError(op, err)
+		}
+		deps = append(deps, dep)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	depBytes, err := core.MarshalCanonical(map[string]any{"schema": options.SchemaName, "dependencies": deps, "pgDumpVersion": pgDumpVersion, "quiescence": "lifecycle-shared-lock", "generatedAt": time.Now().UTC().Truncate(time.Millisecond)})
+	if err != nil {
+		return nil, err
+	}
 	dumpInfo, err := os.Stat(dumpPath)
 	if err != nil {
 		return nil, err
@@ -117,7 +196,7 @@ func (cp *ControlPlane) ExportSchemaTenant(ctx context.Context, dst io.Writer, o
 	defer dump.Close()
 	members := []core.TDBTAR1InputMember{{Name: "schema.dump", Size: dumpInfo.Size(), Reader: dump}, {Name: "shared-dependencies.json", Size: int64(len(depBytes)), Reader: bytes.NewReader(depBytes)}}
 	tarPath := filepath.Join(work, "payload.tar")
-	tarFile, err := os.Create(tarPath)
+	tarFile, err := os.OpenFile(tarPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -141,8 +220,6 @@ func (cp *ControlPlane) ExportSchemaTenant(ctx context.Context, dst io.Writer, o
 	return &SchemaExportResult{Manifest: wr.Manifest, SharedDependencies: deps, ByteLength: dumpInfo.Size()}, nil
 }
 
-var schemaTokenPattern = regexp.MustCompile(`\bt_[0-9a-f]{32}\b`)
-
 // RestoreSchemaDumpToStaging converts the immutable custom-format dump to SQL
 // with pg_restore, rewrites only the validated schema identifier token to a new
 // staging schema, applies it under a controlled path, and validates object presence.
@@ -151,8 +228,8 @@ func (cp *ControlPlane) RestoreSchemaDumpToStaging(ctx context.Context, src io.R
 	if err := cp.cluster.validateOpen(op); err != nil {
 		return nil, err
 	}
-	if err := ValidateSchemaName(stagingSchema); err != nil {
-		return nil, err
+	if !regexp.MustCompile(`^tdb_stage_[0-9a-f]{16,32}$`).MatchString(stagingSchema) {
+		return nil, fmt.Errorf("staging schema must be a unique non-tenant tdb_stage_<hex> identifier")
 	}
 	work, err := os.MkdirTemp("", "tenantdb-pg-schema-restore-*")
 	if err != nil {
@@ -160,17 +237,27 @@ func (cp *ControlPlane) RestoreSchemaDumpToStaging(ctx context.Context, src io.R
 	}
 	defer os.RemoveAll(work)
 	tarPath := filepath.Join(work, "payload.tar")
-	out, err := os.Create(tarPath)
+	out, err := os.OpenFile(tarPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	_, readErr := core.ReadEnvelope(ctx, src, out, core.EnvelopeReadOptions{})
+	readResult, readErr := core.ReadEnvelope(ctx, src, out, core.EnvelopeReadOptions{})
 	closeErr := out.Close()
 	if readErr != nil {
 		return nil, readErr
 	}
 	if closeErr != nil {
 		return nil, closeErr
+	}
+	if readResult.Manifest.ArtifactKind != core.ArtifactKindPostgresSchemaDump || readResult.Manifest.Engine != core.EnginePostgres || readResult.Manifest.Isolation != core.IsolationPostgresSchema || readResult.Manifest.TenantKey == nil || readResult.Manifest.SchemaName == nil || ValidateSchemaName(*readResult.Manifest.SchemaName) != nil {
+		return nil, core.NewError(core.ErrorCodeArtifactFormatUnsupported, op, "artifact is not an authenticated tenant schema dump", false)
+	}
+	var tombstones int
+	if err := cp.cluster.control.pool.QueryRow(ctx, `SELECT count(*) FROM tenantdb_control.privacy_tombstone WHERE tenant_key=$1::uuid AND suppression_required_until > now()`, string(*readResult.Manifest.TenantKey)).Scan(&tombstones); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	if tombstones != 0 {
+		return nil, core.NewError(core.ErrorCodeRestoreAfterErasure, op, "schema restore of an erased tenant incarnation is forbidden", false)
 	}
 	files, err := extractTDBTAR1ToDisk(ctx, tarPath, work)
 	if err != nil {
@@ -188,25 +275,31 @@ func (cp *ControlPlane) RestoreSchemaDumpToStaging(ctx context.Context, src io.R
 		return nil, core.NewError(core.ErrorCodeRestoreFailed, op, "pg_restore SQL conversion failed", false)
 	}
 	text := sqlText.String()
-	var original string
-	if m := schemaTokenPattern.FindString(text); m != "" {
-		original = m
-	} else {
-		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, op, "schema dump does not contain a tenant schema token", false)
+	original := *readResult.Manifest.SchemaName
+	if !strings.Contains(text, original) {
+		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, op, "schema dump does not contain its authenticated tenant schema token", false)
 	}
-	text = strings.ReplaceAll(text, original, stagingSchema)
-	u, err := url.Parse(cp.cluster.config.ControlURL)
+	boundary := regexp.MustCompile(`(^|[^A-Za-z0-9_])` + regexp.QuoteMeta(original) + `([^A-Za-z0-9_]|$)`)
+	text = boundary.ReplaceAllString(text, `${1}`+stagingSchema+`${2}`)
+	if strings.Contains(text, original+".") || strings.Contains(text, "search_path = "+original) || strings.Contains(text, "CREATE SCHEMA "+original) {
+		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, op, "schema token rewrite left original schema references", false)
+	}
+	env, host, port, user, database, err := pgConnectionParts(cp.cluster.config.MigratorURL)
 	if err != nil {
 		return nil, err
 	}
-	env := os.Environ()
-	if password, ok := u.User.Password(); ok {
-		env = append(env, "PGPASSWORD="+password)
-	}
-	args := []string{"-X", "-q", "-v", "ON_ERROR_STOP=1", "-h", u.Hostname(), "-p", u.Port(), "-U", u.User.Username(), "-d", strings.TrimPrefix(u.Path, "/")}
+	args := []string{"-X", "-q", "-v", "ON_ERROR_STOP=1", "-h", host, "-p", port, "-U", user, "-d", database}
 	cmd = exec.CommandContext(ctx, "psql", args...)
 	cmd.Env = env
-	cmd.Stdin = strings.NewReader("SET search_path = pg_catalog, " + mustQuote(stagingSchema) + ";\n" + text)
+	stagingComplete := false
+	defer func() {
+		if !stagingComplete {
+			ctx2, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _ = cp.cluster.control.pool.Exec(ctx2, "DROP SCHEMA IF EXISTS "+mustQuote(stagingSchema)+" CASCADE")
+		}
+	}()
+	cmd.Stdin = strings.NewReader("SET ROLE tenantdb_owner;\nSET search_path = pg_catalog, " + mustQuote(stagingSchema) + ";\n" + text)
 	stderr.Reset()
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -220,11 +313,26 @@ func (cp *ControlPlane) RestoreSchemaDumpToStaging(ctx context.Context, src io.R
 	objects := []string{}
 	for rows.Next() {
 		var s string
-		if rows.Scan(&s) == nil {
-			objects = append(objects, s)
+		if err := rows.Scan(&s); err != nil {
+			return nil, classifyPGError(op, err)
 		}
+		objects = append(objects, s)
 	}
-	return objects, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Activation evidence requires more than table names: reject unexpected
+	// foreign schemas, unsafe ownership, and privilege-bearing objects in the
+	// staged namespace before callers may promote it.
+	var drift int
+	if err := cp.cluster.control.pool.QueryRow(ctx, `SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND pg_get_userbyid(c.relowner) <> 'tenantdb_owner'`, stagingSchema).Scan(&drift); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	if drift != 0 {
+		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, op, "staged schema contains objects not owned by tenantdb_owner", false)
+	}
+	stagingComplete = true
+	return objects, nil
 }
 
 func SchemaDumpSHA256(path string) (string, error) {

@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
+	"github.com/jackc/pgx/v5"
 )
 
 type ErasureOptions struct {
@@ -18,6 +20,7 @@ type ErasureOptions struct {
 	Inventory                core.TenantDataInventory
 	SuppressionRequiredUntil time.Time
 	DrainDeadline            time.Duration
+	OperationID              string
 }
 
 type ErasureResult struct {
@@ -47,12 +50,34 @@ func erasureCopyPropagation(until time.Time) core.JSONObject {
 	if err != nil {
 		expires = "9999-12-31T23:59:59.999Z"
 	}
-	return core.JSONObject{
-		"primary":         map[string]any{"state": string(core.CopyPropagationCompleted)},
-		"backup-artifact": map[string]any{"state": string(core.CopyPropagationRetentionException), "evidenceRef": "backup-retention-policy", "retentionExceptionExpiresAt": expires},
-		"control-plane":   map[string]any{"state": string(core.CopyPropagationCompleted)},
-		"log-trace":       map[string]any{"state": string(core.CopyPropagationCompleted)},
+	pending := func() map[string]any {
+		return map[string]any{"state": string(core.CopyPropagationPending), "evidenceRef": "external-copy-propagation-required"}
 	}
+	return core.JSONObject{
+		"primary":              map[string]any{"state": string(core.CopyPropagationCompleted), "evidenceRef": "postgres-online-erasure"},
+		"quarantine":           pending(),
+		"transfer-artifact":    pending(),
+		"backup-artifact":      map[string]any{"state": string(core.CopyPropagationRetentionException), "evidenceRef": "backup-retention-policy", "retentionExceptionExpiresAt": expires},
+		"archive-artifact":     pending(),
+		"export-artifact":      pending(),
+		"download-cache":       pending(),
+		"replica":              pending(),
+		"object-version":       pending(),
+		"control-plane":        map[string]any{"state": string(core.CopyPropagationCompleted), "evidenceRef": "postgres-privacy-tombstone"},
+		"control-plane-backup": pending(),
+		"log-trace":            map[string]any{"state": string(core.CopyPropagationNotApplicable), "evidenceRef": "privacy-minimized-postgres-audit"},
+		"delivered-copy":       pending(),
+	}
+}
+
+func durableErasureID(existing string) (string, error) {
+	if existing != "" {
+		if err := core.ValidateUUIDv7(existing); err != nil {
+			return "", fmt.Errorf("operationId must be a UUIDv7: %w", err)
+		}
+		return existing, nil
+	}
+	return core.NewUUIDv7()
 }
 
 // AssertRestoreNotSuppressed fails closed when a live tenant-erasure tombstone
@@ -95,11 +120,10 @@ func (cp *ControlPlane) EraseTenant(ctx context.Context, options ErasureOptions)
 	if options.SuppressionRequiredUntil.IsZero() {
 		options.SuppressionRequiredUntil = time.Now().UTC().Add(30 * 24 * time.Hour)
 	}
-	erasureUUID, err := core.NewUUIDv7()
+	erasureID, err := durableErasureID(options.OperationID)
 	if err != nil {
 		return nil, err
 	}
-	erasureID := erasureUUID
 	if _, err := cp.TransitionTenant(ctx, options.TenantKey, core.TenantErasing, LifecycleTransitionOptions{DrainDeadline: options.DrainDeadline, CancelRunaway: true, TerminateRunaway: true}); err != nil {
 		return nil, err
 	}
@@ -110,13 +134,19 @@ func (cp *ControlPlane) EraseTenant(ctx context.Context, options ErasureOptions)
 			return nil, err
 		}
 		logical := schema + "." + table
-		var done int
-		if err := cp.cluster.control.pool.QueryRow(ctx, `SELECT count(*) FROM tenantdb_control.erasure_checkpoint WHERE erasure_id=$1::uuid AND table_name=$2 AND scope='tenant' AND state='completed'`, erasureID, logical).Scan(&done); err != nil {
-			return nil, classifyPGError(op, err)
-		}
-		if done != 0 {
+		var checkpointTenant string
+		var checkpointRows int64
+		err = cp.cluster.control.pool.QueryRow(ctx, `SELECT tenant_key::text, rows_affected FROM tenantdb_control.erasure_checkpoint WHERE erasure_id=$1::uuid AND table_name=$2 AND scope='tenant' AND state='completed'`, erasureID, logical).Scan(&checkpointTenant, &checkpointRows)
+		if err == nil {
+			if checkpointTenant != string(options.TenantKey) {
+				return nil, core.NewError(core.ErrorCodeTenantUnauthorized, op, "durable erasure operation belongs to a different tenant", false)
+			}
+			result.RowsDeleted += checkpointRows
 			result.TablesCompleted = append(result.TablesCompleted, logical)
 			continue
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, classifyPGError(op, err)
 		}
 		q, err := QuoteQualifiedIdentifier(schema, table)
 		if err != nil {
@@ -198,6 +228,7 @@ type DataSubjectErasureOptions struct {
 	Inventory                core.TenantDataInventory
 	Rules                    []DataSubjectErasureRule
 	SuppressionRequiredUntil time.Time
+	OperationID              string
 }
 
 // EraseDataSubject is the tenant-db primitive behind application-owned subject
@@ -214,11 +245,10 @@ func (cp *ControlPlane) EraseDataSubject(ctx context.Context, options DataSubjec
 	if options.SuppressionRequiredUntil.IsZero() {
 		options.SuppressionRequiredUntil = time.Now().UTC().Add(30 * 24 * time.Hour)
 	}
-	erasureUUID, err := core.NewUUIDv7()
+	erasureID, err := durableErasureID(options.OperationID)
 	if err != nil {
 		return nil, err
 	}
-	erasureID := erasureUUID
 	result := &ErasureResult{ErasureID: erasureID}
 	for _, rule := range options.Rules {
 		var inv *core.TenantDataInventoryTable
@@ -238,10 +268,63 @@ func (cp *ControlPlane) EraseDataSubject(ctx context.Context, options DataSubjec
 		q, _ := QuoteQualifiedIdentifier(schema, table)
 		tenantCol := mustQuote(inv.TenantKeyColumn)
 		subjectCol := mustQuote(rule.SubjectColumn)
-		tag, err := cp.cluster.control.pool.Exec(ctx, "DELETE FROM "+q+" WHERE "+tenantCol+"=$1::uuid AND "+subjectCol+"=$2", string(options.TenantKey), options.DataSubjectRef)
+		logical := schema + "." + table + "." + rule.SubjectColumn
+		var checkpointRows int64
+		var checkpointTenant string
+		err = cp.cluster.control.pool.QueryRow(ctx, `SELECT tenant_key::text, rows_affected FROM tenantdb_control.erasure_checkpoint WHERE erasure_id=$1::uuid AND table_name=$2 AND scope='data-subject' AND state='completed'`, erasureID, logical).Scan(&checkpointTenant, &checkpointRows)
+		if err == nil {
+			if checkpointTenant != string(options.TenantKey) {
+				return nil, core.NewError(core.ErrorCodeTenantUnauthorized, op, "durable erasure operation belongs to a different tenant", false)
+			}
+			result.RowsDeleted += checkpointRows
+			result.TablesCompleted = append(result.TablesCompleted, schema+"."+table)
+			continue
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, classifyPGError(op, err)
+		}
+		tx, err := cp.cluster.control.pool.Begin(ctx)
 		if err != nil {
 			return nil, classifyPGError(op, err)
 		}
+		committed := false
+		defer func() {
+			if !committed {
+				_ = tx.Rollback(context.Background())
+			}
+		}()
+		lockKey, lockErr := LifecycleAdvisoryLockKey(options.TenantKey)
+		if lockErr != nil {
+			return nil, lockErr
+		}
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, lockKey); err != nil {
+			return nil, classifyPGError(op, err)
+		}
+		var lifecycleState core.TenantLifecycleState
+		if err := tx.QueryRow(ctx, `SELECT state FROM tenantdb_control.tenant_lifecycle WHERE tenant_key=$1::uuid`, string(options.TenantKey)).Scan(&lifecycleState); err != nil {
+			return nil, classifyPGError(op, err)
+		}
+		if lifecycleState != core.TenantActive && lifecycleState != core.TenantSuspended {
+			return nil, lifecycleStateError(op, lifecycleState)
+		}
+		tag, err := tx.Exec(ctx, "DELETE FROM "+q+" WHERE "+tenantCol+"=$1::uuid AND "+subjectCol+"=$2", string(options.TenantKey), options.DataSubjectRef)
+		if err != nil {
+			return nil, classifyPGError(op, err)
+		}
+		var residual int64
+		if err := tx.QueryRow(ctx, "SELECT count(*) FROM "+q+" WHERE "+tenantCol+"=$1::uuid AND "+subjectCol+"=$2", string(options.TenantKey), options.DataSubjectRef).Scan(&residual); err != nil {
+			return nil, classifyPGError(op, err)
+		}
+		if residual != 0 {
+			return nil, core.NewError(core.ErrorCodeRestoreFailed, op, "post-erasure residual subject row validation failed", false)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO tenantdb_control.erasure_checkpoint(erasure_id,tenant_key,table_name,scope,state,rows_affected) VALUES($1::uuid,$2::uuid,$3,'data-subject','completed',$4) ON CONFLICT(erasure_id,table_name,scope) DO NOTHING`, erasureID, string(options.TenantKey), logical, tag.RowsAffected()); err != nil {
+			return nil, classifyPGError(op, err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, classifyPGError(op, err)
+		}
+		committed = true
 		result.RowsDeleted += tag.RowsAffected()
 		result.TablesCompleted = append(result.TablesCompleted, schema+"."+table)
 	}
@@ -253,7 +336,7 @@ func (cp *ControlPlane) EraseDataSubject(ctx context.Context, options DataSubjec
 	hash := hex.EncodeToString(sum[:])
 	result.EvidenceHash = hash
 	now := time.Now().UTC().Truncate(time.Millisecond)
-	if _, err := cp.cluster.control.pool.Exec(ctx, `INSERT INTO tenantdb_control.privacy_tombstone(erasure_id,tenant_key,data_subject_ref_hash,scope,suppression_required_until,evidence_hash,completed_at,record_version) VALUES($1::uuid,$2::uuid,$3,'data-subject',$4,$5,$6,1)`, erasureID, string(options.TenantKey), subjectHash, options.SuppressionRequiredUntil, hash, now); err != nil {
+	if _, err := cp.cluster.control.pool.Exec(ctx, `INSERT INTO tenantdb_control.privacy_tombstone(erasure_id,tenant_key,data_subject_ref_hash,scope,suppression_required_until,evidence_hash,completed_at,record_version) VALUES($1::uuid,$2::uuid,$3,'data-subject',$4,$5,$6,1) ON CONFLICT(erasure_id) DO NOTHING`, erasureID, string(options.TenantKey), subjectHash, options.SuppressionRequiredUntil, hash, now); err != nil {
 		return nil, classifyPGError(op, err)
 	}
 	result.Receipt = core.ErasureReceipt{ErasureId: core.ErasureId(erasureID), TenantKey: &options.TenantKey, Scope: core.ErasureScopeDataSubject, State: core.ErasureCompleted, CopyPropagation: erasureCopyPropagation(options.SuppressionRequiredUntil), EvidenceHash: hash, SuppressionRequiredUntil: options.SuppressionRequiredUntil, BestEffortPhysical: true, CompletedAt: now}

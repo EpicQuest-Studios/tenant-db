@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"sync/atomic"
 
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
@@ -12,12 +13,13 @@ import (
 // engine. Raw pools are intentionally unexported; public operations are scoped
 // tenant/control APIs rather than driver handles.
 type Cluster struct {
-	config   Config
-	runtime  *rolePool
-	control  *rolePool
-	migrator *rolePool
-	admin    *rolePool
-	closed   atomic.Bool
+	config                  Config
+	runtime                 *rolePool
+	control                 *rolePool
+	migrator                *rolePool
+	admin                   *rolePool
+	closed                  atomic.Bool
+	migrationWorkerMeasured atomic.Int64
 }
 
 // OpenCluster validates configuration, opens role-separated pools, validates
@@ -27,7 +29,7 @@ func OpenCluster(ctx context.Context, config Config) (*Cluster, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-	if err := ValidateMigratorPooler(config.PoolerMode); err != nil {
+	if err := ValidateMigratorPooler(config.MigratorPoolerMode); err != nil {
 		return nil, err
 	}
 	cluster := &Cluster{config: config}
@@ -72,12 +74,13 @@ func OpenCluster(ctx context.Context, config Config) (*Cluster, error) {
 		if err := cluster.runtime.pool.QueryRow(ctx, "SHOW superuser_reserved_connections").Scan(&reservedText); err != nil {
 			return closeOnError(classifyPGError("postgres.startup.budget", err))
 		}
-		var maxConnections, reserved int
-		if _, err := fmtSscanInt(maxConnectionsText, &maxConnections); err != nil {
-			return closeOnError(err)
+		maxConnections, err := strconv.Atoi(maxConnectionsText)
+		if err != nil {
+			return closeOnError(fmt.Errorf("max_connections is not a strict integer: %w", err))
 		}
-		if _, err := fmtSscanInt(reservedText, &reserved); err != nil {
-			return closeOnError(err)
+		reserved, err := strconv.Atoi(reservedText)
+		if err != nil {
+			return closeOnError(fmt.Errorf("superuser_reserved_connections is not a strict integer: %w", err))
 		}
 		if err := config.Budget.ValidateAgainstServer(maxConnections, reserved); err != nil {
 			return closeOnError(err)
@@ -86,9 +89,17 @@ func OpenCluster(ctx context.Context, config Config) (*Cluster, error) {
 	return cluster, nil
 }
 
-func fmtSscanInt(text string, out *int) (int, error) {
-	n, err := fmt.Sscanf(text, "%d", out)
-	return n, err
+func (c *Cluster) observeMigrationWorkerConnections() {
+	if c == nil || c.control == nil || c.migrator == nil {
+		return
+	}
+	n := int64(c.control.pool.Stat().AcquiredConns() + c.migrator.pool.Stat().AcquiredConns())
+	for {
+		old := c.migrationWorkerMeasured.Load()
+		if n <= old || c.migrationWorkerMeasured.CompareAndSwap(old, n) {
+			return
+		}
+	}
 }
 
 // Close is idempotent and closes all role-separated pools. PostgreSQL server

@@ -27,7 +27,7 @@ func TestSchemaExportArchiveAndStagingRestore(t *testing.T) {
 	if result.ByteLength == 0 || artifact.Len() == 0 || result.Manifest.ArtifactKind != core.ArtifactKindPostgresSchemaDump {
 		t.Fatalf("bad schema export result: %+v artifact=%d", result, artifact.Len())
 	}
-	staging := "t_ffffffffffffffffffffffffffffffff"
+	staging := "tdb_stage_0123456789abcdef"
 	_, _ = cluster.admin.pool.Exec(ctx, "DROP SCHEMA IF EXISTS "+mustQuote(staging)+" CASCADE")
 	objects, err := cluster.ControlPlane().RestoreSchemaDumpToStaging(ctx, bytes.NewReader(artifact.Bytes()), staging)
 	if err != nil {

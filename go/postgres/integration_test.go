@@ -27,9 +27,9 @@ func TestMain(m *testing.M) {
 		os.Exit(m.Run())
 	}
 	parsedURL, parseErr := url.Parse(rawURL)
-	if parseErr != nil || parsedURL.Port() != "55433" {
-		// Individual tests contain the authoritative validation failure. Never
-		// open even a lock connection to a non-isolated PostgreSQL endpoint.
+	if parseErr != nil || !isLoopbackPostgresHost(parsedURL.Hostname()) {
+		// Integration tests are destructive. They may use any explicitly supplied
+		// loopback endpoint, but never a remote/non-loopback database.
 		os.Exit(m.Run())
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -65,10 +65,14 @@ func testPGURL(t *testing.T) string {
 		t.Skip("TENANTDB_PG_URL is not set")
 	}
 	u, err := url.Parse(value)
-	if err != nil || u.Port() != "55433" {
-		t.Fatalf("TENANTDB_PG_URL must be the isolated PostgreSQL 18 container on port 55433: %q", value)
+	if err != nil || !isLoopbackPostgresHost(u.Hostname()) {
+		t.Fatalf("TENANTDB_PG_URL must be an isolated loopback PostgreSQL 18 endpoint: %q", value)
 	}
 	return value
+}
+
+func isLoopbackPostgresHost(host string) bool {
+	return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
 }
 
 func roleURL(t *testing.T, base, user, password string) string {

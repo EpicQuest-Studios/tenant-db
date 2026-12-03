@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,13 +19,14 @@ import (
 )
 
 type copyBundleTable struct {
-	Schema     string   `json:"schema"`
-	Table      string   `json:"table"`
-	Member     string   `json:"member"`
-	Columns    []string `json:"columns"`
-	RowCount   int64    `json:"rowCount"`
-	ByteLength int64    `json:"byteLength"`
-	Sha256     string   `json:"sha256"`
+	Schema          string   `json:"schema"`
+	Table           string   `json:"table"`
+	Member          string   `json:"member"`
+	Columns         []string `json:"columns"`
+	TenantKeyColumn string   `json:"tenantKeyColumn"`
+	RowCount        int64    `json:"rowCount"`
+	ByteLength      int64    `json:"byteLength"`
+	Sha256          string   `json:"sha256"`
 }
 
 type copyBundleExclusion struct {
@@ -43,6 +45,105 @@ type copyBundleManifest struct {
 	CreatedAt            time.Time               `json:"createdAt"`
 	Tables               []copyBundleTable       `json:"tables"`
 	Exclusions           []copyBundleExclusion   `json:"exclusions,omitempty"`
+}
+
+type copyBundleCSVProfile struct {
+	Format string `json:"format"`
+	Header bool   `json:"header"`
+	Null   string `json:"null"`
+	Quote  string `json:"quote"`
+}
+
+type copyBundleWireTable struct {
+	Schema          string      `json:"schema"`
+	Table           string      `json:"table"`
+	Member          string      `json:"member"`
+	Columns         []string    `json:"columns"`
+	TenantKeyColumn string      `json:"tenantKeyColumn"`
+	RowCount        json.Number `json:"rowCount"`
+	ByteLength      json.Number `json:"byteLength"`
+	Sha256          string      `json:"sha256"`
+}
+
+type copyBundleWireManifest struct {
+	Format               string                  `json:"format"`
+	FormatVersion        int                     `json:"formatVersion"`
+	ArtifactKind         core.ArtifactKind       `json:"artifactKind"`
+	TenantKey            core.TenantKey          `json:"tenantKey"`
+	Isolation            core.IsolationMode      `json:"isolation"`
+	InventoryVersion     string                  `json:"inventoryVersion"`
+	SchemaUnitID         core.SchemaUnitId       `json:"schemaUnitId,omitempty"`
+	AppliedSchemaVersion json.Number             `json:"appliedSchemaVersion,omitempty"`
+	SchemaFingerprint    *core.SchemaFingerprint `json:"schemaFingerprint,omitempty"`
+	SnapshotID           string                  `json:"snapshotId"`
+	CreatedAt            time.Time               `json:"createdAt"`
+	CSV                  copyBundleCSVProfile    `json:"csv"`
+	Tables               []copyBundleWireTable   `json:"tables"`
+	Exclusions           []copyBundleExclusion   `json:"exclusions,omitempty"`
+}
+
+func manifestJSONNumber(value int64) json.Number { return json.Number(fmt.Sprintf("%d", value)) }
+
+func canonicalCopyBundleManifestBytes(bundle copyBundleManifest) ([]byte, error) {
+	wire := copyBundleWireManifest{
+		Format: "postgres-copy-bundle/v1", FormatVersion: 1, ArtifactKind: core.ArtifactKindPostgresCopyBundle,
+		TenantKey: bundle.TenantKey, Isolation: core.IsolationPostgresQuery, InventoryVersion: bundle.InventoryVersion,
+		SchemaUnitID: bundle.SchemaUnitID, SchemaFingerprint: bundle.SchemaFingerprint, SnapshotID: bundle.SnapshotID,
+		CreatedAt:  bundle.CreatedAt.UTC().Truncate(time.Millisecond),
+		CSV:        copyBundleCSVProfile{Format: "postgres-copy-csv", Header: true, Null: `\N`, Quote: "all"},
+		Exclusions: bundle.Exclusions,
+	}
+	if bundle.AppliedSchemaVersion != nil {
+		wire.AppliedSchemaVersion = manifestJSONNumber(*bundle.AppliedSchemaVersion)
+	}
+	for _, table := range bundle.Tables {
+		wire.Tables = append(wire.Tables, copyBundleWireTable{
+			Schema: table.Schema, Table: table.Table, Member: table.Member, Columns: table.Columns,
+			TenantKeyColumn: table.TenantKeyColumn, RowCount: manifestJSONNumber(table.RowCount),
+			ByteLength: manifestJSONNumber(table.ByteLength), Sha256: table.Sha256,
+		})
+	}
+	return core.MarshalCanonical(wire)
+}
+
+func decodeCopyBundleManifest(data []byte) (copyBundleManifest, error) {
+	var wire copyBundleWireManifest
+	if err := core.UnmarshalCanonical(data, &wire); err != nil {
+		return copyBundleManifest{}, err
+	}
+	if wire.Format != "postgres-copy-bundle/v1" || wire.FormatVersion != 1 || wire.ArtifactKind != core.ArtifactKindPostgresCopyBundle || wire.Isolation != core.IsolationPostgresQuery {
+		return copyBundleManifest{}, fmt.Errorf("unsupported copy bundle manifest")
+	}
+	if wire.CSV.Format != "postgres-copy-csv" || !wire.CSV.Header || wire.CSV.Null != `\N` || wire.CSV.Quote != "all" {
+		return copyBundleManifest{}, fmt.Errorf("unsupported copy bundle CSV profile")
+	}
+	out := copyBundleManifest{
+		Format: wire.Format, TenantKey: wire.TenantKey, InventoryVersion: wire.InventoryVersion,
+		SchemaUnitID: wire.SchemaUnitID, SchemaFingerprint: wire.SchemaFingerprint, SnapshotID: wire.SnapshotID,
+		CreatedAt: wire.CreatedAt, Exclusions: wire.Exclusions,
+	}
+	if wire.AppliedSchemaVersion != "" {
+		v, err := wire.AppliedSchemaVersion.Int64()
+		if err != nil {
+			return copyBundleManifest{}, err
+		}
+		out.AppliedSchemaVersion = &v
+	}
+	for _, table := range wire.Tables {
+		rows, err := table.RowCount.Int64()
+		if err != nil || rows < 0 {
+			return copyBundleManifest{}, fmt.Errorf("copy bundle rowCount is invalid")
+		}
+		length, err := table.ByteLength.Int64()
+		if err != nil || length < 0 {
+			return copyBundleManifest{}, fmt.Errorf("copy bundle byteLength is invalid")
+		}
+		out.Tables = append(out.Tables, copyBundleTable{
+			Schema: table.Schema, Table: table.Table, Member: table.Member, Columns: table.Columns,
+			RowCount: rows, ByteLength: length, Sha256: table.Sha256,
+		})
+	}
+	return out, nil
 }
 
 type QueryExportOptions struct {
@@ -86,7 +187,15 @@ func exportInventoryTables(inventory core.TenantDataInventory) ([]core.TenantDat
 	tables := []core.TenantDataInventoryTable{}
 	exclusions := []copyBundleExclusion{}
 	for _, table := range inventory.Tables {
+		if err := table.Validate(); err != nil {
+			return nil, nil, err
+		}
 		if table.Ownership != core.InventoryOwnershipTenant {
+			reason := "non-tenant inventory table excluded"
+			if table.IncludeInTenantExport {
+				return nil, nil, core.NewError(core.ErrorCodePrivacyInventoryMissing, "postgres.export.query", "refusing to export an unfiltered shared/internal table", false)
+			}
+			exclusions = append(exclusions, copyBundleExclusion{Table: table.Table, Reason: reason})
 			continue
 		}
 		if table.IncludeInTenantExport {
@@ -236,18 +345,24 @@ func (cp *ControlPlane) ExportQueryTenant(ctx context.Context, key core.TenantKe
 		if err != nil {
 			return nil, classifyPGError(op, err)
 		}
-		order := append([]string{}, pk...)
-		foundTenant := false
-		for _, p := range pk {
-			if p == inv.TenantKeyColumn {
-				foundTenant = true
+		order := make([]string, 0, len(cols))
+		seenOrder := map[string]bool{}
+		appendOrder := func(col string) {
+			if col != "" && !seenOrder[col] {
+				seenOrder[col] = true
+				order = append(order, col)
 			}
 		}
-		if !foundTenant {
-			order = append([]string{inv.TenantKeyColumn}, order...)
+		// The primary key (tenant key first when needed) gives a short stable
+		// prefix; every remaining physical column is a deterministic tie-breaker.
+		// Exact duplicate rows are byte-identical, so their relative order cannot
+		// affect the exported bytes.
+		appendOrder(inv.TenantKeyColumn)
+		for _, col := range pk {
+			appendOrder(col)
 		}
-		if len(order) == 0 {
-			order = []string{inv.TenantKeyColumn}
+		for _, col := range cols {
+			appendOrder(col)
 		}
 		quotedOrder := make([]string, 0, len(order))
 		for _, col := range order {
@@ -261,10 +376,9 @@ func (cp *ControlPlane) ExportQueryTenant(ctx context.Context, key core.TenantKe
 		if err != nil {
 			return nil, err
 		}
-		memberSum := sha256.Sum256([]byte(schema + "." + table))
-		member := "tables/" + hex.EncodeToString(memberSum[:8]) + ".csv"
-		path := filepath.Join(work, member[7:])
-		file, err := os.Create(path)
+		member := fmt.Sprintf("tables/%06d.csv", len(bundle.Tables)+1)
+		path := filepath.Join(work, member[len("tables/"):])
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
 			return nil, err
 		}
@@ -279,12 +393,12 @@ func (cp *ControlPlane) ExportQueryTenant(ctx context.Context, key core.TenantKe
 		if closeErr != nil {
 			return nil, closeErr
 		}
-		entry := copyBundleTable{Schema: schema, Table: table, Member: member, Columns: cols, RowCount: tag.RowsAffected(), ByteLength: counter.n, Sha256: hex.EncodeToString(hash.Sum(nil))}
+		entry := copyBundleTable{Schema: schema, Table: table, Member: member, Columns: cols, TenantKeyColumn: inv.TenantKeyColumn, RowCount: tag.RowsAffected(), ByteLength: counter.n, Sha256: hex.EncodeToString(hash.Sum(nil))}
 		bundle.Tables = append(bundle.Tables, entry)
 		totalRows += entry.RowCount
 		totalBytes += entry.ByteLength
 	}
-	manifestBytes, err := json.Marshal(bundle)
+	manifestBytes, err := canonicalCopyBundleManifestBytes(bundle)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +406,7 @@ func (cp *ControlPlane) ExportQueryTenant(ctx context.Context, key core.TenantKe
 	if err := os.WriteFile(manifestPath, manifestBytes, 0o600); err != nil {
 		return nil, err
 	}
-	members := []core.TDBTAR1InputMember{{Name: "manifest.json", Size: int64(len(manifestBytes)), Reader: bytesReader(manifestBytes)}}
+	members := []core.TDBTAR1InputMember{{Name: "manifest.json", Size: int64(len(manifestBytes)), Reader: bytes.NewReader(manifestBytes)}}
 	for _, table := range bundle.Tables {
 		path := filepath.Join(work, table.Member[7:])
 		st, err := os.Stat(path)
@@ -307,7 +421,7 @@ func (cp *ControlPlane) ExportQueryTenant(ctx context.Context, key core.TenantKe
 		members = append(members, core.TDBTAR1InputMember{Name: table.Member, Size: st.Size(), Reader: f})
 	}
 	tarPath := filepath.Join(work, "bundle.tar")
-	tarFile, err := os.Create(tarPath)
+	tarFile, err := os.OpenFile(tarPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -357,4 +471,3 @@ func mustQuote(identifier string) string {
 	}
 	return q
 }
-func bytesReader(b []byte) io.Reader { return strings.NewReader(string(b)) }

@@ -262,7 +262,7 @@ func (cp *ControlPlane) ReconcileSchemaUnit(ctx context.Context, req SchemaRecon
 	if err := cp.cluster.validateOpen(op); err != nil {
 		return nil, err
 	}
-	if err := ValidateMigratorPooler(cp.cluster.config.PoolerMode); err != nil {
+	if err := ValidateMigratorPooler(cp.cluster.config.MigratorPoolerMode); err != nil {
 		return nil, err
 	}
 	if err := validateSchemaReconcileRequest(req); err != nil {

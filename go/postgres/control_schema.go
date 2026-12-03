@@ -20,19 +20,20 @@ func connectDirect(ctx context.Context, connURL string) (*pgx.Conn, error) {
 
 const controlSchemaName = "tenantdb_control"
 
-// controlSchemaDDL is the database-local enforcement schema. tenant_lifecycle
-// and tenant_schema_state intentionally match SPEC-PG exactly; supplementary
-// tables store only control metadata and privacy-minimized evidence.
+var controlSchemaTables = []string{
+	"tenant_identity", "tenant_lifecycle", "tenant_schema_state", "schema_migration_catalog",
+	"migration_permit", "erasure_checkpoint", "privacy_tombstone", "control_audit_event",
+	// Legacy TypeScript phase-3 names are repaired rather than treated as a
+	// partial-bootstrap fatal ownership conflict.
+	"schema_worker_permits", "erasure_checkpoints", "erasure_tombstones",
+}
+
+// controlSchemaDDL is the canonical database-local enforcement schema. Every
+// statement is idempotent. The bootstrap operator first repairs schema/object
+// ownership, then executes these as tenantdb_admin in one transaction, so a
+// TypeScript-first or Go-first bootstrap converges to the same least-privilege
+// shape instead of failing with TENANT_UNAUTHORIZED.
 var controlSchemaDDL = []string{
-	`CREATE SCHEMA IF NOT EXISTS tenantdb_control AUTHORIZATION tenantdb_admin`,
-	`SET ROLE tenantdb_admin`,
-	`CREATE TABLE IF NOT EXISTS tenantdb_control.tenant_identity (
-		tenant_key uuid PRIMARY KEY,
-		tenant_id text NOT NULL UNIQUE,
-		isolation text NOT NULL CHECK (isolation IN ('postgres-query','postgres-schema')),
-		idempotency_key text,
-		created_at timestamptz NOT NULL DEFAULT now()
-	)`,
 	`CREATE TABLE IF NOT EXISTS tenantdb_control.tenant_lifecycle (
 		tenant_key uuid PRIMARY KEY,
 		state text NOT NULL CHECK (state IN (
@@ -44,6 +45,14 @@ var controlSchemaDDL = []string{
 		record_version bigint NOT NULL,
 		updated_at timestamptz NOT NULL DEFAULT now()
 	)`,
+	`CREATE TABLE IF NOT EXISTS tenantdb_control.tenant_identity (
+		tenant_key uuid PRIMARY KEY,
+		tenant_id text NOT NULL UNIQUE,
+		isolation text NOT NULL CHECK (isolation IN ('postgres-query','postgres-schema')),
+		idempotency_key text,
+		created_at timestamptz NOT NULL DEFAULT now()
+	)`,
+	`ALTER TABLE tenantdb_control.tenant_identity ADD COLUMN IF NOT EXISTS idempotency_key text`,
 	`CREATE TABLE IF NOT EXISTS tenantdb_control.tenant_schema_state (
 		schema_unit_id text PRIMARY KEY,
 		scope text NOT NULL CHECK (scope IN ('postgres-query-shared','postgres-schema')),
@@ -112,41 +121,73 @@ var controlSchemaDDL = []string{
 		created_at timestamptz NOT NULL,
 		privacy_class text NOT NULL
 	)`,
+	`CREATE OR REPLACE VIEW tenantdb_control.tenant_lifecycle_guard AS
+		SELECT tenant_key, state, lifecycle_generation, schema_name, record_version, updated_at
+		FROM tenantdb_control.tenant_lifecycle`,
+	`REVOKE ALL ON ALL TABLES IN SCHEMA tenantdb_control FROM tenantdb_runtime`,
 	`GRANT USAGE ON SCHEMA tenantdb_control TO tenantdb_runtime, tenantdb_migrator, tenantdb_control, tenantdb_auditor`,
 	`GRANT SELECT ON tenantdb_control.tenant_lifecycle TO tenantdb_runtime, tenantdb_migrator, tenantdb_auditor`,
-	`GRANT SELECT, INSERT, UPDATE, DELETE ON tenantdb_control.tenant_lifecycle TO tenantdb_control`,
+	`GRANT SELECT ON tenantdb_control.tenant_lifecycle_guard TO tenantdb_runtime, tenantdb_migrator, tenantdb_auditor`,
+	`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA tenantdb_control TO tenantdb_control`,
 	`GRANT SELECT, INSERT, UPDATE ON tenantdb_control.tenant_schema_state TO tenantdb_migrator`,
-	`GRANT SELECT, INSERT, UPDATE, DELETE ON tenantdb_control.tenant_schema_state TO tenantdb_control`,
-	`GRANT SELECT ON tenantdb_control.tenant_schema_state TO tenantdb_auditor`,
 	`GRANT SELECT, INSERT, UPDATE ON tenantdb_control.schema_migration_catalog TO tenantdb_migrator`,
-	`GRANT SELECT, INSERT, UPDATE, DELETE ON tenantdb_control.schema_migration_catalog TO tenantdb_control`,
 	`GRANT SELECT, UPDATE ON tenantdb_control.migration_permit TO tenantdb_migrator`,
-	`GRANT SELECT, INSERT, UPDATE, DELETE ON tenantdb_control.migration_permit TO tenantdb_control`,
-	`GRANT SELECT, INSERT, UPDATE, DELETE ON tenantdb_control.tenant_identity TO tenantdb_control`,
 	`GRANT SELECT ON tenantdb_control.tenant_identity TO tenantdb_auditor`,
-	`GRANT SELECT, INSERT, UPDATE, DELETE ON tenantdb_control.erasure_checkpoint TO tenantdb_control`,
+	`GRANT SELECT ON tenantdb_control.tenant_schema_state TO tenantdb_auditor`,
 	`GRANT SELECT ON tenantdb_control.erasure_checkpoint TO tenantdb_auditor`,
-	`GRANT SELECT, INSERT, UPDATE, DELETE ON tenantdb_control.privacy_tombstone TO tenantdb_control`,
 	`GRANT SELECT ON tenantdb_control.privacy_tombstone TO tenantdb_auditor`,
-	`GRANT SELECT, INSERT ON tenantdb_control.control_audit_event TO tenantdb_control`,
 	`GRANT SELECT ON tenantdb_control.control_audit_event TO tenantdb_auditor`,
-	`RESET ROLE`,
+	`ALTER DEFAULT PRIVILEGES FOR ROLE tenantdb_admin IN SCHEMA tenantdb_control GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO tenantdb_control`,
+	`ALTER DEFAULT PRIVILEGES FOR ROLE tenantdb_admin IN SCHEMA tenantdb_control GRANT SELECT ON TABLES TO tenantdb_auditor`,
 }
 
-// InstallControlSchema installs the database-local enforcement schema using a
-// migration/admin connection. It is idempotent and transactional where
-// PostgreSQL permits transactional DDL.
+// InstallControlSchema installs or converges the database-local enforcement
+// schema using an out-of-band operator connection. Ownership repair is explicit
+// and idempotent; if the operator is not privileged enough to repair a foreign
+// control schema, PostgreSQL fails closed before tenant traffic is admitted.
 func InstallControlSchema(ctx context.Context, adminURL string) error {
+	op := "postgres.control-schema.install"
 	conn, err := connectDirect(ctx, adminURL)
 	if err != nil {
 		return err
 	}
 	defer conn.Close(context.Background())
-	for _, statement := range controlSchemaDDL {
-		if _, err := conn.Exec(ctx, statement); err != nil {
-			return classifyPGError("postgres.control-schema.install", err)
+	if _, err := conn.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS tenantdb_control`); err != nil {
+		return classifyPGError(op, err)
+	}
+	if _, err := conn.Exec(ctx, `ALTER SCHEMA tenantdb_control OWNER TO tenantdb_admin`); err != nil {
+		return core.WrapError(core.ErrorCodeTenantUnauthorized, op, "tenantdb_control schema ownership cannot be converged to tenantdb_admin", false, err)
+	}
+	for _, table := range controlSchemaTables {
+		if _, err := conn.Exec(ctx, `ALTER TABLE IF EXISTS tenantdb_control.`+table+` OWNER TO tenantdb_admin`); err != nil {
+			return core.WrapError(core.ErrorCodeTenantUnauthorized, op, "tenantdb_control table ownership cannot be converged to tenantdb_admin", false, err)
 		}
 	}
+	if _, err := conn.Exec(ctx, `ALTER VIEW IF EXISTS tenantdb_control.tenant_lifecycle_guard OWNER TO tenantdb_admin`); err != nil {
+		return classifyPGError(op, err)
+	}
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return classifyPGError(op, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(context.Background())
+		}
+	}()
+	if _, err := tx.Exec(ctx, `SET LOCAL ROLE tenantdb_admin`); err != nil {
+		return classifyPGError(op, err)
+	}
+	for _, statement := range controlSchemaDDL {
+		if _, err := tx.Exec(ctx, statement); err != nil {
+			return classifyPGError(op, err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return classifyPGError(op, err)
+	}
+	committed = true
 	return nil
 }
 
@@ -390,12 +431,19 @@ func (cp *ControlPlane) EnsureSchemaNamespace(ctx context.Context, schemaName st
 	}
 	for _, statement := range []string{
 		"ALTER DEFAULT PRIVILEGES FOR ROLE tenantdb_owner IN SCHEMA " + quoted + " GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO tenantdb_runtime",
-		"ALTER DEFAULT PRIVILEGES FOR ROLE tenantdb_owner IN SCHEMA " + quoted + " GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLES TO tenantdb_control",
-		"ALTER DEFAULT PRIVILEGES FOR ROLE tenantdb_owner IN SCHEMA " + quoted + " GRANT SELECT ON SEQUENCES TO tenantdb_runtime",
+		"ALTER DEFAULT PRIVILEGES FOR ROLE tenantdb_owner IN SCHEMA " + quoted + " GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO tenantdb_control",
+		"ALTER DEFAULT PRIVILEGES FOR ROLE tenantdb_owner IN SCHEMA " + quoted + " GRANT SELECT, USAGE ON SEQUENCES TO tenantdb_runtime",
 	} {
 		if _, err := conn.Exec(ctx, statement); err != nil {
 			return classifyPGError(op, err)
 		}
+	}
+	var owner string
+	if err := conn.QueryRow(ctx, `SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname=$1`, schemaName).Scan(&owner); err != nil {
+		return classifyPGError(op, err)
+	}
+	if owner != "tenantdb_owner" {
+		return core.NewError(core.ErrorCodeMigrationFailed, op, "tenant schema is not owned by tenantdb_owner", false)
 	}
 	return nil
 }
