@@ -1,0 +1,187 @@
+package postgres
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/EpicQuest-Studios/tenant-db/go/core"
+)
+
+// RoleMigrationStatements is the reviewed least-privilege role/grant template.
+// It intentionally contains no passwords or secrets; credential issuance is a
+// deployment-secret concern outside immutable schema migration evidence.
+func RoleMigrationStatements() []string {
+	roles := []struct {
+		name   string
+		login  string
+		bypass string
+	}{
+		{"tenantdb_admin", "NOLOGIN", "NOBYPASSRLS"},
+		{"tenantdb_owner", "NOLOGIN", "NOBYPASSRLS"},
+		{"tenantdb_migrator", "LOGIN", "NOBYPASSRLS"},
+		{"tenantdb_runtime", "LOGIN", "NOBYPASSRLS"},
+		{"tenantdb_control", "LOGIN", "BYPASSRLS"},
+		{"tenantdb_auditor", "LOGIN", "NOBYPASSRLS"},
+	}
+	statements := make([]string, 0, len(roles)*2+8)
+	for _, role := range roles {
+		statements = append(statements,
+			fmt.Sprintf("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '%s') THEN EXECUTE 'CREATE ROLE %s %s'; END IF; END $$", role.name, role.name, role.login),
+			fmt.Sprintf("ALTER ROLE %s NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION %s %s", role.name, role.bypass, role.login),
+		)
+	}
+	statements = append(statements,
+		"GRANT tenantdb_owner TO tenantdb_migrator",
+		"GRANT CREATE, USAGE ON SCHEMA public TO tenantdb_owner",
+		"GRANT USAGE ON SCHEMA public TO tenantdb_runtime, tenantdb_control",
+		"GRANT pg_signal_backend TO tenantdb_control",
+		"REVOKE tenantdb_control FROM tenantdb_runtime",
+		"REVOKE tenantdb_owner FROM tenantdb_runtime",
+		"REVOKE tenantdb_migrator FROM tenantdb_runtime",
+		"REVOKE tenantdb_admin FROM tenantdb_runtime",
+	)
+	return statements
+}
+
+// ApplyRoleMigration applies the role template using an operator/admin
+// connection. It is deliberately separate from tenant runtime startup.
+func ApplyRoleMigration(ctx context.Context, adminURL string) error {
+	conn, err := connectDirect(ctx, adminURL)
+	if err != nil {
+		return err
+	}
+	defer conn.Close(ctx)
+	for _, statement := range RoleMigrationStatements() {
+		if _, err := conn.Exec(ctx, statement); err != nil {
+			return classifyPGError("postgres.roles.apply", err)
+		}
+	}
+	var databaseName string
+	if err := conn.QueryRow(ctx, "SELECT current_database()").Scan(&databaseName); err != nil {
+		return classifyPGError("postgres.roles.apply", err)
+	}
+	quotedDatabase, err := QuoteIdentifier(databaseName)
+	if err != nil {
+		return err
+	}
+	if _, err := conn.Exec(ctx, "GRANT CREATE ON DATABASE "+quotedDatabase+" TO tenantdb_migrator, tenantdb_owner, tenantdb_control"); err != nil {
+		return classifyPGError("postgres.roles.apply", err)
+	}
+	return nil
+}
+
+// RoleVerificationReport is privacy-safe evidence about the canonical matrix.
+type RoleVerificationReport struct {
+	RolesPresent []string `json:"rolesPresent"`
+	Findings     []string `json:"findings,omitempty"`
+}
+
+func (r RoleVerificationReport) OK() bool { return len(r.Findings) == 0 }
+
+// VerifyRolesAndGrants proves canonical role attributes, membership isolation,
+// and the portions of the control-table grant matrix that are security-critical
+// for strict admission and migration scheduling.
+func (c *Cluster) VerifyRolesAndGrants(ctx context.Context) (*RoleVerificationReport, error) {
+	op := "postgres.roles.verify"
+	if err := c.validateOpen(op); err != nil {
+		return nil, err
+	}
+	report := &RoleVerificationReport{}
+	expected := map[string]struct {
+		login  bool
+		bypass bool
+	}{
+		"tenantdb_admin":    {login: false, bypass: false},
+		"tenantdb_owner":    {login: false, bypass: false},
+		"tenantdb_migrator": {login: true, bypass: false},
+		"tenantdb_runtime":  {login: true, bypass: false},
+		"tenantdb_control":  {login: true, bypass: true},
+		"tenantdb_auditor":  {login: true, bypass: false},
+	}
+	rows, err := c.control.pool.Query(ctx, `SELECT rolname, rolcanlogin, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = ANY($1::text[])`, []string{"tenantdb_admin", "tenantdb_owner", "tenantdb_migrator", "tenantdb_runtime", "tenantdb_control", "tenantdb_auditor"})
+	if err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	seen := map[string]bool{}
+	for rows.Next() {
+		var name string
+		var login, super, bypass bool
+		if err := rows.Scan(&name, &login, &super, &bypass); err != nil {
+			rows.Close()
+			return nil, classifyPGError(op, err)
+		}
+		seen[name] = true
+		report.RolesPresent = append(report.RolesPresent, name)
+		want := expected[name]
+		if login != want.login {
+			report.Findings = append(report.Findings, name+": login attribute mismatch")
+		}
+		if super {
+			report.Findings = append(report.Findings, name+": superuser attribute is forbidden")
+		}
+		if bypass != want.bypass {
+			report.Findings = append(report.Findings, name+": BYPASSRLS attribute mismatch")
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	for name := range expected {
+		if !seen[name] {
+			report.Findings = append(report.Findings, name+": role missing")
+		}
+	}
+	membershipChecks := []struct{ member, parent string }{
+		{"tenantdb_runtime", "tenantdb_control"},
+		{"tenantdb_runtime", "tenantdb_owner"},
+		{"tenantdb_runtime", "tenantdb_migrator"},
+		{"tenantdb_runtime", "tenantdb_admin"},
+		{"tenantdb_control", "tenantdb_runtime"},
+		{"tenantdb_migrator", "tenantdb_runtime"},
+	}
+	for _, check := range membershipChecks {
+		var isMember bool
+		if err := c.control.pool.QueryRow(ctx, "SELECT pg_has_role($1::text, $2::text, 'MEMBER')", check.member, check.parent).Scan(&isMember); err != nil {
+			return nil, classifyPGError(op, err)
+		}
+		if isMember {
+			report.Findings = append(report.Findings, check.member+": forbidden membership in "+check.parent)
+		}
+	}
+	var migratorOwner bool
+	if err := c.control.pool.QueryRow(ctx, "SELECT pg_has_role('tenantdb_migrator', 'tenantdb_owner', 'MEMBER')").Scan(&migratorOwner); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	if !migratorOwner {
+		report.Findings = append(report.Findings, "tenantdb_migrator: missing controlled tenantdb_owner inheritance")
+	}
+	tableChecks := []struct {
+		role, table, privileges string
+		want                    bool
+	}{
+		{"tenantdb_runtime", "tenantdb_control.tenant_lifecycle", "SELECT", true},
+		{"tenantdb_runtime", "tenantdb_control.tenant_lifecycle", "UPDATE", false},
+		{"tenantdb_runtime", "tenantdb_control.tenant_lifecycle", "INSERT", false},
+		{"tenantdb_runtime", "tenantdb_control.tenant_lifecycle", "DELETE", false},
+		{"tenantdb_runtime", "tenantdb_control.tenant_schema_state", "SELECT", false},
+		{"tenantdb_migrator", "tenantdb_control.tenant_schema_state", "SELECT", true},
+		{"tenantdb_migrator", "tenantdb_control.tenant_schema_state", "INSERT", true},
+		{"tenantdb_migrator", "tenantdb_control.tenant_schema_state", "UPDATE", true},
+		{"tenantdb_control", "tenantdb_control.tenant_lifecycle", "UPDATE", true},
+	}
+	for _, check := range tableChecks {
+		var has bool
+		if err := c.control.pool.QueryRow(ctx, "SELECT has_table_privilege($1::text, $2::text, $3::text)", check.role, check.table, check.privileges).Scan(&has); err != nil {
+			return nil, classifyPGError(op, err)
+		}
+		if has != check.want {
+			report.Findings = append(report.Findings, check.role+": privilege "+check.privileges+" mismatch on "+check.table)
+		}
+	}
+	if len(report.Findings) != 0 {
+		return report, core.NewError(core.ErrorCodeMigrationFailed, op, "PostgreSQL role/grant verification failed: "+strings.Join(report.Findings, "; "), false)
+	}
+	return report, nil
+}
