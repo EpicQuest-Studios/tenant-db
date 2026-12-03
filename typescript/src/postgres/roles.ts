@@ -1,56 +1,76 @@
 import type { PostgresLowLevelConnection } from "./driver.js";
+import { mapPostgresError } from "./errors.js";
 import { quotePostgresIdentifier, quotePostgresQualifiedName } from "./keys.js";
-import type { PostgresRoleVerificationReport } from "./types.js";
+import type { PostgresObjectGovernanceReport, PostgresRoleVerificationReport } from "./types.js";
 
-function sqlLiteral(value: string): string {
-  return `'${value.replaceAll("'", "''")}'`;
-}
+const lit = (value: string) => `'${value.replaceAll("'", "''")}'`;
+export const POSTGRES_CANONICAL_ROLES = ["tenantdb_admin", "tenantdb_owner", "tenantdb_migrator", "tenantdb_runtime", "tenantdb_control", "tenantdb_auditor"] as const;
 
 export interface PostgresRolePasswords {
   readonly tenantdbMigrator?: string;
   readonly tenantdbRuntime?: string;
   readonly tenantdbControl?: string;
+  readonly tenantdbAuditor?: string;
 }
 
 export function postgresRoleMigrationStatements(passwords: PostgresRolePasswords = {}): readonly string[] {
-  const statements: string[] = [];
-  const role = (name: string, attributes: string, password?: string) => `DO $$
+  const role = (name: string, attrs: string, password?: string) => `DO $$
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = ${sqlLiteral(name)}) THEN
-    CREATE ROLE ${quotePostgresIdentifier(name)} ${attributes}${password === undefined ? "" : ` PASSWORD ${sqlLiteral(password)}`};
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = ${lit(name)}) THEN
+    CREATE ROLE ${quotePostgresIdentifier(name)} ${attrs}${password === undefined ? "" : ` PASSWORD ${lit(password)}`};
   END IF;
 END $$;
-ALTER ROLE ${quotePostgresIdentifier(name)} WITH ${attributes}${password === undefined ? "" : ` PASSWORD ${sqlLiteral(password)}`}`;
-  statements.push(role("tenantdb_owner", "NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE"));
-  statements.push(role("tenantdb_migrator", "LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT", passwords.tenantdbMigrator));
-  statements.push(role("tenantdb_runtime", "LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT", passwords.tenantdbRuntime));
-  statements.push(role("tenantdb_control", "LOGIN NOSUPERUSER BYPASSRLS NOCREATEDB NOCREATEROLE INHERIT", passwords.tenantdbControl));
-  statements.push(`GRANT tenantdb_owner TO tenantdb_migrator`);
-  statements.push(`REVOKE tenantdb_owner FROM tenantdb_runtime`);
-  statements.push(`REVOKE tenantdb_migrator FROM tenantdb_runtime`);
-  statements.push(`REVOKE tenantdb_control FROM tenantdb_runtime`);
-  return statements;
+ALTER ROLE ${quotePostgresIdentifier(name)} WITH ${attrs}${password === undefined ? "" : ` PASSWORD ${lit(password)}`}`;
+  return [
+    role("tenantdb_admin", "NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION"),
+    role("tenantdb_owner", "NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION"),
+    role("tenantdb_migrator", "LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION INHERIT", passwords.tenantdbMigrator),
+    role("tenantdb_runtime", "LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION INHERIT", passwords.tenantdbRuntime),
+    role("tenantdb_control", "LOGIN NOSUPERUSER BYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION INHERIT", passwords.tenantdbControl),
+    role("tenantdb_auditor", "LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION INHERIT", passwords.tenantdbAuditor),
+    `GRANT tenantdb_owner TO tenantdb_migrator`,
+    `GRANT pg_signal_backend TO tenantdb_control`,
+    `REVOKE tenantdb_owner FROM tenantdb_runtime`,
+    `REVOKE tenantdb_migrator FROM tenantdb_runtime`,
+    `REVOKE tenantdb_control FROM tenantdb_runtime`,
+    `REVOKE tenantdb_admin FROM tenantdb_runtime`,
+    `REVOKE tenantdb_runtime FROM tenantdb_control`,
+    `REVOKE tenantdb_runtime FROM tenantdb_migrator`,
+  ];
 }
 
 export function postgresControlGrantStatements(): readonly string[] {
   return [
-    `GRANT USAGE ON SCHEMA tenantdb_control TO tenantdb_runtime, tenantdb_migrator`,
+    `GRANT USAGE ON SCHEMA tenantdb_control TO tenantdb_runtime, tenantdb_migrator, tenantdb_control, tenantdb_auditor`,
+    `REVOKE ALL ON ALL TABLES IN SCHEMA tenantdb_control FROM tenantdb_runtime`,
+    `REVOKE ALL ON ALL TABLES IN SCHEMA tenantdb_control FROM tenantdb_migrator`,
     `GRANT SELECT ON tenantdb_control.tenant_lifecycle TO tenantdb_runtime, tenantdb_migrator`,
+    `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA tenantdb_control TO tenantdb_control`,
+    `GRANT SELECT ON ALL TABLES IN SCHEMA tenantdb_control TO tenantdb_auditor`,
     `GRANT SELECT, INSERT, UPDATE ON tenantdb_control.tenant_schema_state TO tenantdb_migrator`,
-    `GRANT SELECT, INSERT, UPDATE ON tenantdb_control.schema_worker_permits TO tenantdb_migrator`,
-    `REVOKE INSERT, UPDATE, DELETE ON tenantdb_control.tenant_lifecycle FROM tenantdb_runtime`,
-    `REVOKE ALL ON tenantdb_control.tenant_schema_state FROM tenantdb_runtime`,
-    `REVOKE ALL ON tenantdb_control.erasure_tombstones FROM tenantdb_runtime`,
-    `REVOKE ALL ON tenantdb_control.erasure_checkpoints FROM tenantdb_runtime`,
+    `GRANT SELECT, INSERT, UPDATE ON tenantdb_control.schema_migration_catalog TO tenantdb_migrator`,
+    `GRANT SELECT, UPDATE ON tenantdb_control.migration_permit TO tenantdb_migrator`,
+    `ALTER DEFAULT PRIVILEGES FOR ROLE tenantdb_admin IN SCHEMA tenantdb_control GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO tenantdb_control`,
+    `ALTER DEFAULT PRIVILEGES FOR ROLE tenantdb_admin IN SCHEMA tenantdb_control GRANT SELECT ON TABLES TO tenantdb_auditor`,
   ];
 }
 
 export async function applyPostgresRoleMigration(connection: PostgresLowLevelConnection, passwords: PostgresRolePasswords = {}): Promise<void> {
-  for (const statement of postgresRoleMigrationStatements(passwords)) await connection.execute(statement);
+  const op = "postgres.roles.apply";
+  try {
+    for (const statement of postgresRoleMigrationStatements(passwords)) await connection.execute(statement);
+    const rows = await connection.query<{ current_database: string }>(`SELECT current_database()`);
+    const database = rows[0]?.current_database;
+    if (database) await connection.execute(`GRANT CREATE ON DATABASE ${quotePostgresIdentifier(database)} TO tenantdb_migrator, tenantdb_owner, tenantdb_control`);
+    await connection.execute(`GRANT CREATE, USAGE ON SCHEMA public TO tenantdb_owner`);
+    await connection.execute(`GRANT USAGE ON SCHEMA public TO tenantdb_runtime, tenantdb_control`);
+  } catch (error) { throw mapPostgresError(error, op); }
 }
 
 export async function applyPostgresControlGrants(connection: PostgresLowLevelConnection): Promise<void> {
-  for (const statement of postgresControlGrantStatements()) await connection.execute(statement);
+  const op = "postgres.control.grants";
+  try { for (const statement of postgresControlGrantStatements()) await connection.execute(statement); }
+  catch (error) { throw mapPostgresError(error, op); }
 }
 
 export function postgresTenantTableGrantStatements(schemaName: string, tableName: string): readonly string[] {
@@ -61,6 +81,28 @@ export function postgresTenantTableGrantStatements(schemaName: string, tableName
     `GRANT SELECT, INSERT, UPDATE, DELETE ON ${table} TO tenantdb_runtime`,
     `GRANT SELECT, INSERT, UPDATE, DELETE ON ${table} TO tenantdb_control`,
     `REVOKE TRUNCATE, REFERENCES, TRIGGER ON ${table} FROM tenantdb_runtime`,
+    `REVOKE TRUNCATE ON ${table} FROM tenantdb_control`,
+  ];
+}
+
+export function postgresTenantSequenceGrantStatements(schemaName: string, sequenceName: string): readonly string[] {
+  const schema = quotePostgresIdentifier(schemaName);
+  const sequence = quotePostgresQualifiedName(schemaName, sequenceName);
+  return [
+    `REVOKE ALL ON SEQUENCE ${sequence} FROM PUBLIC`,
+    `GRANT USAGE, SELECT ON SEQUENCE ${sequence} TO tenantdb_runtime`,
+    `GRANT USAGE, SELECT, UPDATE ON SEQUENCE ${sequence} TO tenantdb_control`,
+  ];
+}
+
+export function postgresTenantSchemaGovernanceStatements(schemaName: string): readonly string[] {
+  const schema = quotePostgresIdentifier(schemaName);
+  return [
+    `GRANT USAGE ON SCHEMA ${schema} TO tenantdb_runtime, tenantdb_control, tenantdb_migrator`,
+    `ALTER DEFAULT PRIVILEGES FOR ROLE tenantdb_owner IN SCHEMA ${schema} GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO tenantdb_runtime`,
+    `ALTER DEFAULT PRIVILEGES FOR ROLE tenantdb_owner IN SCHEMA ${schema} GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO tenantdb_control`,
+    `ALTER DEFAULT PRIVILEGES FOR ROLE tenantdb_owner IN SCHEMA ${schema} GRANT USAGE, SELECT ON SEQUENCES TO tenantdb_runtime`,
+    `ALTER DEFAULT PRIVILEGES FOR ROLE tenantdb_owner IN SCHEMA ${schema} GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO tenantdb_control`,
   ];
 }
 
@@ -69,52 +111,114 @@ export async function applyPostgresTenantTableGrants(connection: PostgresLowLeve
 }
 
 export async function verifyPostgresRoleMatrix(connection: PostgresLowLevelConnection): Promise<PostgresRoleVerificationReport> {
-  const roleRows = await connection.query<Record<string, unknown>>(
-    `SELECT rolname, rolcanlogin, rolsuper, rolbypassrls FROM pg_roles WHERE rolname IN ('tenantdb_owner','tenantdb_migrator','tenantdb_runtime','tenantdb_control')`,
-  );
-  const roles: Record<string, { exists: boolean; login: boolean; superuser: boolean; bypassRls: boolean }> = {};
-  for (const name of ["tenantdb_owner", "tenantdb_migrator", "tenantdb_runtime", "tenantdb_control"]) {
-    const row = roleRows.find((candidate) => candidate.rolname === name);
-    roles[name] = {
-      exists: row !== undefined,
-      login: row?.rolcanlogin === true,
-      superuser: row?.rolsuper === true,
-      bypassRls: row?.rolbypassrls === true,
+  const op = "postgres.roles.verify";
+  try {
+    const roleRows = await connection.query<Record<string, unknown>>(`SELECT rolname, rolcanlogin, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = ANY($1::text[])`, [[...POSTGRES_CANONICAL_ROLES]]);
+    const roles: Record<string, { exists: boolean; login: boolean; superuser: boolean; bypassRls: boolean }> = {};
+    for (const name of POSTGRES_CANONICAL_ROLES) {
+      const row = roleRows.find((candidate) => candidate.rolname === name);
+      roles[name] = { exists: row !== undefined, login: row?.rolcanlogin === true, superuser: row?.rolsuper === true, bypassRls: row?.rolbypassrls === true };
+    }
+    const p = (await connection.query<Record<string, unknown>>(`SELECT
+      has_schema_privilege('tenantdb_runtime','tenantdb_control','USAGE') AS runtime_schema_usage,
+      has_schema_privilege('tenantdb_control','tenantdb_control','USAGE') AS control_schema_usage,
+      has_table_privilege('tenantdb_runtime','tenantdb_control.tenant_lifecycle','SELECT') AS rls,
+      has_table_privilege('tenantdb_runtime','tenantdb_control.tenant_lifecycle','INSERT') AS rli,
+      has_table_privilege('tenantdb_runtime','tenantdb_control.tenant_lifecycle','UPDATE') AS rlu,
+      has_table_privilege('tenantdb_runtime','tenantdb_control.tenant_lifecycle','DELETE') AS rld,
+      has_table_privilege('tenantdb_runtime','tenantdb_control.tenant_schema_state','SELECT') AS rss,
+      has_table_privilege('tenantdb_runtime','tenantdb_control.tenant_schema_state','INSERT') AS rsi,
+      has_table_privilege('tenantdb_runtime','tenantdb_control.tenant_schema_state','UPDATE') AS rsu,
+      has_table_privilege('tenantdb_runtime','tenantdb_control.tenant_schema_state','DELETE') AS rsd,
+      has_table_privilege('tenantdb_control','tenantdb_control.tenant_lifecycle','SELECT') AS cls,
+      has_table_privilege('tenantdb_control','tenantdb_control.tenant_lifecycle','INSERT') AS cli,
+      has_table_privilege('tenantdb_control','tenantdb_control.tenant_lifecycle','UPDATE') AS clu,
+      has_table_privilege('tenantdb_control','tenantdb_control.tenant_lifecycle','DELETE') AS cld,
+      has_table_privilege('tenantdb_migrator','tenantdb_control.tenant_schema_state','SELECT') AS mss,
+      has_table_privilege('tenantdb_migrator','tenantdb_control.tenant_schema_state','INSERT') AS msi,
+      has_table_privilege('tenantdb_migrator','tenantdb_control.tenant_schema_state','UPDATE') AS msu,
+      pg_has_role('tenantdb_migrator','tenantdb_owner','member') AS migrator_inherits_owner,
+      pg_has_role('tenantdb_runtime','tenantdb_control','member') AS rc,
+      pg_has_role('tenantdb_runtime','tenantdb_owner','member') AS ro,
+      pg_has_role('tenantdb_runtime','tenantdb_migrator','member') AS rm,
+      pg_has_role('tenantdb_runtime','tenantdb_admin','member') AS ra`))[0] ?? {};
+    const runtimeLifecycle = { SELECT: p.rls === true, INSERT: p.rli === true, UPDATE: p.rlu === true, DELETE: p.rld === true };
+    const runtimeState = { SELECT: p.rss === true, INSERT: p.rsi === true, UPDATE: p.rsu === true, DELETE: p.rsd === true };
+    const findings: string[] = [];
+    const expect = (name: string, login: boolean, bypass: boolean) => {
+      const r = roles[name]!;
+      if (!r.exists || r.login !== login || r.superuser || r.bypassRls !== bypass) findings.push(`${name}-role-shape`);
     };
-  }
-  const privilegeRows = await connection.query<Record<string, unknown>>(
-    `SELECT
-      has_table_privilege('tenantdb_runtime','tenantdb_control.tenant_lifecycle','SELECT') AS runtime_lifecycle_select,
-      has_table_privilege('tenantdb_runtime','tenantdb_control.tenant_lifecycle','INSERT') AS runtime_lifecycle_insert,
-      has_table_privilege('tenantdb_runtime','tenantdb_control.tenant_lifecycle','UPDATE') AS runtime_lifecycle_update,
-      has_table_privilege('tenantdb_runtime','tenantdb_control.tenant_lifecycle','DELETE') AS runtime_lifecycle_delete,
-      has_table_privilege('tenantdb_runtime','tenantdb_control.tenant_schema_state','SELECT') AS runtime_state_select,
-      has_table_privilege('tenantdb_runtime','tenantdb_control.tenant_schema_state','INSERT') AS runtime_state_insert,
-      has_table_privilege('tenantdb_runtime','tenantdb_control.tenant_schema_state','UPDATE') AS runtime_state_update,
-      has_table_privilege('tenantdb_runtime','tenantdb_control.tenant_schema_state','DELETE') AS runtime_state_delete,
-      pg_has_role('tenantdb_migrator','tenantdb_owner','member') AS migrator_inherits_owner`,
-  );
-  const p = privilegeRows[0] ?? {};
-  const runtimeLifecycle = {
-    SELECT: p.runtime_lifecycle_select === true,
-    INSERT: p.runtime_lifecycle_insert === true,
-    UPDATE: p.runtime_lifecycle_update === true,
-    DELETE: p.runtime_lifecycle_delete === true,
-  };
-  const runtimeState = {
-    SELECT: p.runtime_state_select === true,
-    INSERT: p.runtime_state_insert === true,
-    UPDATE: p.runtime_state_update === true,
-    DELETE: p.runtime_state_delete === true,
-  };
+    expect("tenantdb_admin", false, false); expect("tenantdb_owner", false, false); expect("tenantdb_migrator", true, false);
+    expect("tenantdb_runtime", true, false); expect("tenantdb_control", true, true); expect("tenantdb_auditor", true, false);
+    if (p.runtime_schema_usage !== true || p.control_schema_usage !== true) findings.push("control-schema-usage");
+    if (!runtimeLifecycle.SELECT || runtimeLifecycle.INSERT || runtimeLifecycle.UPDATE || runtimeLifecycle.DELETE) findings.push("runtime-lifecycle-grants");
+    if (runtimeState.SELECT || runtimeState.INSERT || runtimeState.UPDATE || runtimeState.DELETE) findings.push("runtime-schema-state-grants");
+    if (p.cls !== true || p.cli !== true || p.clu !== true || p.cld !== true) findings.push("control-lifecycle-grants");
+    if (p.mss !== true || p.msi !== true || p.msu !== true) findings.push("migrator-schema-state-grants");
+    const migratorInheritsOwner = p.migrator_inherits_owner === true;
+    if (!migratorInheritsOwner) findings.push("migrator-owner-membership");
+    if (p.rc === true || p.ro === true || p.rm === true || p.ra === true) findings.push("runtime-forbidden-membership");
+    return { valid: findings.length === 0, findings, roles, migratorInheritsOwner, runtimeLifecyclePrivileges: runtimeLifecycle, runtimeSchemaStatePrivileges: runtimeState };
+  } catch (error) { throw mapPostgresError(error, op); }
+}
+
+export async function verifyPostgresObjectGovernance(
+  connection: PostgresLowLevelConnection,
+  input: { readonly schemaNames?: readonly string[]; readonly securityDefinerAllowlist?: readonly string[] } = {},
+): Promise<PostgresObjectGovernanceReport> {
+  const schemas = [...(input.schemaNames ?? [])];
+  const rows = await connection.query<Record<string, unknown>>(
+    `SELECT n.nspname AS schema_name,c.relname AS object_name,pg_get_userbyid(c.relowner) AS owner,
+       has_table_privilege('tenantdb_runtime',c.oid,'TRUNCATE') AS runtime_truncate,
+       has_table_privilege('tenantdb_control',c.oid,'TRUNCATE') AS control_truncate
+     FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+     WHERE c.relkind IN ('r','p') AND n.nspname NOT IN ('pg_catalog','information_schema','tenantdb_control')
+       AND (cardinality($1::text[])=0 OR n.nspname=ANY($1::text[]))`, [schemas]);
+  const functions = await connection.query<Record<string, unknown>>(
+    `SELECT n.nspname AS schema_name,p.proname AS function_name,pg_get_function_identity_arguments(p.oid) AS args
+     FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+     WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog','information_schema','tenantdb_control')
+       AND (cardinality($1::text[])=0 OR n.nspname=ANY($1::text[]))`, [schemas]);
+  const defaults = await connection.query<{ present: boolean }>(
+    `SELECT EXISTS(SELECT 1 FROM pg_default_acl d JOIN pg_roles r ON r.oid=d.defaclrole JOIN pg_namespace n ON n.oid=d.defaclnamespace
+      WHERE r.rolname='tenantdb_owner' AND (cardinality($1::text[])=0 OR n.nspname=ANY($1::text[]))) AS present`, [schemas]);
   const findings: string[] = [];
-  if (!roles.tenantdb_owner!.exists || roles.tenantdb_owner!.login || roles.tenantdb_owner!.superuser || roles.tenantdb_owner!.bypassRls) findings.push("owner-role-shape");
-  if (!roles.tenantdb_migrator!.exists || !roles.tenantdb_migrator!.login || roles.tenantdb_migrator!.superuser || roles.tenantdb_migrator!.bypassRls) findings.push("migrator-role-shape");
-  if (!roles.tenantdb_runtime!.exists || !roles.tenantdb_runtime!.login || roles.tenantdb_runtime!.superuser || roles.tenantdb_runtime!.bypassRls) findings.push("runtime-role-shape");
-  if (!roles.tenantdb_control!.exists || !roles.tenantdb_control!.login || roles.tenantdb_control!.superuser || !roles.tenantdb_control!.bypassRls) findings.push("control-role-shape");
-  if (!runtimeLifecycle.SELECT || runtimeLifecycle.INSERT || runtimeLifecycle.UPDATE || runtimeLifecycle.DELETE) findings.push("runtime-lifecycle-grants");
-  if (runtimeState.SELECT || runtimeState.INSERT || runtimeState.UPDATE || runtimeState.DELETE) findings.push("runtime-schema-state-grants");
-  const migratorInheritsOwner = p.migrator_inherits_owner === true;
-  if (!migratorInheritsOwner) findings.push("migrator-owner-membership");
-  return { valid: findings.length === 0, findings, roles, migratorInheritsOwner, runtimeLifecyclePrivileges: runtimeLifecycle, runtimeSchemaStatePrivileges: runtimeState };
+  const ownerViolations: string[] = [];
+  for (const row of rows) {
+    const object = `${String(row.schema_name)}.${String(row.object_name)}`;
+    if (row.owner !== "tenantdb_owner") { ownerViolations.push(object); findings.push(`owner:${object}`); }
+    if (row.runtime_truncate === true) findings.push(`runtime-truncate:${object}`);
+    if (row.control_truncate === true) findings.push(`control-truncate:${object}`);
+  }
+  const allow = new Set(input.securityDefinerAllowlist ?? []);
+  const securityDefinerFunctions = functions.map((row) => `${String(row.schema_name)}.${String(row.function_name)}(${String(row.args ?? "")})`);
+  for (const name of securityDefinerFunctions) if (!allow.has(name)) findings.push(`security-definer:${name}`);
+  const sequences = await connection.query<Record<string, unknown>>(
+    `SELECT n.nspname AS schema_name,c.relname AS object_name,pg_get_userbyid(c.relowner) AS owner,
+       has_sequence_privilege('tenantdb_runtime',c.oid,'USAGE') AS runtime_usage,
+       has_sequence_privilege('tenantdb_control',c.oid,'USAGE') AS control_usage,
+       has_sequence_privilege('tenantdb_control',c.oid,'UPDATE') AS control_update
+     FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+     WHERE c.relkind='S' AND n.nspname NOT IN ('pg_catalog','information_schema','tenantdb_control')
+       AND (cardinality($1::text[])=0 OR n.nspname=ANY($1::text[]))`, [schemas]);
+  for (const row of sequences) {
+    const object = `${String(row.schema_name)}.${String(row.object_name)}`;
+    if (row.owner !== "tenantdb_owner") { ownerViolations.push(object); findings.push(`sequence-owner:${object}`); }
+    if (row.runtime_usage !== true) findings.push(`runtime-sequence-usage-missing:${object}`);
+    if (row.control_usage !== true || row.control_update !== true) findings.push(`control-sequence-privileges-missing:${object}`);
+  }
+  const executable = await connection.query<Record<string, unknown>>(
+    `SELECT n.nspname AS schema_name,p.proname AS function_name,pg_get_function_identity_arguments(p.oid) AS args,
+       has_function_privilege('tenantdb_runtime',p.oid,'EXECUTE') AS runtime_execute
+     FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+     WHERE n.nspname NOT IN ('pg_catalog','information_schema','tenantdb_control')
+       AND (cardinality($1::text[])=0 OR n.nspname=ANY($1::text[]))`, [schemas]);
+  for (const row of executable) {
+    const name = `${String(row.schema_name)}.${String(row.function_name)}(${String(row.args ?? "")})`;
+    if (row.runtime_execute === true && !allow.has(name)) findings.push(`runtime-function-execute-unapproved:${name}`);
+  }
+  const defaultPrivilegesPresent = defaults[0]?.present === true;
+  if (!defaultPrivilegesPresent) findings.push("tenant-owner-default-privileges-missing");
+  return { valid: findings.length === 0, findings, objectsChecked: rows.length, ownerViolations, securityDefinerFunctions, defaultPrivilegesPresent };
 }

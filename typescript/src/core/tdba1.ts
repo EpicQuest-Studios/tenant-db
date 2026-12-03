@@ -138,9 +138,34 @@ export function validateTdba1Header(header: TenantArtifactManifestHeader): Tenan
   return header;
 }
 
+
+function tableManifestForWire(value: unknown): unknown {
+  if (!Array.isArray(value)) return value;
+  return value.map((entry) => {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return entry;
+    const copy: Record<string, unknown> = { ...(entry as Record<string, unknown>) };
+    if (typeof copy.rowCount === "bigint") copy.rowCount = copy.rowCount.toString();
+    if (typeof copy.byteLength === "bigint") copy.byteLength = copy.byteLength.toString();
+    return copy;
+  });
+}
+
+function tableManifestFromWire(value: unknown): unknown {
+  if (!Array.isArray(value)) return value;
+  return value.map((entry) => {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return entry;
+    const copy: Record<string, unknown> = { ...(entry as Record<string, unknown>) };
+    if (typeof copy.rowCount === "string" || typeof copy.rowCount === "number") copy.rowCount = BigInt(copy.rowCount);
+    if (typeof copy.byteLength === "string" || typeof copy.byteLength === "number") copy.byteLength = BigInt(copy.byteLength);
+    return copy;
+  });
+}
+
 export function deserializeTdba1Header(document: unknown): TenantArtifactManifestHeader {
   try {
-    return validateTdba1Header(tenantArtifactManifestHeaderCodec.deserialize(document));
+    const parsed = tenantArtifactManifestHeaderCodec.deserialize(document) as unknown as Record<string, unknown>;
+    if (parsed.tableManifest !== undefined) parsed.tableManifest = tableManifestFromWire(parsed.tableManifest) as never;
+    return validateTdba1Header(parsed as unknown as TenantArtifactManifestHeader);
   } catch (error) {
     if (error instanceof TenantDbError) {
       throw error;
@@ -151,7 +176,9 @@ export function deserializeTdba1Header(document: unknown): TenantArtifactManifes
 
 export function canonicalTdba1HeaderJson(header: TenantArtifactManifestHeader): string {
   validateTdba1Header(header);
-  return canonicalJson(tenantArtifactManifestHeaderCodec.serialize(header));
+  const wire = { ...(header as unknown as Record<string, unknown>) };
+  if (wire.tableManifest !== undefined) wire.tableManifest = tableManifestForWire(wire.tableManifest) as never;
+  return canonicalJson(tenantArtifactManifestHeaderCodec.serialize(wire as unknown as TenantArtifactManifestHeader));
 }
 
 export function createTdba1EncryptionMaterial(): Tdba1EncryptionMaterial {

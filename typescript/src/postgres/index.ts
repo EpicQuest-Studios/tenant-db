@@ -12,3 +12,4 @@ export * from "./budget.js";
 export * from "./migration.js";
 export * from "./artifacts.js";
 export * from "./erasure.js";
+export * from "./schema-artifacts.js";

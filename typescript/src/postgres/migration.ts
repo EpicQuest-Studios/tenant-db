@@ -1,7 +1,7 @@
 import { createUuidV7, parseSchemaFingerprint, parseSchemaUnitId, type SchemaFingerprint, type SchemaUnitId } from "../core/ids.js";
 import { postgresError, quotePostgresIdentifier } from "./keys.js";
 import type { PostgresLowLevelConnection } from "./driver.js";
-import type { PostgresPool } from "./pool.js";
+import { validatePostgresConnectionConfig, type PostgresPool } from "./pool.js";
 import { SchemaReconciler, DesiredState, Duration, type SqlConnection, type SqlDataSource, type DatabaseMetadata } from "@epicquest-studios/schema-reconciler-core";
 import { PostgreSqlDialect } from "@epicquest-studios/schema-reconciler-postgresql";
 
@@ -75,17 +75,19 @@ export async function readPostgresSchemaState(connection: PostgresLowLevelConnec
 
 export async function claimPostgresSchemaUnits(
   connection: PostgresLowLevelConnection,
-  input: { workerId: string; limit: number; leaseMs: number; scope?: "postgres-query-shared" | "postgres-schema" },
+  input: { workerId: string; limit: number; leaseMs: number; scope?: "postgres-query-shared" | "postgres-schema"; schemaUnitIds?: readonly string[] },
 ): Promise<readonly PostgresSchemaClaim[]> {
   await connection.execute("BEGIN");
   try {
     const rows = await connection.query<Record<string, unknown>>(
       `SELECT * FROM tenantdb_control.tenant_schema_state
        WHERE ($1::text IS NULL OR scope=$1)
-         AND ((status IN ('pending','failed-retryable') AND target_version > coalesce(applied_version,-1))
+         AND (cardinality($3::text[])=0 OR schema_unit_id=ANY($3::text[]))
+         AND ((status='pending' AND target_version > coalesce(applied_version,-1))
+           OR (status='failed-retryable' AND target_version > coalesce(applied_version,-1) AND (next_retry_at IS NULL OR next_retry_at <= now()))
            OR (status IN ('claimed','reconciling','verifying') AND claim_expires_at < now()))
        ORDER BY schema_unit_id LIMIT $2 FOR UPDATE SKIP LOCKED`,
-      [input.scope ?? null, Math.max(1, input.limit)],
+      [input.scope ?? null, Math.max(1, input.limit), [...(input.schemaUnitIds ?? [])]],
     );
     const claims: PostgresSchemaClaim[] = [];
     for (const candidate of rows) {
@@ -135,13 +137,19 @@ export async function completePostgresSchemaClaim(
 
 export async function failPostgresSchemaClaim(
   connection: PostgresLowLevelConnection,
-  input: { schemaUnitId: SchemaUnitId; workerId: string; claimToken: string; final: boolean; message: string },
+  input: { schemaUnitId: SchemaUnitId; workerId: string; claimToken: string; final: boolean; message: string; maxAttempts?: number; backoffMs?: number },
 ): Promise<boolean> {
+  const state = await readPostgresSchemaState(connection, input.schemaUnitId);
+  const terminal = input.final || (input.maxAttempts !== undefined && (state?.attempts ?? 0) >= input.maxAttempts);
+  const backoffMs = input.backoffMs ?? 1000;
+  const jittered = Math.floor(backoffMs * Math.pow(2, Math.max(0, (state?.attempts ?? 1) - 1)) * (0.5 + Math.random() * 0.5));
   const rows = await connection.query<Record<string, unknown>>(
     `UPDATE tenantdb_control.tenant_schema_state
-     SET status=$4, claimed_by=NULL, claim_token=NULL, claim_expires_at=NULL, last_error=$5, updated_at=now()
+     SET status=$4, claimed_by=NULL, claim_token=NULL, claim_expires_at=NULL,
+         next_retry_at=CASE WHEN $4='failed-retryable' THEN now() + ($6::int * interval '1 millisecond') ELSE NULL END,
+         last_error=$5, updated_at=now()
      WHERE schema_unit_id=$1 AND claimed_by=$2 AND claim_token=$3::uuid RETURNING schema_unit_id`,
-    [input.schemaUnitId, input.workerId, input.claimToken, input.final ? "failed-final" : "failed-retryable", input.message.slice(0, 512)],
+    [input.schemaUnitId, input.workerId, input.claimToken, terminal ? "failed-final" : "failed-retryable", input.message.slice(0, 512), jittered],
   );
   return rows.length !== 0;
 }
@@ -184,7 +192,9 @@ class ReconcilerConnection implements SqlConnection {
 class ReconcilerDataSource implements SqlDataSource {
   constructor(private readonly pool: PostgresPool) {}
   async connect(): Promise<SqlConnection> {
-    return new ReconcilerConnection(await this.pool.acquire("postgres.reconciler.connect"), this.pool);
+    const connection = await this.pool.acquire("postgres.reconciler.connect");
+    await connection.execute("SET ROLE tenantdb_owner");
+    return new ReconcilerConnection(connection, this.pool);
   }
 }
 
@@ -206,7 +216,9 @@ export interface PostgresReconcileResult {
 }
 
 export class PostgresReconciliationExecutor {
-  constructor(private readonly pool: PostgresPool) {}
+  constructor(private readonly pool: PostgresPool) {
+    validatePostgresConnectionConfig(pool.config, "migrator");
+  }
   async reconcile(input: PostgresReconcileInput): Promise<PostgresReconcileResult> {
     await this.pool.withConnection(async (connection) => {
       await connection.execute(`CREATE SCHEMA IF NOT EXISTS ${quotePostgresIdentifier(input.namespace)}`);
@@ -230,53 +242,126 @@ export class PostgresReconciliationExecutor {
       changed: report.applied.length !== 0,
     };
   }
-}
 
-export async function seedPostgresSchemaWorkerPermits(connection: PostgresLowLevelConnection, count: number): Promise<void> {
-  for (let index = 0; index < count; index += 1) {
-    await connection.execute(`INSERT INTO tenantdb_control.schema_worker_permits(permit_index) VALUES ($1) ON CONFLICT DO NOTHING`, [index]);
+  /** Apply the mandatory tenant-object hardening through the migrator/owner path.
+   * Verification remains read-only and is performed separately by the control role. */
+  async hardenNamespace(namespace: string): Promise<void> {
+    await this.pool.withConnection(async (connection) => {
+      await connection.execute("SET ROLE tenantdb_owner");
+      const { applyPostgresRlsPolicy, postgresCanonicalTenantIndexSql } = await import("./rls.js");
+      const { applyPostgresTenantTableGrants } = await import("./roles.js");
+      const rows = await connection.query<{ table_name: string }>(
+        `SELECT c.relname AS table_name FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+         WHERE n.nspname=$1 AND c.relkind IN ('r','p') AND pg_get_userbyid(c.relowner)='tenantdb_owner'`, [namespace]);
+      for (const row of rows) {
+        await connection.execute(postgresCanonicalTenantIndexSql(namespace, row.table_name));
+        await applyPostgresRlsPolicy(connection, namespace, row.table_name);
+        await applyPostgresTenantTableGrants(connection, namespace, row.table_name);
+      }
+    }, "postgres.reconciler.harden");
   }
 }
 
+export async function seedPostgresSchemaWorkerPermits(connection: PostgresLowLevelConnection, count = 8): Promise<void> {
+  for (let index = 1; index <= count; index += 1) await connection.execute(`INSERT INTO tenantdb_control.migration_permit(permit_id) VALUES ($1) ON CONFLICT DO NOTHING`, [index]);
+}
+
 export async function acquirePostgresSchemaWorkerPermit(connection: PostgresLowLevelConnection, workerId: string, leaseMs: number): Promise<{ permitIndex: number; token: string } | undefined> {
+  const token = createUuidV7();
   const rows = await connection.query<Record<string, unknown>>(
-    `UPDATE tenantdb_control.schema_worker_permits
-     SET claimed_by=$1, claim_token=$2::uuid, claim_expires_at=$3, updated_at=now()
-     WHERE permit_index = (
-       SELECT permit_index FROM tenantdb_control.schema_worker_permits
-       WHERE claim_expires_at IS NULL OR claim_expires_at < now()
-       ORDER BY permit_index LIMIT 1 FOR UPDATE SKIP LOCKED
-     ) RETURNING permit_index`,
-    [workerId, createUuidV7(), new Date(Date.now() + leaseMs)],
-  );
-  const tokenRows = await connection.query<{ claim_token: string }>(`SELECT claim_token::text FROM tenantdb_control.schema_worker_permits WHERE permit_index=$1 AND claimed_by=$2`, [rows[0]?.permit_index ?? -1, workerId]);
-  return rows[0] === undefined || tokenRows[0] === undefined ? undefined : { permitIndex: Number(rows[0].permit_index), token: tokenRows[0].claim_token };
+    `UPDATE tenantdb_control.migration_permit
+     SET leased_by=$1, lease_token=$2::uuid, lease_expires_at=$3, updated_at=now()
+     WHERE permit_id = (SELECT permit_id FROM tenantdb_control.migration_permit
+       WHERE lease_expires_at IS NULL OR lease_expires_at < now() ORDER BY permit_id LIMIT 1 FOR UPDATE SKIP LOCKED)
+     RETURNING permit_id`, [workerId, token, new Date(Date.now() + leaseMs)]);
+  return rows[0] === undefined ? undefined : { permitIndex: Number(rows[0].permit_id), token };
+}
+
+export async function renewPostgresSchemaWorkerPermit(connection: PostgresLowLevelConnection, permitIndex: number, token: string, leaseMs: number): Promise<boolean> {
+  const rows = await connection.query<Record<string, unknown>>(`UPDATE tenantdb_control.migration_permit SET lease_expires_at=$3,updated_at=now() WHERE permit_id=$1 AND lease_token=$2::uuid RETURNING permit_id`, [permitIndex, token, new Date(Date.now() + leaseMs)]);
+  return rows.length !== 0;
 }
 
 export async function releasePostgresSchemaWorkerPermit(connection: PostgresLowLevelConnection, permitIndex: number, token: string): Promise<void> {
-  await connection.execute(`UPDATE tenantdb_control.schema_worker_permits SET claimed_by=NULL, claim_token=NULL, claim_expires_at=NULL, updated_at=now() WHERE permit_index=$1 AND claim_token=$2::uuid`, [permitIndex, token]);
+  await connection.execute(`UPDATE tenantdb_control.migration_permit SET leased_by=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=now() WHERE permit_id=$1 AND lease_token=$2::uuid`, [permitIndex, token]);
+}
+
+/** Mandatory pre-publish verification: no schema version is made current until every
+ * tenant table has canonical forced RLS and the target schema exists. */
+export async function verifyPostgresSchemaObjectsBeforeCurrent(connection: PostgresLowLevelConnection, schemaName: string): Promise<void> {
+  const { verifyPostgresRlsPolicy } = await import("./rls.js");
+  const rows = await connection.query<{ table_name: string; owner: string }>(
+    `SELECT c.relname AS table_name, pg_get_userbyid(c.relowner) AS owner FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind IN ('r','p')`, [schemaName]);
+  const findings: string[] = [];
+  const schemaRows = await connection.query<{ nspname: string }>(`SELECT nspname FROM pg_namespace WHERE nspname=$1`, [schemaName]);
+  if (schemaRows.length === 0) findings.push(`${schemaName}:schema-missing`);
+  for (const row of rows) {
+    if (row.owner !== "tenantdb_owner") {
+      // postgres-schema namespaces are tenant-private and every object there must be
+      // owner-held.  postgres-query reconciles the shared public schema, which can
+      // legitimately contain operator-owned non-tenant objects outside the unit.
+      if (schemaName !== "public") findings.push(`${schemaName}.${row.table_name}:owner-${row.owner}`);
+      continue;
+    }
+    const report = await verifyPostgresRlsPolicy(connection, schemaName, row.table_name);
+    if (!report.valid) findings.push(`${schemaName}.${row.table_name}:${report.findings.join(",")}`);
+  }
+  if (findings.length !== 0) throw postgresError("MIGRATION_FAILED", "postgres.migration.verify", "schema verification failed before current", false, { findings });
 }
 
 export class PostgresSchemaFleetScheduler {
-  constructor(private readonly pool: PostgresPool, private readonly executor: PostgresReconciliationExecutor, private readonly workerId: string, private readonly leaseMs = 30000) {}
+  constructor(
+    private readonly pool: PostgresPool,
+    private readonly executor: PostgresReconciliationExecutor,
+    private readonly workerId: string,
+    private readonly leaseMs = 30000,
+    private readonly maxAttempts = 5,
+  ) {}
+
   async runOnce(input: { limit?: number; scope?: "postgres-query-shared" | "postgres-schema"; desiredSchemaByUnit: Readonly<Record<string, string>> }): Promise<readonly PostgresReconcileResult[]> {
     const results: PostgresReconcileResult[] = [];
     await this.pool.withConnection(async (control) => {
-      const claims = await claimPostgresSchemaUnits(control, { workerId: this.workerId, limit: input.limit ?? 8, leaseMs: this.leaseMs, ...(input.scope === undefined ? {} : { scope: input.scope }) });
-      for (const claim of claims) {
-        const desired = input.desiredSchemaByUnit[claim.row.schemaUnitId];
-        if (desired === undefined) {
-          await failPostgresSchemaClaim(control, { schemaUnitId: claim.row.schemaUnitId, workerId: this.workerId, claimToken: claim.claimToken, final: false, message: "desired schema unavailable" });
-          continue;
+      await seedPostgresSchemaWorkerPermits(control);
+      const permit = await acquirePostgresSchemaWorkerPermit(control, this.workerId, this.leaseMs);
+      if (permit === undefined) return;
+      try {
+        const desiredUnitIds = Object.keys(input.desiredSchemaByUnit);
+        const claims = await claimPostgresSchemaUnits(control, { workerId: this.workerId, limit: input.limit ?? 8, leaseMs: this.leaseMs, schemaUnitIds: desiredUnitIds, ...(input.scope === undefined ? {} : { scope: input.scope }) });
+        for (const claim of claims) {
+          const desired = input.desiredSchemaByUnit[claim.row.schemaUnitId];
+          if (desired === undefined) {
+            await failPostgresSchemaClaim(control, { schemaUnitId: claim.row.schemaUnitId, workerId: this.workerId, claimToken: claim.claimToken, final: false, maxAttempts: this.maxAttempts, message: "desired schema unavailable" });
+            continue;
+          }
+          let leaseLost = false;
+          const renewal = setInterval(() => {
+            void (async () => {
+              const [rowOk, permitOk] = await Promise.all([
+                renewPostgresSchemaClaim(control, claim.row.schemaUnitId, this.workerId, claim.claimToken, this.leaseMs).catch(() => false),
+                renewPostgresSchemaWorkerPermit(control, permit.permitIndex, permit.token, this.leaseMs).catch(() => false),
+              ]);
+              if (!rowOk || !permitOk) leaseLost = true;
+            })();
+          }, Math.max(100, Math.floor(this.leaseMs / 3)));
+          try {
+            const result = await this.executor.reconcile({ schemaUnitId: claim.row.schemaUnitId, namespace: claim.row.schemaName, desiredSchemaSql: desired, targetVersion: claim.row.targetVersion });
+            if (leaseLost) throw postgresError("MIGRATION_FAILED", "postgres.scheduler.lease", "schema claim or worker permit lease was lost; cancellation is mandatory");
+            const permitStillValid = await renewPostgresSchemaWorkerPermit(control, permit.permitIndex, permit.token, this.leaseMs);
+            const claimStillValid = await renewPostgresSchemaClaim(control, claim.row.schemaUnitId, this.workerId, claim.claimToken, this.leaseMs);
+            if (!permitStillValid || !claimStillValid) throw postgresError("MIGRATION_FAILED", "postgres.scheduler.lease", "schema claim or worker permit lease was lost before verification");
+            await this.executor.hardenNamespace(claim.row.schemaName);
+            await verifyPostgresSchemaObjectsBeforeCurrent(control, claim.row.schemaName);
+            const completed = await completePostgresSchemaClaim(control, { schemaUnitId: claim.row.schemaUnitId, workerId: this.workerId, claimToken: claim.claimToken, appliedVersion: result.appliedVersion, fingerprint: result.schemaFingerprint });
+            if (!completed) throw postgresError("MIGRATION_FAILED", "postgres.scheduler.complete", "schema claim lease was lost before completion");
+            results.push(result);
+          } catch (error) {
+            await failPostgresSchemaClaim(control, { schemaUnitId: claim.row.schemaUnitId, workerId: this.workerId, claimToken: claim.claimToken, final: false, maxAttempts: this.maxAttempts, message: error instanceof Error ? error.message : "reconciliation failed" });
+          } finally {
+            clearInterval(renewal);
+          }
         }
-        try {
-          const result = await this.executor.reconcile({ schemaUnitId: claim.row.schemaUnitId, namespace: claim.row.schemaName, desiredSchemaSql: desired, targetVersion: claim.row.targetVersion });
-          const completed = await completePostgresSchemaClaim(control, { schemaUnitId: claim.row.schemaUnitId, workerId: this.workerId, claimToken: claim.claimToken, appliedVersion: result.appliedVersion, fingerprint: result.schemaFingerprint });
-          if (!completed) throw postgresError("MIGRATION_FAILED", "postgres.scheduler.complete", "schema claim lease was lost before completion");
-          results.push(result);
-        } catch (error) {
-          await failPostgresSchemaClaim(control, { schemaUnitId: claim.row.schemaUnitId, workerId: this.workerId, claimToken: claim.claimToken, final: false, message: error instanceof Error ? error.message : "reconciliation failed" });
-        }
+      } finally {
+        await releasePostgresSchemaWorkerPermit(control, permit.permitIndex, permit.token);
       }
     }, "postgres.scheduler.runOnce");
     return results;

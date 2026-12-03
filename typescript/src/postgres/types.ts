@@ -39,6 +39,15 @@ export interface PostgresRuntimeOptions {
   readonly production?: boolean;
   readonly expectedSessionUser?: string;
   readonly expectedSearchPath?: string;
+  /**
+   * Strong isolation is the default conformance profile. Unsafe raw SQL is an
+   * explicitly weaker non-conformance profile and must be paired with
+   * strongIsolation:false plus allowUnsafeRawSql:true.
+   */
+  readonly strongIsolation?: boolean;
+  readonly allowUnsafeRawSql?: boolean;
+  /** Optional startup topology budget; invalid topology fails construction. */
+  readonly connectionBudget?: PostgresConnectionBudgetDeclaration;
 }
 
 export interface PostgresPoolTelemetry {
@@ -116,6 +125,28 @@ export interface PostgresRoleVerificationReport {
   readonly migratorInheritsOwner: boolean;
   readonly runtimeLifecyclePrivileges: Readonly<Record<"SELECT" | "INSERT" | "UPDATE" | "DELETE", boolean>>;
   readonly runtimeSchemaStatePrivileges: Readonly<Record<"SELECT" | "INSERT" | "UPDATE" | "DELETE", boolean>>;
+}
+
+export interface PostgresObjectGovernanceReport {
+  readonly valid: boolean;
+  readonly findings: readonly string[];
+  readonly objectsChecked: number;
+  readonly ownerViolations: readonly string[];
+  readonly securityDefinerFunctions: readonly string[];
+  readonly defaultPrivilegesPresent: boolean;
+}
+
+export interface PostgresLifecycleOperationRow {
+  readonly operationId: string;
+  readonly idempotencyKey: string;
+  readonly tenantKey: TenantKey;
+  readonly kind: string;
+  readonly state: string;
+  readonly priorTenantState?: TenantLifecycleState;
+  readonly targetTenantState?: TenantLifecycleState;
+  readonly actorRef: string;
+  readonly reason: string;
+  readonly recordVersion: bigint;
 }
 
 export interface PostgresConnectionBudgetDeclaration {
@@ -198,6 +229,8 @@ export interface PostgresErasureResult {
   readonly checkpoints: readonly PostgresEraseCheckpoint[];
   readonly tombstoneRegistered: boolean;
   readonly evidenceHash: string;
+  /** Honest propagation state by copy class; absent means not claimed/propagated. */
+  readonly copyPropagation?: import("../core/records.js").CopyPropagation;
 }
 
 export const POSTGRES_SCHEMA_ISOLATION_DOCUMENTATION =

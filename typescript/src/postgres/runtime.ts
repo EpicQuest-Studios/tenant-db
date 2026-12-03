@@ -2,17 +2,18 @@ import { assertOperationCanStart, type CallOptions } from "../core/call-options.
 import { parseTenantId, parseTenantKey, type TenantKey } from "../core/ids.js";
 import type { ExecuteResult, SqlBindParameters, TenantDatabase, TenantTransaction, TransactionOptions } from "../core/tenant-api.js";
 import type { TenantContext } from "../core/ports.js";
+import { assertPostgresConnectionBudget } from "./budget.js";
 import { createPostgresJsPool, type PostgresLowLevelConnection } from "./driver.js";
 import { admitPostgresTenantTransaction } from "./control.js";
 import { mapPostgresError } from "./errors.js";
 import { postgresError } from "./keys.js";
-import { PostgresPool, validatePostgresRuntimeOptions } from "./pool.js";
+import { PostgresPool, validatePostgresConnectionConfig, validatePostgresRuntimeOptions } from "./pool.js";
 import type { PostgresRuntimeOptions, PostgresTenantContext } from "./types.js";
 
 function paramsOf(params: SqlBindParameters | undefined): readonly unknown[] {
   if (params === undefined) return [];
   if (Array.isArray(params)) return params as readonly unknown[];
-  throw postgresError("MIGRATION_FAILED", "postgres.bind", "postgres.js uses positional parameters; named object bind maps are not part of the PostgreSQL tenant API");
+  throw postgresError("TENANT_UNAUTHORIZED", "postgres.bind", "postgres.js uses positional parameters; named object bind maps are not part of the PostgreSQL tenant API");
 }
 
 function resultOf(rows: readonly unknown[] & { readonly count?: number }): ExecuteResult {
@@ -20,22 +21,102 @@ function resultOf(rows: readonly unknown[] & { readonly count?: number }): Execu
 }
 
 function txBeginSql(options: TransactionOptions | undefined): string {
-  if (options?.postgresIsolation === "serializable") {
-    throw postgresError("MIGRATION_FAILED", "postgres.transaction.begin", "serializable tenant transactions are unsupported in v1");
+  if (options?.postgresIsolation !== undefined) {
+    throw postgresError("TENANT_UNAUTHORIZED", "postgres.transaction.begin", "explicit PostgreSQL isolation overrides are unsupported in v1");
   }
-  if (options?.readOnly === true) return "BEGIN READ ONLY";
-  return "BEGIN READ WRITE";
+  if (options?.mode !== undefined) throw postgresError("TENANT_UNAUTHORIZED", "postgres.transaction.begin", "generic transaction mode overrides are unsupported in v1");
+  return options?.readOnly === true ? "BEGIN READ ONLY" : "BEGIN READ WRITE";
 }
+
+/** Replace comments and quoted content with spaces while preserving SQL shape. */
+function maskSql(sql: string): string {
+  let out = "";
+  let i = 0;
+  while (i < sql.length) {
+    const rest = sql.slice(i);
+    if (rest.startsWith("--")) {
+      const end = sql.indexOf("\n", i + 2);
+      const stop = end < 0 ? sql.length : end;
+      out += " ".repeat(stop - i);
+      i = stop;
+    } else if (rest.startsWith("/*")) {
+      const end = sql.indexOf("*/", i + 2);
+      const stop = end < 0 ? sql.length : end + 2;
+      out += " ".repeat(stop - i);
+      i = stop;
+    } else if (rest.startsWith("'")) {
+      const start = i;
+      i += 1;
+      while (i < sql.length) {
+        if (sql[i] === "'" && sql[i + 1] === "'") i += 2;
+        else if (sql[i] === "'") { i += 1; break; }
+        else i += 1;
+      }
+      out += " ".repeat(i - start);
+    } else if (rest.startsWith('"')) {
+      const start = i;
+      i += 1;
+      while (i < sql.length) {
+        if (sql[i] === '"' && sql[i + 1] === '"') i += 2;
+        else if (sql[i] === '"') { i += 1; break; }
+        else i += 1;
+      }
+      out += " ".repeat(i - start);
+    } else {
+      const dollar = /^\$[A-Za-z_0-9]*\$/.exec(rest);
+      if (dollar !== null) {
+        const tag = dollar[0];
+        const end = sql.indexOf(tag, i + tag.length);
+        const stop = end < 0 ? sql.length : end + tag.length;
+        out += " ".repeat(stop - i);
+        i = stop;
+      } else {
+        out += sql[i];
+        i += 1;
+      }
+    }
+  }
+  return out;
+}
+
+function splitStatements(masked: string): readonly string[] {
+  const parts = masked.split(";").map((part) => part.trim()).filter((part) => part.length !== 0);
+  return parts;
+}
+
+const FORBIDDEN_LEADING = /^(?:set|reset|begin|start|commit|rollback|end|savepoint|release|do|create|alter|drop|grant|revoke|truncate|comment|security|copy|listen|notify|unlisten|vacuum|analyze|call|execute|prepare|deallocate|discard|lock|checkpoint|cluster|reindex)\b/i;
+const FORBIDDEN_FUNCTION = /\b(?:set_config|pg_advisory_[a-z0-9_]*|pg_cancel_backend|pg_terminate_backend|pg_read_file|pg_read_binary_file|pg_write_file|pg_ls_dir|pg_stat_file|pg_reload_conf|lo_import|lo_export)\s*\(/i;
+const FORBIDDEN_SERVER_COPY = /\bcopy\b[\s\S]*\b(?:program|file|stdin|stdout)\b/i;
+
+/**
+ * SPEC-PG strong-profile SQL guard. This is deliberately fail-closed: only a
+ * single SELECT/WITH/VALUES/INSERT/UPDATE/DELETE statement is admitted, while
+ * session state, transaction control, privilege changes, advisory locks, DDL,
+ * server-file functions, COPY plumbing, and DO blocks are rejected even inside
+ * strings/comments cannot bypass the lexical mask.
+ */
+export function enforcePostgresStrongTenantSql(sql: string, op: string): void {
+  const masked = maskSql(sql);
+  const statements = splitStatements(masked);
+  if (statements.length !== 1) throw postgresError("TENANT_UNAUTHORIZED", op, "strong PostgreSQL tenant SQL must contain exactly one statement");
+  const statement = statements[0]!;
+  if (!/^(?:select|with|values|insert|update|delete)\b/i.test(statement) || FORBIDDEN_LEADING.test(statement) || FORBIDDEN_FUNCTION.test(statement) || FORBIDDEN_SERVER_COPY.test(statement) || /^\s*select[\s\S]*\binto\b/i.test(statement)) {
+    throw postgresError("TENANT_UNAUTHORIZED", op, "statement is forbidden in the strong PostgreSQL tenant-isolation profile");
+  }
+}
+
+interface PostgresTransactionCompletionState { completion: "open" | "committed" | "rolledback" }
 
 export class PostgresTenantTransaction implements TenantTransaction {
   private savepointCounter = 0;
-  private finished = false;
 
   constructor(
     private readonly connection: PostgresLowLevelConnection,
     private readonly context: PostgresTenantContext,
     private readonly isolation: "postgres-query" | "postgres-schema",
     private readonly outermost: boolean,
+    private readonly strongSql: boolean,
+    private readonly completion: PostgresTransactionCompletionState = { completion: "open" },
   ) {}
 
   static async open(
@@ -44,6 +125,7 @@ export class PostgresTenantTransaction implements TenantTransaction {
     isolation: "postgres-query" | "postgres-schema",
     options: TransactionOptions | undefined,
     op: string,
+    strongSql: boolean,
   ): Promise<PostgresTenantTransaction> {
     await connection.execute(txBeginSql(options));
     try {
@@ -53,7 +135,7 @@ export class PostgresTenantTransaction implements TenantTransaction {
         op,
         ...(context.schemaName === undefined ? {} : { expectedSchemaName: context.schemaName }),
       });
-      return new PostgresTenantTransaction(connection, context, isolation, true);
+      return new PostgresTenantTransaction(connection, context, isolation, true, strongSql);
     } catch (error) {
       await connection.execute("ROLLBACK").catch(() => 0n);
       throw error;
@@ -61,15 +143,37 @@ export class PostgresTenantTransaction implements TenantTransaction {
   }
 
   private assertActive(op: string): void {
-    if (this.finished) throw postgresError("DATABASE_CLOSED", op, "PostgreSQL transaction facade is closed");
+    if (this.completion.completion !== "open") throw postgresError("DATABASE_CLOSED", op, "PostgreSQL transaction facade is closed");
+  }
+
+  private guard(sql: string, op: string): void {
+    if (this.strongSql) enforcePostgresStrongTenantSql(sql, op);
+  }
+
+  private async verifyPinnedTenantContext(op: string): Promise<void> {
+    const rows = await this.connection.query<{ tenant_key: string | null }>(`SELECT current_setting('tenantdb.tenant_key', true) AS tenant_key`);
+    if (rows[0]?.tenant_key !== this.context.tenantKey) {
+      this.completion.completion = "rolledback";
+      await this.connection.execute("ROLLBACK").catch(() => 0n);
+      throw postgresError("TENANT_STATE_CONFLICT", op, "pinned tenant context changed or disappeared inside the transaction; rolled back fail-closed");
+    }
+  }
+
+  private async beforeStatement(sql: string, op: string): Promise<void> {
+    this.assertActive(op);
+    this.guard(sql, op);
+    paramsOf(undefined);
+    await this.verifyPinnedTenantContext(op);
   }
 
   async execute(sql: string, params?: SqlBindParameters, options?: CallOptions): Promise<ExecuteResult> {
     const op = "postgres.transaction.execute";
     assertOperationCanStart(options, op);
-    this.assertActive(op);
+    const args = paramsOf(params);
+    await this.beforeStatement(sql, op);
     try {
-      const rows = await this.connection.query<Record<string, unknown>>(sql, paramsOf(params)) as readonly Record<string, unknown>[] & { readonly count?: number };
+      const rows = await this.connection.query<Record<string, unknown>>(sql, args) as readonly Record<string, unknown>[] & { readonly count?: number };
+      await this.verifyPinnedTenantContext(op);
       return resultOf(rows);
     } catch (error) {
       throw mapPostgresError(error, op);
@@ -79,17 +183,28 @@ export class PostgresTenantTransaction implements TenantTransaction {
   async query<T = Record<string, unknown>>(sql: string, params?: SqlBindParameters, options?: CallOptions): Promise<readonly T[]> {
     const op = "postgres.transaction.query";
     assertOperationCanStart(options, op);
-    this.assertActive(op);
+    const args = paramsOf(params);
+    await this.beforeStatement(sql, op);
     try {
-      return await this.connection.query<T>(sql, paramsOf(params));
+      const rows = await this.connection.query<T>(sql, args);
+      await this.verifyPinnedTenantContext(op);
+      return rows;
     } catch (error) {
       throw mapPostgresError(error, op);
     }
   }
 
   async *stream<T = Record<string, unknown>>(sql: string, params?: SqlBindParameters, options?: CallOptions): AsyncIterable<T> {
-    const rows = await this.query<T>(sql, params, options);
-    for (const row of rows) yield row;
+    const op = "postgres.transaction.stream";
+    assertOperationCanStart(options, op);
+    const args = paramsOf(params);
+    await this.beforeStatement(sql, op);
+    try {
+      for await (const row of this.connection.cursor<T>(sql, args, 64)) yield row;
+      await this.verifyPinnedTenantContext(op);
+    } catch (error) {
+      throw mapPostgresError(error, op);
+    }
   }
 
   async transaction<T>(callback: (transaction: TenantTransaction) => T | Promise<T>, options?: TransactionOptions, callOptions?: CallOptions): Promise<T> {
@@ -97,12 +212,12 @@ export class PostgresTenantTransaction implements TenantTransaction {
     assertOperationCanStart(callOptions, op);
     this.assertActive(op);
     if (options?.readOnly !== undefined || options?.postgresIsolation !== undefined || options?.mode !== undefined) {
-      throw postgresError("MIGRATION_FAILED", op, "nested PostgreSQL savepoints inherit the outer transaction mode");
+      throw postgresError("TENANT_UNAUTHORIZED", op, "nested PostgreSQL savepoints inherit the outer transaction mode");
     }
     this.savepointCounter += 1;
     const name = `tenantdb_sp_${this.savepointCounter}`;
     await this.connection.execute(`SAVEPOINT ${name}`);
-    const nested = new PostgresTenantTransaction(this.connection, this.context, this.isolation, false);
+    const nested = new PostgresTenantTransaction(this.connection, this.context, this.isolation, false, this.strongSql, this.completion);
     try {
       const value = await callback(nested);
       await this.connection.execute(`RELEASE SAVEPOINT ${name}`);
@@ -115,14 +230,15 @@ export class PostgresTenantTransaction implements TenantTransaction {
   }
 
   async commit(): Promise<void> {
-    if (!this.outermost || this.finished) return;
-    this.finished = true;
+    if (!this.outermost || this.completion.completion === "committed") return;
+    if (this.completion.completion === "rolledback") throw postgresError("DATABASE_CLOSED", "postgres.transaction.commit", "PostgreSQL transaction was already rolled back fail-closed");
+    this.completion.completion = "committed";
     await this.connection.execute("COMMIT");
   }
 
   async rollback(): Promise<void> {
-    if (!this.outermost || this.finished) return;
-    this.finished = true;
+    if (!this.outermost || this.completion.completion !== "open") return;
+    this.completion.completion = "rolledback";
     await this.connection.execute("ROLLBACK").catch(() => 0n);
   }
 }
@@ -141,15 +257,14 @@ class PostgresTenantDatabaseFacade implements TenantDatabase {
   async *stream<T = Record<string, unknown>>(sql: string, params?: SqlBindParameters, options?: CallOptions): AsyncIterable<T> {
     const connection = await this.runtime.pool.acquire("postgres.tenant.stream");
     let transaction: PostgresTenantTransaction | undefined;
+    let committed = false;
     try {
       transaction = await this.runtime.openTenantTransaction(connection, this.tenantContext, undefined, "postgres.tenant.stream");
-      const rows = await transaction.query<T>(sql, params, options);
-      for (const row of rows) yield row;
+      for await (const row of transaction.stream<T>(sql, params, options)) yield row;
       await transaction.commit();
-    } catch (error) {
-      if (transaction !== undefined) await transaction.rollback();
-      throw error;
+      committed = true;
     } finally {
+      if (!committed && transaction !== undefined) await transaction.rollback();
       await this.runtime.pool.release(connection);
     }
   }
@@ -162,17 +277,21 @@ class PostgresTenantDatabaseFacade implements TenantDatabase {
 export class PostgresTenantRuntime {
   readonly pool: PostgresPool;
   private readonly releaseMode;
+  private readonly strongSql: boolean;
   private closed = false;
 
   constructor(readonly options: PostgresRuntimeOptions) {
     const validated = validatePostgresRuntimeOptions(options);
+    const strongIsolation = options.strongIsolation ?? true;
+    const unsafe = options.allowUnsafeRawSql === true;
+    if (strongIsolation && unsafe) throw postgresError("TENANT_UNAUTHORIZED", "postgres.runtime.validate", "allowUnsafeRawSql cannot be combined with the strong isolation profile");
+    if (!strongIsolation && !unsafe) throw postgresError("TENANT_UNAUTHORIZED", "postgres.runtime.validate", "weakening PostgreSQL isolation requires explicit allowUnsafeRawSql:true");
+    if (unsafe && validated.profile !== "arbitrary-raw-sql") throw postgresError("TENANT_UNAUTHORIZED", "postgres.runtime.validate", "unsafe raw SQL requires the arbitrary-raw-sql pool profile");
+    if (options.connectionBudget !== undefined) assertPostgresConnectionBudget(options.connectionBudget);
+    validatePostgresConnectionConfig(options.connection, "runtime", { profile: validated.profile, releaseMode: validated.releaseMode, closedProfileProof: options.closedProfileProof === true });
+    this.strongSql = strongIsolation;
     this.releaseMode = validated.releaseMode;
-    this.pool = new PostgresPool(
-      createPostgresJsPool(options.connection),
-      options.connection,
-      this.releaseMode,
-      options.expectedSearchPath,
-    );
+    this.pool = new PostgresPool(createPostgresJsPool(options.connection), options.connection, this.releaseMode, options.expectedSearchPath);
   }
 
   private validateContext(context: TenantContext | PostgresTenantContext, op: string): PostgresTenantContext {
@@ -191,7 +310,7 @@ export class PostgresTenantRuntime {
   async openTenantTransaction(connection: PostgresLowLevelConnection, contextInput: TenantContext | PostgresTenantContext, options: TransactionOptions | undefined, op: string): Promise<PostgresTenantTransaction> {
     const context = this.validateContext(contextInput, op);
     try {
-      return await PostgresTenantTransaction.open(connection, context, this.options.isolation, options, op);
+      return await PostgresTenantTransaction.open(connection, context, this.options.isolation, options, op, this.strongSql);
     } catch (error) {
       this.pool.recordLifecycleGuardFailure();
       throw error instanceof Error ? error : mapPostgresError(error, op);

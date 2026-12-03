@@ -27,7 +27,13 @@ export function mapPostgresError(error: unknown, op: string): TenantDbError {
   }
   const state = sqlState(error);
   const driver = driverCode(error);
-  let code: ErrorCode = "MIGRATION_FAILED";
+  let code: ErrorCode = op.includes("migration") || op.includes("reconcil") || op.includes("scheduler")
+    ? "MIGRATION_FAILED"
+    : op.includes("restore")
+      ? "RESTORE_FAILED"
+      : op.includes("export") || op.includes("backup")
+        ? "BACKUP_FAILED"
+        : "TENANT_UNAUTHORIZED";
   let retryable = false;
   let message = "PostgreSQL statement failed";
   if (state === "42501" || state === "28000" || state === "28P01") {
@@ -57,7 +63,7 @@ export function mapPostgresError(error: unknown, op: string): TenantDbError {
     retryable = true;
     message = "PostgreSQL pool or query timeout";
   } else if (state === "25006") {
-    code = "MIGRATION_FAILED";
+    code = "TENANT_UNAUTHORIZED";
     message = "PostgreSQL read-only transaction rejected a write";
   }
   return new TenantDbError(code, {

@@ -104,12 +104,16 @@ export function validatePostgresRuntimeOptions(options: PostgresRuntimeOptions):
   return { releaseMode, profile };
 }
 
-export function validatePostgresConnectionConfig(config: PostgresConnectionConfig, purpose: "runtime" | "control" | "migrator" | "operator"): void {
+export function validatePostgresConnectionConfig(
+  config: PostgresConnectionConfig,
+  purpose: "runtime" | "control" | "migrator" | "operator",
+  options: { readonly profile?: PostgresPoolProfile; readonly releaseMode?: PostgresReleaseMode; readonly closedProfileProof?: boolean } = {},
+): void {
   const compatibility = evaluatePoolerCompatibility({
     poolerMode: config.poolerMode ?? "direct",
-    releaseMode: "strict",
-    profile: purpose === "migrator" ? "closed-tenant-api" : "arbitrary-raw-sql",
-    closedProfileProof: purpose === "migrator",
+    releaseMode: options.releaseMode ?? "strict",
+    profile: options.profile ?? (purpose === "migrator" || purpose === "control" ? "closed-tenant-api" : "arbitrary-raw-sql"),
+    closedProfileProof: options.closedProfileProof ?? (purpose === "migrator" || purpose === "control"),
     purpose,
   });
   if (!compatibility.supported) {

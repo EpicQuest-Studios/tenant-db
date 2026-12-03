@@ -10,7 +10,7 @@ const databaseUrl = process.env.TENANTDB_PG_URL;
 
 test("postgres-3 vector files use the executable top-level vector schema", async () => {
   const loaded = await loadVectorDirectory(vectors);
-  assert.equal(loaded.length, 18);
+  assert.equal(loaded.length, 25);
   assert.equal(loaded.every((vector) => vector.phase === "postgres-3" && vector.backend === "postgres"), true);
 });
 
