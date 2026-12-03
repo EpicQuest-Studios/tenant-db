@@ -249,3 +249,5 @@ jobs:
           node --input-type=module -e "import { writeFile } from 'node:fs/promises'; import { runPostgresVectorDirectory, postgresMachineReadableReportJson } from './typescript/dist/testing/index.js'; const report = await runPostgresVectorDirectory('spec/conformance/vectors/postgres', process.env.TENANTDB_PG_URL); await writeFile('/tmp/ts-postgres-report.json', postgresMachineReadableReportJson(report)); if (report.failed !== 0 || report.skipped !== 0) process.exit(1);"
       - name: Diff normalized reports
         run: node .github/scripts/compare-postgres-reports.mjs /tmp/ts-postgres-report.json /tmp/go-postgres-report.json /tmp/ts-postgres-normalized.json /tmp/go-postgres-normalized.json
+      - name: Verify bidirectional postgres-copy-bundle artifact exchange
+        run: node .github/scripts/verify-postgres-artifact-exchange.mjs --out /tmp/postgres-tdba1-artifact-exchange-report.json

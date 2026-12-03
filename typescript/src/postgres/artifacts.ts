@@ -118,10 +118,14 @@ export async function exportPostgresTenantBundle(
     const entries: { name: string; data: Uint8Array }[] = [];
     const tableManifest: TableArtifactEntry[] = [];
     const embeddedTables: Record<string, unknown>[] = [];
+    const exclusions: Record<string, unknown>[] = [];
+    const snapshotId = String((await connection.query<{ snapshot: string }>(`SELECT pg_current_snapshot()::text AS snapshot`))[0]?.snapshot ?? "");
+    if (snapshotId.length === 0) throw postgresError("ARTIFACT_CORRUPT", "postgres.export.snapshot", "postgres copy snapshot identifier is absent");
     let ordinal = 0;
     for (const table of tables) {
       if (table.include === false) {
         tableManifest.push({ table: table.logicalName, ...(table.tenantKeyColumn === undefined ? {} : { tenantKeyColumn: table.tenantKeyColumn }), exportOrder: table.exportOrder, eraseOrder: table.eraseOrder, rowCount: 0n, byteLength: 0n, checksumSha256: "0".repeat(64), foreignKeys: [], includeInArtifact: false, ...(table.exclusionReason === undefined ? {} : { exclusionReason: table.exclusionReason }) });
+        exclusions.push({ table: table.logicalName, reason: table.exclusionReason ?? "excluded by tenant data inventory" });
         continue;
       }
       ordinal += 1;
@@ -138,10 +142,24 @@ export async function exportPostgresTenantBundle(
       entries.push({ name: memberName, data });
       const digest = sha256(data);
       tableManifest.push({ table: table.logicalName, ...(table.tenantKeyColumn === undefined ? {} : { tenantKeyColumn: table.tenantKeyColumn }), exportOrder: table.exportOrder, eraseOrder: table.eraseOrder, rowCount, byteLength: BigInt(data.length), checksumSha256: digest, foreignKeys: [], includeInArtifact: true });
-      embeddedTables.push({ table: table.logicalName, member: memberName, rowCount: Number(rowCount), sha256: digest, tenantKeyColumn: table.tenantKeyColumn ?? null, exportOrder: table.exportOrder, eraseOrder: table.eraseOrder });
+      embeddedTables.push({ schema: table.schemaName, table: table.tableName, member: memberName, columns: [...columns], ...(table.tenantKeyColumn === undefined ? {} : { tenantKeyColumn: table.tenantKeyColumn }), rowCount: Number(rowCount), byteLength: data.length, sha256: digest });
     }
     const artifactId = input.artifactId ?? createUuidV7();
-    entries.push({ name: "manifest.json", data: canonicalJsonBytes({ formatVersion: 1, artifactId, artifactKind: "postgres-copy-bundle", tenantKey, isolation: input.isolation, tables: embeddedTables } as never) });
+    const createdAt = new Date().toISOString();
+    entries.push({ name: "manifest.json", data: canonicalJsonBytes({
+      format: "postgres-copy-bundle/v1",
+      formatVersion: 1,
+      artifactId,
+      artifactKind: "postgres-copy-bundle",
+      tenantKey,
+      isolation: input.isolation,
+      inventoryVersion: input.inventory.inventoryVersion,
+      snapshotId,
+      createdAt,
+      csv: { format: "postgres-copy-csv", header: true, null: "\\N", quote: "all" },
+      tables: embeddedTables,
+      exclusions,
+    } as never) });
     const payload = buildTdbtar1Archive(entries);
     validateTdbtar1Archive(payload);
     const encrypted = input.encryption !== undefined;
@@ -162,7 +180,7 @@ export async function exportPostgresTenantBundle(
       ...(input.encryption === undefined ? {} : { encryption: input.encryption }),
       payloadByteLength: BigInt(payload.length),
       ...(encrypted ? {} : { payloadSha256: sha256(payload) }),
-      createdAt: new Date().toISOString() as never,
+      createdAt: createdAt as never,
     };
     const encoded = encodeTdba1Envelope(manifest, payload, { ...(input.encryptionMaterial === undefined ? {} : { encryptionMaterial: input.encryptionMaterial }) });
     await connection.execute("COMMIT");
@@ -219,6 +237,13 @@ export async function restorePostgresTenantBundle(
   if (embedded.formatVersion !== 1 || embedded.artifactId !== first.header.artifactId || embedded.tenantKey !== artifactTenantKey || !Array.isArray(embedded.tables)) {
     throw postgresError("ARTIFACT_CORRUPT", "postgres.restore.manifest", "embedded copy-bundle manifest is inconsistent with the envelope");
   }
+  const portable = embedded.format === "postgres-copy-bundle/v1";
+  if (portable) {
+    const csv = embedded.csv as Record<string, unknown> | undefined;
+    if (embedded.artifactKind !== "postgres-copy-bundle" || embedded.isolation !== input.isolation || csv?.format !== "postgres-copy-csv" || csv.header !== true || csv.null !== "\\N" || csv.quote !== "all") {
+      throw postgresError("ARTIFACT_FORMAT_UNSUPPORTED", "postgres.restore.manifest", "portable postgres copy-bundle manifest profile is unsupported");
+    }
+  }
   const tables = embedded.tables as readonly Record<string, unknown>[];
   const stage = `tdb_stage_${randomBytes(8).toString("hex")}`;
   const restored: string[] = [];
@@ -247,7 +272,7 @@ export async function restorePostgresTenantBundle(
     // what allows the apply phase to delete in reverse dependency order and
     // insert in inventory/dependency order as one atomic publication.
     for (const [tableIndex, table] of tables.entries()) {
-      const logical = String(table.table);
+      const logical = typeof table.schema === "string" && table.schema.length !== 0 ? `${table.schema}.${String(table.table)}` : String(table.table);
       const member = String(table.member);
       const expectedMember = `tables/${String(tableIndex + 1).padStart(6, "0")}.csv`;
       if (!/^tables\/\d{6}\.csv$/.test(member) || member !== expectedMember) throw postgresError("ARTIFACT_CORRUPT", "postgres.restore.manifest", `artifact member ${member} is not the contiguous ordinal ${expectedMember}`);
@@ -257,11 +282,16 @@ export async function restorePostgresTenantBundle(
       if (info === undefined) throw postgresError("ARTIFACT_CORRUPT", "postgres.restore.manifest", `artifact member ${member} is absent`);
       const csv = entryData(first.payload, member, info.dataOffset, info.byteLength);
       if (sha256(csv) !== table.sha256) throw postgresError("ARTIFACT_CORRUPT", "postgres.restore.manifest", `artifact member ${member} checksum mismatch`);
-      const source = splitInventoryTableName(logical, first.header.schemaName ?? "public");
+      if (typeof table.byteLength === "number" && table.byteLength !== csv.length) throw postgresError("ARTIFACT_CORRUPT", "postgres.restore.manifest", `artifact member ${member} byte length mismatch`);
+      const source = typeof table.schema === "string" && table.schema.length !== 0
+        ? { schemaName: table.schema, tableName: String(table.table) }
+        : splitInventoryTableName(logical, first.header.schemaName ?? "public");
       const targetSchema = input.isolation === "postgres-schema" ? input.targetSchemaName ?? first.header.schemaName : source.schemaName;
       if (targetSchema === undefined) throw postgresError("RESTORE_FAILED", "postgres.restore.staging", "postgres-schema restore requires a target schema");
       await connection.execute(`CREATE TABLE ${quotePostgresQualifiedName(stage, source.tableName)} (LIKE ${quotePostgresQualifiedName(targetSchema, source.tableName)} INCLUDING DEFAULTS INCLUDING GENERATED INCLUDING IDENTITY)`);
-      await connection.copyFromStdin(`COPY ${quotePostgresQualifiedName(stage, source.tableName)} FROM STDIN WITH (${POSTGRES_COPY_CSV_SETTINGS})`, (async function*(){ yield csv; })());
+      const artifactColumns = Array.isArray(table.columns) ? table.columns.map(String) : undefined;
+      const copyColumns = artifactColumns === undefined ? "" : ` (${artifactColumns.map(quotePostgresIdentifier).join(", ")})`;
+      await connection.copyFromStdin(`COPY ${quotePostgresQualifiedName(stage, source.tableName)}${copyColumns} FROM STDIN WITH (${POSTGRES_COPY_CSV_SETTINGS})`, (async function*(){ yield csv; })());
       const countRows = await connection.query<{ n: bigint }>(`SELECT count(*)::bigint AS n FROM ${quotePostgresQualifiedName(stage, source.tableName)}`);
       const stagedCount = countRows[0]?.n ?? 0n;
       if (stagedCount !== BigInt(String(table.rowCount))) throw postgresError("ARTIFACT_CORRUPT", "postgres.restore.validate", `restored row count mismatch for ${logical}`);
@@ -271,6 +301,7 @@ export async function restorePostgresTenantBundle(
         await connection.execute(`UPDATE ${quotePostgresQualifiedName(stage, source.tableName)} SET ${quotePostgresIdentifier(tenantKeyColumn)}=$1::uuid`, [targetTenantKey]);
       }
       const columns = await tableColumns(connection, targetSchema, source.tableName);
+      if (artifactColumns !== undefined && artifactColumns.join("\u0000") !== columns.join("\u0000")) throw postgresError("ARTIFACT_FORMAT_UNSUPPORTED", "postgres.restore.manifest", `artifact column layout for ${logical} does not match the restore target`);
       stagedTables.push({ logical, source, targetSchema, ...(tenantKeyColumn === undefined ? {} : { tenantKeyColumn }), columns, stagedCount });
     }
 

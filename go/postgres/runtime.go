@@ -200,6 +200,16 @@ func (tx *Tx) validateActive() error {
 
 var errForbiddenTenantSQL = errors.New("SQL statement is outside the tenant-safe scoped profile")
 
+// tenantSQLAdmissionError maps every closed-profile SQL rejection to the stable
+// authorization contract. Callers must not be able to distinguish parser denial
+// from database privilege denial, and conformance requires TENANT_UNAUTHORIZED.
+func tenantSQLAdmissionError(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return core.WrapError(core.ErrorCodeTenantUnauthorized, op, "SQL statement is outside the authorized tenant profile", false, err)
+}
+
 // validateTenantSQL parses SQL with the real PostgreSQL grammar and admits
 // only one tenant data statement in the closed strong-isolation profile. This
 // is deliberately not a handwritten lexer: comments, quoted strings,
@@ -431,7 +441,7 @@ func (tx *Tx) Exec(ctx context.Context, query string, args ...any) (CommandTag, 
 		return CommandTag{}, err
 	}
 	if err := validateTenantSQL(query, tx.allowUnsafe); err != nil {
-		return CommandTag{}, err
+		return CommandTag{}, tenantSQLAdmissionError(op, err)
 	}
 	tag, err := tx.tx.Exec(ctx, query, args...)
 	if err != nil {
@@ -454,7 +464,7 @@ func (tx *Tx) Query(ctx context.Context, query string, args []any, fn func(*Rows
 		return fmt.Errorf("rows callback must not be nil")
 	}
 	if err := validateTenantSQL(query, tx.allowUnsafe); err != nil {
-		return err
+		return tenantSQLAdmissionError(op, err)
 	}
 	raw, err := tx.tx.Query(ctx, query, args...)
 	if err != nil {
@@ -478,7 +488,7 @@ func (tx *Tx) QueryRow(ctx context.Context, query string, args []any, dest ...an
 		return err
 	}
 	if err := validateTenantSQL(query, tx.allowUnsafe); err != nil {
-		return err
+		return tenantSQLAdmissionError(op, err)
 	}
 	if err := tx.tx.QueryRow(ctx, query, args...).Scan(dest...); err != nil {
 		return classifyPGError(op, err)

@@ -24,8 +24,8 @@ func TestSharedPostgresVectorFilesUseExecutableSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(loaded) != 18 {
-		t.Fatalf("postgres vector count=%d, want 18", len(loaded))
+	if len(loaded) != 25 {
+		t.Fatalf("postgres vector count=%d, want 25", len(loaded))
 	}
 	for _, item := range loaded {
 		v := item.Vector
@@ -45,7 +45,7 @@ func TestSharedPostgresVectorsPass(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunPostgresVectors: %v", err)
 	}
-	if report.VectorCount != 18 || report.Passed != 18 || report.Failed != 0 || report.Skipped != 0 || report.Status != OutcomePass {
+	if report.VectorCount != 25 || report.Passed != 25 || report.Failed != 0 || report.Skipped != 0 || report.Status != OutcomePass {
 		data, _ := json.Marshal(report)
 		t.Fatalf("postgres-3 report mismatch: total=%d passed=%d failed=%d skipped=%d status=%s report=%s", report.VectorCount, report.Passed, report.Failed, report.Skipped, report.Status, data)
 	}

@@ -126,6 +126,26 @@ export const POSTGRES_CONTROL_SCHEMA_SQL = [
     record_version bigint NOT NULL DEFAULT 1
   )`,
   `CREATE INDEX IF NOT EXISTS artifact_catalog_tenant_idx ON tenantdb_control.artifact_catalog(tenant_key)`,
+  `ALTER TABLE tenantdb_control.artifact_catalog ADD COLUMN IF NOT EXISTS purpose text`,
+  `ALTER TABLE tenantdb_control.artifact_catalog ADD COLUMN IF NOT EXISTS state text`,
+  `ALTER TABLE tenantdb_control.artifact_catalog ADD COLUMN IF NOT EXISTS locator_uri text`,
+  `ALTER TABLE tenantdb_control.artifact_catalog ADD COLUMN IF NOT EXISTS retain_until timestamptz`,
+  `ALTER TABLE tenantdb_control.artifact_catalog ADD COLUMN IF NOT EXISTS created_at timestamptz`,
+  `ALTER TABLE tenantdb_control.artifact_catalog ADD COLUMN IF NOT EXISTS validated_at timestamptz`,
+  `ALTER TABLE tenantdb_control.artifact_catalog ADD COLUMN IF NOT EXISTS purged_at timestamptz`,
+  `DO $$
+  BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='tenantdb_control' AND table_name='artifact_catalog' AND column_name='artifact_kind') THEN
+      ALTER TABLE tenantdb_control.artifact_catalog
+        ALTER COLUMN artifact_kind DROP NOT NULL,
+        ALTER COLUMN format_version DROP NOT NULL,
+        ALTER COLUMN payload_sha256 DROP NOT NULL,
+        ALTER COLUMN encryption_mode DROP NOT NULL,
+        ALTER COLUMN produced_by DROP NOT NULL,
+        ALTER COLUMN produced_at DROP NOT NULL,
+        ALTER COLUMN immutable DROP NOT NULL;
+    END IF;
+  END $$`,
   `CREATE TABLE IF NOT EXISTS tenantdb_control.download_grants (
     grant_id text PRIMARY KEY,
     artifact_id text NOT NULL,
@@ -161,6 +181,15 @@ export const POSTGRES_CONTROL_SCHEMA_SQL = [
     record_version bigint NOT NULL DEFAULT 1,
     UNIQUE (kind, tenant_key, idempotency_key)
   )`,
+  `ALTER TABLE tenantdb_control.lifecycle_operations ADD COLUMN IF NOT EXISTS tenant_id_hash text`,
+  `ALTER TABLE tenantdb_control.lifecycle_operations ADD COLUMN IF NOT EXISTS prior_tenant_state text`,
+  `ALTER TABLE tenantdb_control.lifecycle_operations ADD COLUMN IF NOT EXISTS error_code text`,
+  `ALTER TABLE tenantdb_control.lifecycle_operations ADD COLUMN IF NOT EXISTS approval_ref text`,
+  `ALTER TABLE tenantdb_control.lifecycle_operations ADD COLUMN IF NOT EXISTS completed_at timestamptz`,
+  `ALTER TABLE tenantdb_control.lifecycle_operations ADD COLUMN IF NOT EXISTS record_version bigint NOT NULL DEFAULT 1`,
+  `ALTER TABLE tenantdb_control.lifecycle_operations ALTER COLUMN operation_id TYPE uuid USING operation_id::uuid`,
+  `ALTER TABLE tenantdb_control.lifecycle_operations DROP CONSTRAINT IF EXISTS lifecycle_operations_idempotency_key_key`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS lifecycle_operations_kind_tenant_key_idempotency_key_idx ON tenantdb_control.lifecycle_operations(kind,tenant_key,idempotency_key)`,
   `RESET ROLE`,
 ] as const;
 

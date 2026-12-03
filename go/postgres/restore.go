@@ -251,6 +251,9 @@ func (cp *ControlPlane) RestoreQueryTenant(ctx context.Context, src io.Reader, o
 	if bundle.TenantKey.Validate() != nil || bundle.SnapshotID == "" {
 		return nil, core.NewError(core.ErrorCodeArtifactFormatUnsupported, op, "unsupported copy bundle manifest", false)
 	}
+	if bundle.ArtifactID == "" || bundle.ArtifactID != readResult.Manifest.ArtifactId {
+		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, op, "artifact envelope id does not match the authenticated bundle manifest", false)
+	}
 	if readResult.Manifest.TenantKey == nil || *readResult.Manifest.TenantKey != bundle.TenantKey || readResult.Manifest.Engine != core.EnginePostgres || readResult.Manifest.Isolation != core.IsolationPostgresQuery {
 		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, op, "artifact envelope tenant or engine scope does not match the authenticated bundle manifest", false)
 	}

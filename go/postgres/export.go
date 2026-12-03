@@ -35,7 +35,8 @@ type copyBundleExclusion struct {
 }
 
 type copyBundleManifest struct {
-	Format               string                  `json:"format"`
+	Format               string
+	ArtifactID           core.ArtifactId
 	TenantKey            core.TenantKey          `json:"tenantKey"`
 	InventoryVersion     string                  `json:"inventoryVersion"`
 	SchemaUnitID         core.SchemaUnitId       `json:"schemaUnitId,omitempty"`
@@ -68,6 +69,7 @@ type copyBundleWireTable struct {
 type copyBundleWireManifest struct {
 	Format               string                  `json:"format"`
 	FormatVersion        int                     `json:"formatVersion"`
+	ArtifactID           core.ArtifactId         `json:"artifactId,omitempty"`
 	ArtifactKind         core.ArtifactKind       `json:"artifactKind"`
 	TenantKey            core.TenantKey          `json:"tenantKey"`
 	Isolation            core.IsolationMode      `json:"isolation"`
@@ -86,7 +88,7 @@ func manifestJSONNumber(value int64) json.Number { return json.Number(fmt.Sprint
 
 func canonicalCopyBundleManifestBytes(bundle copyBundleManifest) ([]byte, error) {
 	wire := copyBundleWireManifest{
-		Format: "postgres-copy-bundle/v1", FormatVersion: 1, ArtifactKind: core.ArtifactKindPostgresCopyBundle,
+		Format: "postgres-copy-bundle/v1", FormatVersion: 1, ArtifactID: bundle.ArtifactID, ArtifactKind: core.ArtifactKindPostgresCopyBundle,
 		TenantKey: bundle.TenantKey, Isolation: core.IsolationPostgresQuery, InventoryVersion: bundle.InventoryVersion,
 		SchemaUnitID: bundle.SchemaUnitID, SchemaFingerprint: bundle.SchemaFingerprint, SnapshotID: bundle.SnapshotID,
 		CreatedAt:  bundle.CreatedAt.UTC().Truncate(time.Millisecond),
@@ -118,7 +120,7 @@ func decodeCopyBundleManifest(data []byte) (copyBundleManifest, error) {
 		return copyBundleManifest{}, fmt.Errorf("unsupported copy bundle CSV profile")
 	}
 	out := copyBundleManifest{
-		Format: wire.Format, TenantKey: wire.TenantKey, InventoryVersion: wire.InventoryVersion,
+		Format: wire.Format, ArtifactID: wire.ArtifactID, TenantKey: wire.TenantKey, InventoryVersion: wire.InventoryVersion,
 		SchemaUnitID: wire.SchemaUnitID, SchemaFingerprint: wire.SchemaFingerprint, SnapshotID: wire.SnapshotID,
 		CreatedAt: wire.CreatedAt, Exclusions: wire.Exclusions,
 	}
@@ -140,7 +142,7 @@ func decodeCopyBundleManifest(data []byte) (copyBundleManifest, error) {
 		}
 		out.Tables = append(out.Tables, copyBundleTable{
 			Schema: table.Schema, Table: table.Table, Member: table.Member, Columns: table.Columns,
-			RowCount: rows, ByteLength: length, Sha256: table.Sha256,
+			TenantKeyColumn: table.TenantKeyColumn, RowCount: rows, ByteLength: length, Sha256: table.Sha256,
 		})
 	}
 	return out, nil
@@ -315,7 +317,7 @@ func (cp *ControlPlane) ExportQueryTenant(ctx context.Context, key core.TenantKe
 	if err := tx.QueryRow(ctx, "SELECT pg_current_snapshot()::text").Scan(&snapshot); err != nil {
 		return nil, classifyPGError(op, err)
 	}
-	bundle := copyBundleManifest{Format: "postgres-copy-bundle/v1", TenantKey: key, InventoryVersion: options.Inventory.InventoryVersion, SchemaUnitID: options.SchemaUnitID, AppliedSchemaVersion: options.AppliedSchemaVersion, SchemaFingerprint: options.SchemaFingerprint, SnapshotID: snapshot, CreatedAt: time.Now().UTC().Truncate(time.Millisecond), Exclusions: exclusions}
+	bundle := copyBundleManifest{Format: "postgres-copy-bundle/v1", ArtifactID: options.ArtifactID, TenantKey: key, InventoryVersion: options.Inventory.InventoryVersion, SchemaUnitID: options.SchemaUnitID, AppliedSchemaVersion: options.AppliedSchemaVersion, SchemaFingerprint: options.SchemaFingerprint, SnapshotID: snapshot, CreatedAt: time.Now().UTC().Truncate(time.Millisecond), Exclusions: exclusions}
 	var totalRows, totalBytes int64
 	for _, inv := range tables {
 		schema, table, err := splitInventoryTable("public", inv.Table)

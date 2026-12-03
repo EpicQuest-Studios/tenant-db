@@ -26,6 +26,7 @@ type ErasureOptions struct {
 type ErasureResult struct {
 	ErasureID       string
 	RowsDeleted     int64
+	ResidualRows    int64
 	TablesCompleted []string
 	EvidenceHash    string
 	Receipt         core.ErasureReceipt
@@ -124,8 +125,14 @@ func (cp *ControlPlane) EraseTenant(ctx context.Context, options ErasureOptions)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := cp.TransitionTenant(ctx, options.TenantKey, core.TenantErasing, LifecycleTransitionOptions{DrainDeadline: options.DrainDeadline, CancelRunaway: true, TerminateRunaway: true}); err != nil {
-		return nil, err
+	var lifecycleState string
+	if err := cp.cluster.control.pool.QueryRow(ctx, `SELECT state FROM tenantdb_control.tenant_lifecycle WHERE tenant_key=$1::uuid`, string(options.TenantKey)).Scan(&lifecycleState); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	if lifecycleState != string(core.TenantErased) {
+		if _, err := cp.TransitionTenant(ctx, options.TenantKey, core.TenantErasing, LifecycleTransitionOptions{DrainDeadline: options.DrainDeadline, CancelRunaway: true, TerminateRunaway: true}); err != nil {
+			return nil, err
+		}
 	}
 	result := &ErasureResult{ErasureID: erasureID}
 	for _, inv := range tables {
@@ -184,6 +191,24 @@ func (cp *ControlPlane) EraseTenant(ctx context.Context, options ErasureOptions)
 		result.RowsDeleted += tag.RowsAffected()
 		result.TablesCompleted = append(result.TablesCompleted, logical)
 	}
+	for _, inv := range tables {
+		schema, table, splitErr := splitInventoryTable("public", inv.Table)
+		if splitErr != nil {
+			return nil, splitErr
+		}
+		q, quoteErr := QuoteQualifiedIdentifier(schema, table)
+		if quoteErr != nil {
+			return nil, quoteErr
+		}
+		var residual int64
+		if err := cp.cluster.control.pool.QueryRow(ctx, "SELECT count(*) FROM "+q+" WHERE "+mustQuote(inv.TenantKeyColumn)+" = $1::uuid", string(options.TenantKey)).Scan(&residual); err != nil {
+			return nil, classifyPGError(op, err)
+		}
+		result.ResidualRows += residual
+	}
+	if result.ResidualRows != 0 {
+		return nil, core.NewError(core.ErrorCodeRestoreFailed, op, "post-erasure residual row validation failed", false)
+	}
 	evidence := map[string]any{"erasureId": erasureID, "tenantKey": string(options.TenantKey), "scope": "tenant", "tables": result.TablesCompleted, "rowsDeleted": fmt.Sprint(result.RowsDeleted)}
 	evidenceBytes, _ := json.Marshal(evidence)
 	sum := sha256.Sum256(evidenceBytes)
@@ -206,7 +231,7 @@ func (cp *ControlPlane) EraseTenant(ctx context.Context, options ErasureOptions)
 	if _, err := tx.Exec(ctx, `UPDATE tenantdb_control.tenant_lifecycle SET state='erased',record_version=record_version+1,updated_at=now() WHERE tenant_key=$1::uuid`, string(options.TenantKey)); err != nil {
 		return nil, classifyPGError(op, err)
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO tenantdb_control.control_audit_event(event_id,event_type,actor_ref,tenant_key,outcome,created_at,privacy_class,evidence_hash) VALUES($1,'postgres.erasure.completed','tenantdb_control',$2::uuid,'success',$3,'pseudonymous',$4)`, erasureID, string(options.TenantKey), now, hash); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO tenantdb_control.control_audit_event(event_id,event_type,actor_ref,tenant_key,operation_id,outcome,created_at,privacy_class,evidence_hash) VALUES($1,'postgres.erasure.completed','tenantdb_control',$2::uuid,$3,'success',$4,'pseudonymous',$5) ON CONFLICT(event_id) DO NOTHING`, erasureID, string(options.TenantKey), erasureID, now, hash); err != nil {
 		return nil, classifyPGError(op, err)
 	}
 	if err := tx.Commit(ctx); err != nil {

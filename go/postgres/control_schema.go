@@ -23,6 +23,7 @@ const controlSchemaName = "tenantdb_control"
 var controlSchemaTables = []string{
 	"tenant_identity", "tenant_lifecycle", "tenant_schema_state", "schema_migration_catalog",
 	"migration_permit", "erasure_checkpoint", "privacy_tombstone", "control_audit_event",
+	"artifact_catalog", "download_grants", "lifecycle_operations",
 	// Legacy TypeScript phase-3 names are repaired rather than treated as a
 	// partial-bootstrap fatal ownership conflict.
 	"schema_worker_permits", "erasure_checkpoints", "erasure_tombstones",
@@ -73,6 +74,7 @@ var controlSchemaDDL = []string{
 		last_error text,
 		updated_at timestamptz NOT NULL DEFAULT now()
 	)`,
+	`ALTER TABLE tenantdb_control.tenant_schema_state ADD COLUMN IF NOT EXISTS next_retry_at timestamptz`,
 	`CREATE TABLE IF NOT EXISTS tenantdb_control.schema_migration_catalog (
 		schema_unit_id text PRIMARY KEY REFERENCES tenantdb_control.tenant_schema_state(schema_unit_id) ON DELETE CASCADE,
 		desired_sql text NOT NULL,
@@ -108,6 +110,85 @@ var controlSchemaDDL = []string{
 		record_version bigint NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS privacy_tombstone_tenant_idx ON tenantdb_control.privacy_tombstone(tenant_key)`,
+	`CREATE TABLE IF NOT EXISTS tenantdb_control.artifact_catalog (
+		artifact_id text PRIMARY KEY,
+		tenant_key uuid,
+		purpose text NOT NULL,
+		state text NOT NULL CHECK (state IN ('staging','published','available','expired','purge-pending','purged','failed')),
+		locator_uri text NOT NULL,
+		manifest_sha256 text NOT NULL,
+		retention_class text NOT NULL,
+		retain_until timestamptz,
+		created_at timestamptz NOT NULL DEFAULT now(),
+		validated_at timestamptz,
+		purged_at timestamptz,
+		record_version bigint NOT NULL DEFAULT 1
+	)`,
+	`CREATE INDEX IF NOT EXISTS artifact_catalog_tenant_idx ON tenantdb_control.artifact_catalog(tenant_key)`,
+	`ALTER TABLE tenantdb_control.artifact_catalog ADD COLUMN IF NOT EXISTS purpose text`,
+	`ALTER TABLE tenantdb_control.artifact_catalog ADD COLUMN IF NOT EXISTS state text`,
+	`ALTER TABLE tenantdb_control.artifact_catalog ADD COLUMN IF NOT EXISTS locator_uri text`,
+	`ALTER TABLE tenantdb_control.artifact_catalog ADD COLUMN IF NOT EXISTS retain_until timestamptz`,
+	`ALTER TABLE tenantdb_control.artifact_catalog ADD COLUMN IF NOT EXISTS created_at timestamptz`,
+	`ALTER TABLE tenantdb_control.artifact_catalog ADD COLUMN IF NOT EXISTS validated_at timestamptz`,
+	`ALTER TABLE tenantdb_control.artifact_catalog ADD COLUMN IF NOT EXISTS purged_at timestamptz`,
+	`DO $$
+	BEGIN
+		IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='tenantdb_control' AND table_name='artifact_catalog' AND column_name='artifact_kind') THEN
+			ALTER TABLE tenantdb_control.artifact_catalog
+				ALTER COLUMN artifact_kind DROP NOT NULL,
+				ALTER COLUMN format_version DROP NOT NULL,
+				ALTER COLUMN payload_sha256 DROP NOT NULL,
+				ALTER COLUMN encryption_mode DROP NOT NULL,
+				ALTER COLUMN produced_by DROP NOT NULL,
+				ALTER COLUMN produced_at DROP NOT NULL,
+				ALTER COLUMN immutable DROP NOT NULL;
+		END IF;
+	END $$`,
+	`CREATE TABLE IF NOT EXISTS tenantdb_control.download_grants (
+		grant_id text PRIMARY KEY,
+		artifact_id text NOT NULL,
+		tenant_key uuid NOT NULL,
+		state text NOT NULL CHECK (state IN ('active','expired','revoked','exhausted','purged')),
+		requester_ref text NOT NULL,
+		delivery text NOT NULL CHECK (delivery IN ('application-mediated','signed-url')),
+		expires_at timestamptz NOT NULL,
+		max_downloads integer,
+		download_count integer NOT NULL DEFAULT 0,
+		created_at timestamptz NOT NULL DEFAULT now(),
+		last_downloaded_at timestamptz,
+		revoked_at timestamptz,
+		record_version bigint NOT NULL DEFAULT 1
+	)`,
+	`CREATE TABLE IF NOT EXISTS tenantdb_control.lifecycle_operations (
+		operation_id uuid PRIMARY KEY,
+		idempotency_key text NOT NULL,
+		tenant_key uuid NOT NULL,
+		tenant_id_hash text,
+		kind text NOT NULL CHECK (kind IN ('provision','suspend','resume','archive','restore','export','delete','purge','erase')),
+		state text NOT NULL CHECK (state IN ('pending','running','blocked','waiting-approval','completed','failed','cancelled')),
+		prior_tenant_state text,
+		target_tenant_state text,
+		checkpoint_json text,
+		error_code text,
+		actor_ref text NOT NULL,
+		reason text NOT NULL,
+		approval_ref text,
+		created_at timestamptz NOT NULL DEFAULT now(),
+		updated_at timestamptz NOT NULL DEFAULT now(),
+		completed_at timestamptz,
+		record_version bigint NOT NULL DEFAULT 1,
+		UNIQUE (kind, tenant_key, idempotency_key)
+	)`,
+	`ALTER TABLE tenantdb_control.lifecycle_operations ADD COLUMN IF NOT EXISTS tenant_id_hash text`,
+	`ALTER TABLE tenantdb_control.lifecycle_operations ADD COLUMN IF NOT EXISTS prior_tenant_state text`,
+	`ALTER TABLE tenantdb_control.lifecycle_operations ADD COLUMN IF NOT EXISTS error_code text`,
+	`ALTER TABLE tenantdb_control.lifecycle_operations ADD COLUMN IF NOT EXISTS approval_ref text`,
+	`ALTER TABLE tenantdb_control.lifecycle_operations ADD COLUMN IF NOT EXISTS completed_at timestamptz`,
+	`ALTER TABLE tenantdb_control.lifecycle_operations ADD COLUMN IF NOT EXISTS record_version bigint NOT NULL DEFAULT 1`,
+	`ALTER TABLE tenantdb_control.lifecycle_operations ALTER COLUMN operation_id TYPE uuid USING operation_id::uuid`,
+	`ALTER TABLE tenantdb_control.lifecycle_operations DROP CONSTRAINT IF EXISTS lifecycle_operations_idempotency_key_key`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS lifecycle_operations_kind_tenant_key_idempotency_key_idx ON tenantdb_control.lifecycle_operations(kind,tenant_key,idempotency_key)`,
 	`CREATE TABLE IF NOT EXISTS tenantdb_control.control_audit_event (
 		event_id text PRIMARY KEY,
 		event_type text NOT NULL,
@@ -137,6 +218,9 @@ var controlSchemaDDL = []string{
 	`GRANT SELECT ON tenantdb_control.erasure_checkpoint TO tenantdb_auditor`,
 	`GRANT SELECT ON tenantdb_control.privacy_tombstone TO tenantdb_auditor`,
 	`GRANT SELECT ON tenantdb_control.control_audit_event TO tenantdb_auditor`,
+	`GRANT SELECT ON tenantdb_control.artifact_catalog TO tenantdb_auditor`,
+	`GRANT SELECT ON tenantdb_control.download_grants TO tenantdb_auditor`,
+	`GRANT SELECT ON tenantdb_control.lifecycle_operations TO tenantdb_auditor`,
 	`ALTER DEFAULT PRIVILEGES FOR ROLE tenantdb_admin IN SCHEMA tenantdb_control GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO tenantdb_control`,
 	`ALTER DEFAULT PRIVILEGES FOR ROLE tenantdb_admin IN SCHEMA tenantdb_control GRANT SELECT ON TABLES TO tenantdb_auditor`,
 }

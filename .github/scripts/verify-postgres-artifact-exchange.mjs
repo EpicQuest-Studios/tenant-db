@@ -1,0 +1,193 @@
+#!/usr/bin/env node
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { decodeTdba1Envelope, deserializeTdba1Header, parseCanonicalJsonBytes, validateTdbtar1Archive } from '../../typescript/dist/core/index.js';
+import { DeterministicKeyProvider } from '../../typescript/dist/transfer/key-provider.js';
+
+const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
+const tsHelper = path.join(repoRoot, '.github', 'scripts', 'postgres-artifact-exchange-ts.mjs');
+const defaultOut = path.join(tmpdir(), 'postgres-tdba1-artifact-exchange-report.json');
+const encryptionKeyId = 'artifact-exchange-key';
+const expectedProof = 'cross,"language\n-row|<null>|NULL|-9223372036854775808|9223372036854775807|1.5|4|000102ff';
+
+function usage() { return 'usage: verify-postgres-artifact-exchange.mjs [--out report.json] [--keep]'; }
+function parseArgs(argv) {
+  const options = { out: defaultOut, keep: false };
+  for (let index = 0; index < argv.length; index += 1) {
+    if (argv[index] === '--keep') options.keep = true;
+    else if (argv[index] === '--out' && index + 1 < argv.length) options.out = path.resolve(argv[++index]);
+    else throw new Error(usage());
+  }
+  return options;
+}
+function run(command, args, cwd = repoRoot) {
+  const result = spawnSync(command, args, { cwd, encoding: 'utf8', env: process.env, maxBuffer: 16 * 1024 * 1024 });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`${command} ${args.join(' ')} exited ${result.status}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
+  return result;
+}
+function readJson(file) { return JSON.parse(readFileSync(file, 'utf8')); }
+function assertCondition(condition, message) { if (!condition) throw new Error(message); }
+function sha256(bytes) { return createHash('sha256').update(bytes).digest('hex'); }
+
+async function decodeArtifact(file) {
+  const bytes = new Uint8Array(readFileSync(file));
+  if (bytes.length < 10) throw new Error(`${file}: artifact is too short`);
+  const headerLength = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(6, false);
+  const header = deserializeTdba1Header(parseCanonicalJsonBytes(bytes.slice(10, 10 + headerLength)));
+  let encryptionMaterial;
+  if (header.encryption !== undefined) {
+    const provider = new DeterministicKeyProvider();
+    const wrapped = new Uint8Array(Buffer.from(header.encryption.wrappedDataKey, 'base64url'));
+    const dataKey = await provider.unwrapDataKey(header.encryption.keyId, wrapped);
+    const nonce = new Uint8Array(Buffer.from(header.encryption.nonce, 'base64url'));
+    encryptionMaterial = { dataKey, nonce };
+  }
+  return decodeTdba1Envelope(bytes, encryptionMaterial === undefined ? {} : { encryptionMaterial });
+}
+
+async function assertPortableBundle(file, producer, name) {
+  const decoded = await decodeArtifact(file);
+  assertCondition(decoded.header.artifactId === producer.artifactId, `${name}: decoded artifact id mismatch`);
+  const validation = validateTdbtar1Archive(decoded.payload);
+  const entries = new Map(validation.entries.map((entry) => [entry.name, entry]));
+  const manifestEntry = entries.get('manifest.json');
+  assertCondition(manifestEntry !== undefined, `${name}: tdbtar1 payload lacks manifest.json`);
+  const manifestBytes = decoded.payload.slice(manifestEntry.dataOffset, manifestEntry.dataOffset + manifestEntry.byteLength);
+  const embedded = parseCanonicalJsonBytes(manifestBytes);
+  assertCondition(embedded.format === 'postgres-copy-bundle/v1', `${name}: embedded format ${embedded.format}`);
+  assertCondition(embedded.formatVersion === 1, `${name}: embedded formatVersion mismatch`);
+  assertCondition(embedded.artifactId === producer.artifactId, `${name}: embedded artifact id mismatch`);
+  assertCondition(embedded.artifactKind === 'postgres-copy-bundle', `${name}: embedded artifact kind mismatch`);
+  assertCondition(embedded.tenantKey === producer.tenantKey, `${name}: embedded tenant key mismatch`);
+  assertCondition(embedded.isolation === 'postgres-query', `${name}: embedded isolation mismatch`);
+  assertCondition(typeof embedded.inventoryVersion === 'string' && embedded.inventoryVersion.length !== 0, `${name}: embedded inventoryVersion missing`);
+  assertCondition(typeof embedded.snapshotId === 'string' && embedded.snapshotId.length !== 0, `${name}: embedded snapshotId missing`);
+  assertCondition(embedded.csv?.format === 'postgres-copy-csv' && embedded.csv.header === true && embedded.csv.null === '\\N' && embedded.csv.quote === 'all', `${name}: embedded CSV profile mismatch`);
+  assertCondition(Array.isArray(embedded.tables) && embedded.tables.length === 1, `${name}: embedded table list mismatch`);
+  assertCondition(validation.entries.length === embedded.tables.length + 1, `${name}: tdbtar member count ${validation.entries.length}`);
+  for (const [index, table] of embedded.tables.entries()) {
+    const member = `tables/${String(index + 1).padStart(6, '0')}.csv`;
+    assertCondition(table.member === member, `${name}: table member ${table.member}, want ${member}`);
+    assertCondition(table.schema === 'public' && table.table === 'artifact_exchange_items', `${name}: embedded table identity mismatch`);
+    assertCondition(Array.isArray(table.columns) && table.columns.length === 9, `${name}: embedded columns mismatch`);
+    assertCondition(table.tenantKeyColumn === 'tenant_id', `${name}: tenant key column mismatch`);
+    const info = entries.get(member);
+    assertCondition(info !== undefined, `${name}: member ${member} absent`);
+    const data = decoded.payload.slice(info.dataOffset, info.dataOffset + info.byteLength);
+    assertCondition(Number(table.byteLength) === data.length, `${name}: member byteLength mismatch`);
+    assertCondition(table.sha256 === sha256(data), `${name}: member sha256 mismatch`);
+  }
+}
+
+function assertProducer(producer, language, name, encrypted) {
+  assertCondition(producer.schemaVersion === 1, `${name}: producer schemaVersion mismatch`);
+  assertCondition(producer.language === language, `${name}: producer language ${producer.language}`);
+  assertCondition(producer.mode === 'produce', `${name}: producer mode ${producer.mode}`);
+  assertCondition(producer.manifest?.envelope === 'tdba1', `${name}: manifest envelope mismatch`);
+  assertCondition(producer.manifest?.formatVersion === 1 || producer.manifest?.formatVersion === '1', `${name}: manifest formatVersion mismatch`);
+  assertCondition(producer.manifest?.artifactKind === 'postgres-copy-bundle', `${name}: artifact kind mismatch`);
+  assertCondition(producer.manifest?.purpose === 'export', `${name}: artifact purpose mismatch`);
+  assertCondition(producer.manifest?.compression === 'none', `${name}: compression mismatch`);
+  assertCondition(producer.manifest?.artifactId === producer.artifactId, `${name}: manifest artifact id mismatch`);
+  assertCondition(/^[0-9a-f]{64}$/.test(producer.manifestSha256 ?? ''), `${name}: manifestSha256 is not hex sha256`);
+  if (encrypted) {
+    const encryption = producer.manifest?.encryption;
+    assertCondition(encryption?.algorithm === 'AES-256-GCM', `${name}: encryption algorithm mismatch`);
+    assertCondition(encryption?.keyId === encryptionKeyId, `${name}: encryption key id mismatch`);
+    assertCondition(encryption?.aadProfile === 'tdba1-v1', `${name}: encryption aad profile mismatch`);
+    assertCondition(Buffer.from(encryption?.wrappedDataKey ?? '', 'base64url').subarray(0, 5).toString('utf8') === 'TDKW1', `${name}: wrapped key is not TDKW1`);
+    assertCondition(producer.manifest?.payloadSha256 === undefined, `${name}: encrypted manifest has cleartext payloadSha256`);
+  } else {
+    assertCondition(producer.manifest?.encryption === undefined, `${name}: unencrypted manifest has encryption`);
+    assertCondition(/^[0-9a-f]{64}$/.test(producer.manifest?.payloadSha256 ?? ''), `${name}: unencrypted manifest lacks payloadSha256`);
+  }
+}
+
+async function assertDirection(name, paths, producerLanguage, consumerLanguage, encrypted) {
+  const producer = readJson(paths.producerEvidence);
+  const consumer = readJson(paths.consumerEvidence);
+  assertProducer(producer, producerLanguage, name, encrypted);
+  assertCondition(consumer.schemaVersion === 1, `${name}: consumer schemaVersion mismatch`);
+  assertCondition(consumer.language === consumerLanguage, `${name}: consumer language ${consumer.language}`);
+  assertCondition(consumer.mode === 'restore', `${name}: consumer mode ${consumer.mode}`);
+  assertCondition(consumer.producerLanguage === producerLanguage, `${name}: consumer producer language mismatch`);
+  assertCondition(consumer.artifactId === producer.artifactId, `${name}: consumer artifact id mismatch`);
+  assertCondition(consumer.operation === 'completed', `${name}: restore operation ${consumer.operation}`);
+  assertCondition(consumer.tenantState === 'active', `${name}: tenant state ${consumer.tenantState}`);
+  assertCondition(consumer.rowsRestored === '1' || consumer.rowsRestored === 1, `${name}: rowsRestored ${consumer.rowsRestored}`);
+  assertCondition(Array.isArray(consumer.rows) && consumer.rows.length === 1 && consumer.rows[0] === expectedProof, `${name}: restored rows ${JSON.stringify(consumer.rows)}`);
+  await assertPortableBundle(paths.artifact, producer, name);
+  return { name, producerLanguage, consumerLanguage, encrypted, artifactId: producer.artifactId, rowsRestored: '1', portableBundle: true };
+}
+
+function produceArgs(exchange, paths) {
+  return ['produce', '--database-url', process.env.TENANTDB_PG_URL, '--tenant-id', exchange.producerTenant, '--artifact-out', paths.artifact, '--out', paths.producerEvidence, '--encrypted', String(exchange.encrypted), '--key-id', encryptionKeyId];
+}
+function restoreArgs(exchange, paths) {
+  return ['restore', '--database-url', process.env.TENANTDB_PG_URL, '--tenant-id', exchange.producerTenant, '--artifact', paths.artifact, '--producer-evidence', paths.producerEvidence, '--out', paths.consumerEvidence, '--encrypted', String(exchange.encrypted), '--key-id', encryptionKeyId];
+}
+function goArgs(args) {
+  const converted = [];
+  for (let index = 0; index < args.length; index += 1) {
+    if (args[index] === '--encrypted' && index + 1 < args.length) {
+      converted.push(`--encrypted=${args[++index]}`);
+    } else {
+      converted.push(args[index]);
+    }
+  }
+  return converted;
+}
+function runGo(goBin, args, cwd) {
+  run(goBin, goArgs(args), cwd);
+}
+
+async function main() {
+  const options = parseArgs(process.argv.slice(2));
+  if (!process.env.TENANTDB_PG_URL) throw new Error('TENANTDB_PG_URL is required');
+  if (!existsSync(path.join(repoRoot, 'typescript', 'dist', 'postgres', 'artifacts.js'))) throw new Error('typescript/dist is missing; run npm run build in typescript first');
+  const work = mkdtempSync(path.join(tmpdir(), 'postgres-artifact-exchange-'));
+  let cleanupError;
+  try {
+    const goBin = path.join(work, 'postgresartifactexchange');
+    run('go', ['build', '-o', goBin, './tck/cmd/postgresartifactexchange'], path.join(repoRoot, 'go'));
+    const stamp = `${Date.now()}-${process.pid}`;
+    const directions = [
+      { name: 'typescript-to-go-plain', producerLanguage: 'typescript', consumerLanguage: 'go', encrypted: false, producerTenant: `pgx-ts-plain-${stamp}` },
+      { name: 'go-to-typescript-plain', producerLanguage: 'go', consumerLanguage: 'typescript', encrypted: false, producerTenant: `pgx-go-plain-${stamp}` },
+      { name: 'typescript-to-go-encrypted', producerLanguage: 'typescript', consumerLanguage: 'go', encrypted: true, producerTenant: `pgx-ts-enc-${stamp}` },
+      { name: 'go-to-typescript-encrypted', producerLanguage: 'go', consumerLanguage: 'typescript', encrypted: true, producerTenant: `pgx-go-enc-${stamp}` },
+    ];
+    const outcomes = [];
+    for (const exchange of directions) {
+      const dir = path.join(work, exchange.name);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const paths = { artifact: path.join(dir, 'artifact.tdba'), producerEvidence: path.join(dir, 'producer.json'), consumerEvidence: path.join(dir, 'consumer.json') };
+      if (exchange.producerLanguage === 'typescript') run(process.execPath, [tsHelper, ...produceArgs(exchange, paths)], repoRoot);
+      else runGo(goBin, produceArgs(exchange, paths), path.join(repoRoot, 'go'));
+      if (exchange.consumerLanguage === 'typescript') run(process.execPath, [tsHelper, ...restoreArgs(exchange, paths)], repoRoot);
+      else runGo(goBin, restoreArgs(exchange, paths), path.join(repoRoot, 'go'));
+      outcomes.push(await assertDirection(exchange.name, paths, exchange.producerLanguage, exchange.consumerLanguage, exchange.encrypted));
+    }
+    const report = { schemaVersion: 1, artifactKind: 'postgres-copy-bundle', status: 'pass', directions: outcomes };
+    mkdirSync(path.dirname(options.out), { recursive: true, mode: 0o700 });
+    writeFileSync(options.out, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 });
+    console.log(`postgres artifact exchange pass: ${outcomes.length}/4 directions`);
+  } finally {
+    try {
+      run(process.execPath, [tsHelper, 'cleanup', '--database-url', process.env.TENANTDB_PG_URL], repoRoot);
+    } catch (error) {
+      cleanupError = error;
+      console.error(`postgres artifact exchange cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!options.keep) rmSync(work, { recursive: true, force: true });
+    else console.log(`kept exchange workspace ${work}`);
+  }
+  if (cleanupError !== undefined) throw cleanupError;
+}
+
+main().catch((error) => { console.error(error instanceof Error ? error.stack ?? error.message : String(error)); process.exit(1); });

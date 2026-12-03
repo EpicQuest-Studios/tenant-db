@@ -74,6 +74,10 @@ func (p *rolePool) QueryRow(ctx context.Context, sql string, args ...any) pgx.Ro
 	return p.pool.QueryRow(ctx, sql, args...)
 }
 
+func (p *rolePool) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	return p.pool.Exec(ctx, sql, args...)
+}
+
 func (p *rolePool) Acquire(ctx context.Context) (*pgxpool.Conn, error) {
 	return p.pool.Acquire(ctx)
 }
@@ -263,7 +267,7 @@ func classifyPGError(op string, err error) error {
 	case "42501":
 		return core.NewError(core.ErrorCodeTenantUnauthorized, op, "PostgreSQL privilege check failed", false).WithDetails(details)
 	case "25006":
-		return core.NewError(core.ErrorCodeMigrationFailed, op, "PostgreSQL read-only transaction rejected a write", false).WithDetails(details)
+		return core.NewError(core.ErrorCodeTenantUnauthorized, op, "PostgreSQL read-only transaction rejected a write", false).WithDetails(details)
 	default:
 		return core.WrapError(core.ErrorCodeDatabaseBusy, op, "PostgreSQL operation failed", true, err)
 	}

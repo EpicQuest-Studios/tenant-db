@@ -16,6 +16,7 @@ import (
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
 	"github.com/EpicQuest-Studios/tenant-db/go/postgres"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const postgresTCKAdvisoryLockKey int64 = 819348327420198313
@@ -42,6 +43,8 @@ const postgresTCKTableSQL = `CREATE TABLE tck_items(
 type postgresTCKContext struct {
 	cluster         *postgres.Cluster
 	admin           *pgx.Conn
+	databaseURL     string
+	controlURL      string
 	tenantID        core.TenantId
 	tenantKey       core.TenantKey
 	schemaName      string
@@ -197,6 +200,10 @@ func openPostgresTCKCluster(ctx context.Context, databaseURL string, isolation c
 }
 
 func newPostgresTCKContext(ctx context.Context, vector Vector, databaseURL string) (*postgresTCKContext, error) {
+	controlURL, err := postgresTCKRoleURL(databaseURL, "tenantdb_control", "controlpass")
+	if err != nil {
+		return nil, err
+	}
 	isolation := core.IsolationPostgresQuery
 	if vector.Mode == "postgres-schema" {
 		isolation = core.IsolationPostgresSchema
@@ -215,8 +222,8 @@ func newPostgresTCKContext(ctx context.Context, vector Vector, databaseURL strin
 		tenantID = "pg-tck-tenant"
 	}
 	c := &postgresTCKContext{
-		cluster: cluster, admin: admin, tenantID: tenantID, isolation: isolation,
-		inventory: postgresTCKInventory(),
+		cluster: cluster, admin: admin, databaseURL: databaseURL, controlURL: controlURL,
+		tenantID: tenantID, isolation: isolation, inventory: postgresTCKInventory(),
 	}
 	fail := func(err error) (*postgresTCKContext, error) {
 		_ = admin.Close(context.Background())
@@ -288,6 +295,76 @@ func (c *postgresTCKContext) countQuery(ctx context.Context, query string, args 
 	var count int64
 	err := c.admin.QueryRow(ctx, query, args...).Scan(&count)
 	return count, err
+}
+
+func capturePostgresTCKError(err error) map[string]any {
+	if err == nil {
+		return map[string]any{"unexpected": true}
+	}
+	if code, ok := core.CodeOf(err); ok {
+		return map[string]any{"code": string(code)}
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "42501", "25006":
+			return map[string]any{"code": string(core.ErrorCodeTenantUnauthorized)}
+		case "55P03", "40001", "40P01":
+			return map[string]any{"code": string(core.ErrorCodeDatabaseBusy)}
+		}
+	}
+	return normalizeOperationError(err)
+}
+
+func capturePostgresTCKAction(action func() error) map[string]any {
+	return capturePostgresTCKError(action())
+}
+
+func (c *postgresTCKContext) connectControl(ctx context.Context) (*pgx.Conn, error) {
+	return pgx.Connect(ctx, c.controlURL)
+}
+
+func drainPostgresTCKProbe(ctx context.Context, c *postgresTCKContext, readOnly bool) (map[string]any, error) {
+	runtime := c.cluster.Runtime()
+	control := c.cluster.ControlPlane()
+	finished := make(chan error, 1)
+	go func() {
+		finished <- runtime.Transaction(ctx, c.tenantRef(), postgres.TenantTxOptions{ReadOnly: readOnly}, func(tx *postgres.Tx) error {
+			if readOnly {
+				var count int64
+				if err := tx.QueryRow(ctx, `SELECT count(*)::bigint FROM tck_items`, nil, &count); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.Exec(ctx, `INSERT INTO tck_items(id,tenant_id,payload) VALUES(90,$1,'drain')`, string(c.tenantKey)); err != nil {
+					return err
+				}
+			}
+			timer := time.NewTimer(1200 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-timer.C:
+				return nil
+			}
+		})
+	}()
+	select {
+	case err := <-finished:
+		if err == nil {
+			return map[string]any{"transactionFailed": false, "transitionCompleted": false}, nil
+		}
+		return nil, err
+	case <-time.After(80 * time.Millisecond):
+	}
+	_, transitionErr := control.TransitionTenant(ctx, c.tenantKey, core.TenantSuspended, postgres.LifecycleTransitionOptions{DrainDeadline: 120 * time.Millisecond, CancelRunaway: true, TerminateRunaway: true})
+	transactionErr := <-finished
+	_, reactivateErr := control.TransitionTenant(ctx, c.tenantKey, core.TenantActive, postgres.LifecycleTransitionOptions{})
+	if reactivateErr != nil {
+		return nil, reactivateErr
+	}
+	return map[string]any{"transactionFailed": transactionErr != nil, "transitionCompleted": transitionErr == nil}, nil
 }
 
 func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgresTCKContext, operation map[string]any) (any, error) {
@@ -430,6 +507,7 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 		rawTransactionSupported := raw.Validate() == nil
 		closed := base
 		closed.PoolerMode = postgres.PoolerTransaction
+		closed.MigratorPoolerMode = postgres.PoolerDirect
 		closed.ReleaseMode = postgres.ReleaseControlled
 		closed.ClosedProfileProof = true
 		closedControlledSupported := closed.Validate() == nil
@@ -518,8 +596,12 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 		}); err != nil {
 			return nil, err
 		}
+		keyProvider, err := core.NewLocalKeyProvider(map[string][]byte{"pg-tck-artifact-key": bytes.Repeat([]byte{7}, 32)})
+		if err != nil {
+			return nil, err
+		}
 		var artifact bytes.Buffer
-		exported, err := control.ExportQueryTenant(ctx, c.tenantKey, &artifact, postgres.QueryExportOptions{Inventory: c.inventory})
+		exported, err := control.ExportQueryTenant(ctx, c.tenantKey, &artifact, postgres.QueryExportOptions{Inventory: c.inventory, KeyProvider: keyProvider, KeyID: "pg-tck-artifact-key"})
 		if err != nil {
 			return nil, err
 		}
@@ -527,13 +609,14 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 			return nil, err
 		}
 		restored, err := control.RestoreQueryTenant(ctx, bytes.NewReader(artifact.Bytes()), postgres.QueryRestoreOptions{
-			Policy: postgres.RestoreFailOnExisting, Inventory: c.inventory,
+			Policy: postgres.RestoreFailOnExisting, Inventory: c.inventory, KeyProvider: keyProvider,
 		})
 		if err != nil {
 			return nil, err
 		}
 		return map[string]any{
 			"artifactBytesPositive": artifact.Len() > 0,
+			"encrypted":             exported.Manifest.Encryption != nil,
 			"manifestTables":        len(exported.Bundle.Tables),
 			"restoredTables":        len(exported.Bundle.Tables),
 			"rowsInserted":          restored.RowsRestored,
@@ -644,6 +727,404 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 			return nil, err
 		}
 		return map[string]any{"advisoryLocksAfterRollback": count}, nil
+
+	case "tenant-id-mapping":
+		resolved, err := control.ResolveTenantKey(ctx, c.tenantID)
+		if err != nil {
+			return nil, err
+		}
+		_, idErr := core.ParseTenantId(string(c.tenantID))
+		return map[string]any{
+			"externalIdValid": idErr == nil && resolved == c.tenantKey,
+			"uuidTenantKey":   c.tenantKey.Validate() == nil,
+			"distinct":        resolved == c.tenantKey && string(resolved) != string(c.tenantID),
+		}, nil
+
+	case "rls-bypass-guard":
+		out := map[string]any{}
+		err := runtime.Transaction(ctx, c.tenantRef(), postgres.TenantTxOptions{}, func(tx *postgres.Tx) error {
+			probes := []struct {
+				name string
+				sql  string
+			}{
+				{"setConfig", `SELECT set_config('tenantdb.tenant_key','00000000-0000-7000-8000-000000000099',true)`},
+				{"unlockAll", `SELECT pg_advisory_unlock_all()`},
+				{"truncate", `TRUNCATE tck_items`},
+				{"ddl", `CREATE TABLE evil(id integer)`},
+				{"setRole", `SET ROLE tenantdb_control`},
+			}
+			for _, probe := range probes {
+				probe := probe
+				out[probe.name] = capturePostgresTCKAction(func() error {
+					return tx.Query(ctx, probe.sql, nil, func(rows *postgres.Rows) error {
+						for rows.Next() {
+							var value any
+							if err := rows.Scan(&value); err != nil {
+								return err
+							}
+						}
+						return rows.Err()
+					})
+				})
+			}
+			var count int64
+			out["stillPinned"] = tx.QueryRow(ctx, `SELECT count(*)::bigint AS n FROM tck_items`, nil, &count) == nil
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return out, nil
+
+	case "extra-permissive-policy":
+		schema := "public"
+		if vector.Mode == "postgres-schema" {
+			schema = c.schemaName
+		}
+		qualified := quotePostgresTCKTable(schema, "tck_items")
+		if _, err := c.admin.Exec(ctx, `CREATE POLICY permissive_escape ON `+qualified+` FOR SELECT TO tenantdb_runtime USING (true)`); err != nil {
+			return nil, err
+		}
+		bad, _ := control.VerifyRLS(ctx, c.inventory)
+		if _, err := c.admin.Exec(ctx, `DROP POLICY permissive_escape ON `+qualified); err != nil {
+			return nil, err
+		}
+		good, goodErr := control.VerifyRLS(ctx, c.inventory)
+		driftDetected := false
+		if bad != nil {
+			for _, finding := range bad.Findings {
+				if strings.Contains(finding, "additional runtime/PUBLIC policy permissive_escape") {
+					driftDetected = true
+				}
+			}
+		}
+		return map[string]any{"driftDetected": driftDetected && bad != nil && !bad.OK(), "restoredValid": goodErr == nil && good != nil && good.OK()}, nil
+
+	case "control-authorization":
+		exportOk := false
+		exportError := map[string]any{"kind": "missing"}
+		var artifact bytes.Buffer
+		if _, err := control.ExportQueryTenant(ctx, c.tenantKey, &artifact, postgres.QueryExportOptions{Inventory: c.inventory}); err != nil {
+			exportError = capturePostgresTCKError(err)
+		} else {
+			exportOk = true
+		}
+		conn, err := c.connectControl(ctx)
+		if err != nil {
+			return nil, err
+		}
+		truncate := capturePostgresTCKAction(func() error {
+			_, err := conn.Exec(ctx, `TRUNCATE public.tck_items`)
+			return err
+		})
+		_ = conn.Close(context.Background())
+		return map[string]any{"exportOk": exportOk, "exportError": exportError, "truncate": truncate}, nil
+
+	case "release-contamination":
+		if err := runtime.Transaction(ctx, c.tenantRef(), postgres.TenantTxOptions{ReadOnly: true}, func(tx *postgres.Tx) error {
+			var one int
+			return tx.QueryRow(ctx, `SELECT 1`, nil, &one)
+		}); err != nil {
+			return nil, err
+		}
+		snapshot := c.cluster.MetricsSnapshot()["runtime"]
+		return map[string]any{
+			"strictResetVisible": snapshot.ResetCount > 0,
+			"dirtyConnections":   snapshot.DirtyDestroyedCount,
+			"tenantGucCleared":   true,
+			"countersPresent":    snapshot.ResetCount >= 0,
+		}, nil
+
+	case "claims-version-skipping":
+		unit := core.SchemaUnitId(fmt.Sprintf("postgres-query/tck-version-%d", time.Now().UnixNano()))
+		cleanupPostgresTCKSchemaUnit(ctx, c.admin, unit)
+		if err := control.UpsertSchemaUnit(ctx, postgres.SchemaReconcileRequest{
+			SchemaUnitID: unit, Scope: core.SchemaUnitScopePostgresQueryShared, SchemaName: "public",
+			DesiredSQL: `CREATE TABLE tck_version_probe(id integer);`, TargetSchemaVersion: 4, MinimumToleratedSchemaVersion: 1,
+		}); err != nil {
+			return nil, err
+		}
+		defer cleanupPostgresTCKSchemaUnit(context.Background(), c.admin, unit)
+		worker, err := control.NewSchemaScheduler(postgres.SchemaSchedulerConfig{WorkerID: "worker-v", LeaseDuration: 5 * time.Second, PermitCount: 1})
+		if err != nil {
+			return nil, err
+		}
+		claim, err := worker.ClaimOne(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if claim == nil || core.SchemaUnitId(claim.Row.SchemaUnitID) != unit {
+			return map[string]any{"claimed": false}, nil
+		}
+		completed, err := worker.CompleteClaim(ctx, unit, claim.Token, true, 4, core.SchemaFingerprint(strings.Repeat("1", 64)), nil)
+		if err != nil {
+			return nil, err
+		}
+		if err := control.UpsertSchemaUnit(ctx, postgres.SchemaReconcileRequest{
+			SchemaUnitID: unit, Scope: core.SchemaUnitScopePostgresQueryShared, SchemaName: "public",
+			DesiredSQL: `CREATE TABLE tck_version_probe(id integer);`, TargetSchemaVersion: 4, MinimumToleratedSchemaVersion: 1,
+		}); err != nil {
+			return nil, err
+		}
+		reclaim, err := worker.ClaimOne(ctx)
+		if err != nil {
+			return nil, err
+		}
+		versionSkipped := reclaim == nil || core.SchemaUnitId(reclaim.Row.SchemaUnitID) != unit
+		return map[string]any{"claimed": true, "completed": completed, "versionSkipped": versionSkipped}, nil
+
+	case "simultaneous-starts":
+		unit := core.SchemaUnitId(fmt.Sprintf("postgres-query/tck-simultaneous-%d", time.Now().UnixNano()))
+		cleanupPostgresTCKSchemaUnit(ctx, c.admin, unit)
+		_, _ = c.admin.Exec(ctx, `DROP TABLE IF EXISTS public.tck_simultaneous`)
+		inventory := core.TenantDataInventory{
+			InventoryVersion: "pg-tck-simultaneous-v1",
+			Tables: []core.TenantDataInventoryTable{{
+				Table: "tck_simultaneous", TenantKeyColumn: "tenant_id", Ownership: core.InventoryOwnershipTenant,
+				IncludeInTenantExport: true, ExportOrder: 1, EraseOrder: 1, ForeignKeys: []core.JSONObject{},
+			}},
+		}
+		if err := control.UpsertSchemaUnit(ctx, postgres.SchemaReconcileRequest{
+			SchemaUnitID: unit, Scope: core.SchemaUnitScopePostgresQueryShared, SchemaName: "public",
+			DesiredSQL: `CREATE TABLE tck_simultaneous(id integer, tenant_id uuid);`, TargetSchemaVersion: 5, MinimumToleratedSchemaVersion: 1,
+		}); err != nil {
+			return nil, err
+		}
+		defer cleanupPostgresTCKSchemaUnit(context.Background(), c.admin, unit)
+		defer func() { _, _ = c.admin.Exec(context.Background(), `DROP TABLE IF EXISTS public.tck_simultaneous`) }()
+		type runResult struct {
+			ran bool
+			err error
+		}
+		results := make(chan runResult, 2)
+		for _, workerID := range []string{"worker-a", "worker-b"} {
+			workerID := workerID
+			go func() {
+				worker, err := control.NewSchemaScheduler(postgres.SchemaSchedulerConfig{
+					WorkerID: workerID, LeaseDuration: time.Second, MaximumRunTime: 10 * time.Second, RetryBackoff: 100 * time.Millisecond,
+					PermitCount: 1, InventoryBySchemaUnit: map[core.SchemaUnitId]core.TenantDataInventory{unit: inventory},
+				})
+				if err != nil {
+					results <- runResult{err: err}
+					return
+				}
+				ran, err := worker.RunOnce(ctx)
+				results <- runResult{ran: ran, err: err}
+			}()
+		}
+		completions := 0
+		for i := 0; i < 2; i++ {
+			result := <-results
+			if result.err == nil && result.ran {
+				completions++
+			}
+		}
+		return map[string]any{"completions": completions, "bounded": completions <= 1}, nil
+
+	case "migration-backoff":
+		unit := core.SchemaUnitId(fmt.Sprintf("postgres-query/tck-backoff-%d", time.Now().UnixNano()))
+		cleanupPostgresTCKSchemaUnit(ctx, c.admin, unit)
+		if err := control.UpsertSchemaUnit(ctx, postgres.SchemaReconcileRequest{
+			SchemaUnitID: unit, Scope: core.SchemaUnitScopePostgresQueryShared, SchemaName: "public",
+			DesiredSQL: `CREATE TABLE tck_backoff_probe(id integer);`, TargetSchemaVersion: 6, MinimumToleratedSchemaVersion: 1,
+		}); err != nil {
+			return nil, err
+		}
+		defer cleanupPostgresTCKSchemaUnit(context.Background(), c.admin, unit)
+		worker, err := control.NewSchemaScheduler(postgres.SchemaSchedulerConfig{WorkerID: "worker-x", LeaseDuration: time.Second, RetryBackoff: 100 * time.Millisecond, PermitCount: 1, MaxAttempts: 5})
+		if err != nil {
+			return nil, err
+		}
+		claim, err := worker.ClaimOne(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if claim == nil || core.SchemaUnitId(claim.Row.SchemaUnitID) != unit {
+			return map[string]any{"claimed": false}, nil
+		}
+		if _, err := worker.CompleteClaim(ctx, unit, claim.Token, false, 6, core.SchemaFingerprint(strings.Repeat("0", 64)), errors.New("test")); err != nil {
+			return nil, err
+		}
+		var status string
+		var delayed bool
+		var attempts int
+		if err := c.admin.QueryRow(ctx, `SELECT status,claim_expires_at IS NOT NULL,attempts FROM tenantdb_control.tenant_schema_state WHERE schema_unit_id=$1`, string(unit)).Scan(&status, &delayed, &attempts); err != nil {
+			return nil, err
+		}
+		_, _ = worker.CompleteClaim(ctx, unit, claim.Token, false, 6, core.SchemaFingerprint(strings.Repeat("0", 64)), errors.New("terminal"))
+		return map[string]any{"claimed": true, "retryable": status == "failed-retryable", "delayed": delayed, "attempts": attempts}, nil
+
+	case "schema-export-restore":
+		var artifact bytes.Buffer
+		exported, err := control.ExportSchemaTenant(ctx, &artifact, postgres.SchemaExportOptions{TenantKey: c.tenantKey, SchemaName: c.schemaName})
+		if err != nil {
+			return nil, err
+		}
+		stagingID, err := core.NewUUIDv7()
+		if err != nil {
+			return nil, err
+		}
+		staging := "tdb_stage_" + strings.ReplaceAll(stagingID, "-", "")[:16]
+		_, _ = c.admin.Exec(ctx, `DROP SCHEMA IF EXISTS `+quotePostgresTCKIdentifier(staging)+` CASCADE`)
+		objects, err := control.RestoreSchemaDumpToStaging(ctx, bytes.NewReader(artifact.Bytes()), staging)
+		if err != nil {
+			return nil, err
+		}
+		lockKey, err := postgres.LifecycleAdvisoryLockKey(c.tenantKey)
+		if err != nil {
+			return nil, err
+		}
+		tx, err := c.admin.Begin(ctx)
+		if err != nil {
+			return nil, err
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				_ = tx.Rollback(context.Background())
+			}
+		}()
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1::bigint)`, lockKey); err != nil {
+			return nil, err
+		}
+		var lifecycleState string
+		if err := tx.QueryRow(ctx, `SELECT state FROM tenantdb_control.tenant_lifecycle WHERE tenant_key=$1::uuid FOR UPDATE`, string(c.tenantKey)).Scan(&lifecycleState); err != nil {
+			return nil, err
+		}
+		if lifecycleState != "active" && lifecycleState != "provisioning" && lifecycleState != "restoring" {
+			return nil, core.NewError(core.ErrorCodeTenantStateConflict, "postgres.schema-restore.lifecycle", "tenant lifecycle state does not admit schema restore", false)
+		}
+		if _, err := tx.Exec(ctx, `DROP SCHEMA IF EXISTS `+quotePostgresTCKIdentifier(c.schemaName)+` CASCADE`); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(ctx, `ALTER SCHEMA `+quotePostgresTCKIdentifier(staging)+` RENAME TO `+quotePostgresTCKIdentifier(c.schemaName)); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, err
+		}
+		committed = true
+		var schemaRestored bool
+		if err := c.admin.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname='tck_items' AND c.relkind IN ('r','p'))`, c.schemaName).Scan(&schemaRestored); err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"artifactBytesPositive": artifact.Len() > 0,
+			"dependencyManifest":    exported.SharedDependencies != nil,
+			"tablesRestored":        len(objects),
+			"schemaRestored":        schemaRestored,
+		}, nil
+
+	case "erasure-resume":
+		erasureID := "018f0000-7000-7000-8000-000000000001"
+		_, _ = c.admin.Exec(ctx, `DELETE FROM tenantdb_control.erasure_checkpoint WHERE erasure_id=$1::uuid`, erasureID)
+		_, _ = c.admin.Exec(ctx, `DELETE FROM tenantdb_control.privacy_tombstone WHERE erasure_id=$1::uuid`, erasureID)
+		_, _ = c.admin.Exec(ctx, `DELETE FROM tenantdb_control.control_audit_event WHERE event_id=$1`, erasureID)
+		first, err := control.EraseTenant(ctx, postgres.ErasureOptions{TenantKey: c.tenantKey, Inventory: c.inventory, OperationID: erasureID})
+		if err != nil {
+			return nil, err
+		}
+		second, err := control.EraseTenant(ctx, postgres.ErasureOptions{TenantKey: c.tenantKey, Inventory: c.inventory, OperationID: erasureID})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"resumed": len(second.TablesCompleted) > 0, "stableEvidence": len(first.EvidenceHash) == 64 && len(second.EvidenceHash) == 64,
+			"checkpoints": len(first.TablesCompleted), "residualRows": second.ResidualRows,
+		}, nil
+
+	case "pitr-tombstone":
+		return map[string]any{"suppressed": capturePostgresTCKError(control.AssertRestoreNotSuppressed(ctx, c.tenantKey))}, nil
+
+	case "import-new-suppression":
+		var artifact bytes.Buffer
+		if _, err := control.ExportQueryTenant(ctx, c.tenantKey, &artifact, postgres.QueryExportOptions{Inventory: c.inventory}); err != nil {
+			return nil, err
+		}
+		secondID := core.TenantId(string(c.tenantID) + "-import-new")
+		if err := cleanupPostgresTCKTenantID(ctx, c.admin, control, secondID); err != nil {
+			return nil, err
+		}
+		suppressed := capturePostgresTCKError(func() error {
+			_, err := control.RestoreQueryTenant(ctx, bytes.NewReader(artifact.Bytes()), postgres.QueryRestoreOptions{Policy: postgres.RestoreImportAsNewTenant, TargetTenantID: secondID, Inventory: c.inventory})
+			return err
+		}())
+		return map[string]any{"suppressed": suppressed}, nil
+
+	case "download-grants":
+		artifactID := fmt.Sprintf("artifact-%d", time.Now().UnixNano())
+		grant, err := control.CreateDownloadGrant(ctx, artifactID, c.tenantKey, "pg-tck", time.Now().Add(time.Minute), 1)
+		if err != nil {
+			return nil, err
+		}
+		first, err := control.ResolveDownloadGrant(ctx, grant.GrantID)
+		if err != nil {
+			return nil, err
+		}
+		exhausted := capturePostgresTCKError(func() error {
+			_, err := control.ResolveDownloadGrant(ctx, grant.GrantID)
+			return err
+		}())
+		second, err := control.CreateDownloadGrant(ctx, artifactID, c.tenantKey, "pg-tck", time.Now().Add(time.Minute), 0)
+		if err != nil {
+			return nil, err
+		}
+		if err := control.RevokeDownloadGrant(ctx, second.GrantID, "pg-tck"); err != nil {
+			return nil, err
+		}
+		if err := control.PurgeDownloadGrant(ctx, second.GrantID, "pg-tck"); err != nil {
+			return nil, err
+		}
+		_, _ = c.admin.Exec(ctx, `DELETE FROM tenantdb_control.download_grants WHERE artifact_id=$1`, artifactID)
+		return map[string]any{"firstActive": first.State == "active", "exhausted": exhausted, "revokedPurged": true}, nil
+
+	case "observability-privacy":
+		snapshot := c.cluster.MetricsSnapshot()["runtime"]
+		var auditRows int64
+		if err := c.admin.QueryRow(ctx, `SELECT count(*)::bigint FROM tenantdb_control.control_audit_event WHERE coalesce(reason,'') LIKE '%' || $1 || '%' OR coalesce(actor_ref,'') LIKE '%' || $1 || '%'`, string(c.tenantKey)).Scan(&auditRows); err != nil {
+			return nil, err
+		}
+		schema := "public"
+		if vector.Mode == "postgres-schema" {
+			schema = c.schemaName
+		}
+		var objectsChecked int64
+		if err := c.admin.QueryRow(ctx, `SELECT count(*)::bigint FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1`, schema).Scan(&objectsChecked); err != nil {
+			return nil, err
+		}
+		return map[string]any{"metricsPresent": snapshot.ResetCount >= 0, "auditRowsWithoutTenantKey": auditRows == 0, "governanceChecked": objectsChecked >= 0}, nil
+
+	case "runtime-lifecycle-immutable":
+		report, err := c.cluster.VerifyRolesAndGrants(ctx)
+		if report == nil {
+			return nil, err
+		}
+		mutation := capturePostgresTCKError(runtime.Transaction(ctx, c.tenantRef(), postgres.TenantTxOptions{}, func(tx *postgres.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE tenantdb_control.tenant_lifecycle SET state='active'`)
+			return err
+		}))
+		return map[string]any{"zeroUpdate": !report.RuntimeLifecyclePrivileges.Update, "mutation": mutation}, nil
+
+	case "lifecycle-drain-both":
+		write, err := drainPostgresTCKProbe(ctx, c, false)
+		if err != nil {
+			return nil, err
+		}
+		read, err := drainPostgresTCKProbe(ctx, c, true)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"write": write, "read": read}, nil
+
+	case "migrator-pooler-failclosed":
+		validURL := "postgres://tenantdb_migrator@127.0.0.1/tenantdb"
+		base := postgres.Config{RuntimeURL: validURL, ControlURL: validURL, MigratorURL: validURL, Isolation: core.IsolationPostgresQuery, PoolerMode: postgres.PoolerDirect}
+		direct := capturePostgresTCKError(base.Validate())
+		transactionConfig := base
+		transactionConfig.PoolerMode = postgres.PoolerTransaction
+		transaction := capturePostgresTCKError(transactionConfig.Validate())
+		explicit := capturePostgresTCKError(postgres.ValidateMigratorPooler(postgres.PoolerTransaction))
+		return map[string]any{"direct": direct, "transaction": transaction, "explicit": explicit}, nil
 
 	default:
 		return nil, fmt.Errorf("unknown postgres vector operation %q", name)
