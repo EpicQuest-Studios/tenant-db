@@ -235,86 +235,44 @@ func setRecordDefaults(record any) {
 
 func assignValue(field reflect.Value, value any) error {
 	if !field.CanSet() {
-		return fmt.Errorf("field cannot be set")
+		return fmt.Errorf("field is not assignable")
 	}
-	t := field.Type()
 	if value == nil {
-		if t.Kind() == reflect.Pointer {
-			field.SetZero()
-		}
+		field.Set(reflect.Zero(field.Type()))
 		return nil
 	}
-	if t.Kind() == reflect.Pointer {
-		p := reflect.New(t.Elem())
-		if err := assignValue(p.Elem(), value); err != nil {
-			return err
-		}
-		field.Set(p)
-		return nil
-	}
-	if t == reflect.TypeOf(time.Time{}) {
-		if text, ok := value.(string); ok {
-			parsed, err := time.Parse("2006-01-02T15:04:05.000Z", text)
-			if err != nil {
-				parsed, err = time.Parse(time.RFC3339Nano, text)
+	if text, ok := value.(string); ok {
+		switch field.Kind() {
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			parsed, err := strconv.ParseInt(text, 10, 64)
+			if err != nil || field.OverflowInt(parsed) {
+				return fmt.Errorf("integer evidence value is invalid")
 			}
-			if err != nil {
-				return err
+			field.SetInt(parsed)
+			return nil
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			parsed, err := strconv.ParseUint(text, 10, 64)
+			if err != nil || field.OverflowUint(parsed) {
+				return fmt.Errorf("unsigned integer evidence value is invalid")
 			}
-			field.Set(reflect.ValueOf(parsed.UTC().Truncate(time.Millisecond)))
+			field.SetUint(parsed)
 			return nil
 		}
-		return fmt.Errorf("time value must be canonical text")
 	}
-	switch t.Kind() {
-	case reflect.String:
-		text, ok := value.(string)
-		if !ok {
-			return fmt.Errorf("expected string")
-		}
-		field.SetString(text)
-	case reflect.Bool:
-		v, ok := value.(bool)
-		if !ok {
-			return fmt.Errorf("expected bool")
-		}
-		field.SetBool(v)
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		var n int64
-		switch v := value.(type) {
-		case int:
-			n = int64(v)
-		case int64:
-			n = v
-		case int32:
-			n = int64(v)
-		case float64:
-			n = int64(v)
-			if float64(n) != v {
-				return fmt.Errorf("non-integral number")
-			}
-		case string:
-			parsed, err := strconv.ParseInt(v, 10, 64)
-			if err != nil {
-				return err
-			}
-			n = parsed
-		default:
-			return fmt.Errorf("expected integer")
-		}
-		if field.OverflowInt(n) {
-			return fmt.Errorf("integer overflow")
-		}
-		field.SetInt(n)
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		n, ok := value.(int)
-		if !ok {
-			return fmt.Errorf("expected unsigned integer")
-		}
-		field.SetUint(uint64(n))
-	default:
-		return fmt.Errorf("unsupported evidence field type %s", t)
+	// Transition evidence is application-control-plane data represented through
+	// canonical JSON. A JSON round-trip preserves alias types (ArtifactId,
+	// TenantKey, copy-class strings), nested objects, string slices, pointers,
+	// timestamps, and integer widths without duplicating the schema in
+	// reflection code. Invalid/null canonical shapes fail closed here.
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err
 	}
+	target := reflect.New(field.Type())
+	if err := json.Unmarshal(data, target.Interface()); err != nil {
+		return fmt.Errorf("evidence value does not match field type %s: %w", field.Type(), err)
+	}
+	field.Set(target.Elem())
 	return nil
 }
 
