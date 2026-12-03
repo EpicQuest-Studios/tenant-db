@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
@@ -119,7 +120,20 @@ func (s *Standalone) updateLifecycleCheckpoint(ctx context.Context, operationID 
 	_, err = s.Store.CompareAndSwapLifecycleOperation(ctx, operationID, current.RecordVersion, core.Transition{
 		ExpectedState: string(current.State), TargetState: string(current.State), Evidence: map[string]any{"checkpoint": checkpoint},
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	if checkpointString(checkpoint, "artifactCataloged") == "true" {
+		if err := core.FireCrashFaultPoint("controlplane.lifecycle.checkpoint.after.artifactCataloged"); err != nil {
+			return err
+		}
+	}
+	if checkpointString(checkpoint, "published") == "true" {
+		if err := core.FireCrashFaultPoint("controlplane.lifecycle.checkpoint.after.published"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Standalone) finishLifecycleOperation(ctx context.Context, operationID core.OperationId, state core.LifecycleOperationState, artifactIDs []core.ArtifactId, checkpoint core.JSONObject, cause error) (*core.LifecycleOperationRecord, error) {
@@ -204,6 +218,9 @@ func (s *Standalone) runLifecycleOperation(ctx context.Context, operation *core.
 		cancel()
 	}()
 	artifactIDs, checkpoint, executeErr := execute(opCtx, operation)
+	if core.IsCrashFault(executeErr) {
+		return nil, executeErr
+	}
 	if executeErr != nil {
 		state := core.LifecycleOperationFailed
 		if errors.Is(executeErr, context.Canceled) || core.IsCode(executeErr, core.ErrorCodeCancelled) {
@@ -446,7 +463,11 @@ func (s *Standalone) recoverInterruptedOperation(ctx context.Context, operation 
 		// independently revalidate the committed image and finish placement/tenant
 		// activation. Earlier extraction/materialization/rewrite windows lack enough
 		// durable option evidence to resume safely and therefore fail closed.
-		if checkpointString(checkpoint, "published") != "true" || checkpointString(checkpoint, "schemaReconciled") != "true" {
+		// Publication is the restore commit point. The post-publish schema
+		// compatibility check is deterministic and can be re-evaluated during
+		// recovery, so absence of the post-commit schemaReconciled marker alone
+		// must not convert a committed restore into a false failure.
+		if checkpointString(checkpoint, "published") != "true" {
 			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeRestoreFailed)
 		}
 		tenant, err := s.Store.GetTenantByKey(ctx, operation.TenantKey)
@@ -457,7 +478,7 @@ func (s *Standalone) recoverInterruptedOperation(ctx context.Context, operation 
 		if pathErr != nil {
 			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeRestoreFailed)
 		}
-		identity, _, metaErr := sqlite.ReadMetadataFile(ctx, finalPath, s.Manager.Config())
+		identity, schemaState, metaErr := sqlite.ReadMetadataFile(ctx, finalPath, s.Manager.Config())
 		if metaErr != nil {
 			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeRestoreFailed)
 		}
@@ -468,8 +489,33 @@ func (s *Standalone) recoverInterruptedOperation(ctx context.Context, operation 
 		if placementErr != nil {
 			return s.failRecoveredOperation(ctx, operation, core.ErrorCodeRestoreFailed)
 		}
+		if checkpointString(checkpoint, "schemaReconciled") != "true" {
+			recoveryOptions := RestoreOptions{DesiredSchemaSQL: checkpointString(checkpoint, "desiredSchemaSQL")}
+			if text := checkpointString(checkpoint, "targetSchemaVersion"); text != "" {
+				parsed, parseErr := strconv.ParseInt(text, 10, 64)
+				if parseErr != nil {
+					return s.failRecoveredOperation(ctx, operation, core.ErrorCodeRestoreFailed)
+				}
+				recoveryOptions.TargetSchemaVersion = parsed
+			}
+			if text := checkpointString(checkpoint, "minimumToleratedVersion"); text != "" {
+				parsed, parseErr := strconv.ParseInt(text, 10, 64)
+				if parseErr != nil {
+					return s.failRecoveredOperation(ctx, operation, core.ErrorCodeRestoreFailed)
+				}
+				recoveryOptions.MinimumToleratedVersion = parsed
+			}
+			schemaUnitID := core.SchemaUnitId("sqlite-db/" + string(*tenant.DatabaseId))
+			if tenant.SchemaUnitId != nil {
+				schemaUnitID = *tenant.SchemaUnitId
+			}
+			if err := s.reconcileRestoredSchemaBeforeActivation(ctx, *tenant.DatabaseId, *tenant.ShardId, identity, placement.OwnerEpoch, schemaUnitID, schemaState, recoveryOptions); err != nil {
+				return s.failRecoveredOperation(ctx, operation, core.ErrorCodeRestoreFailed)
+			}
+			checkpoint = putCheckpointString(checkpoint, "schemaReconciled", "true")
+		}
 		if placement.State != core.PlacementActive {
-			if _, err := s.Store.CompareAndSwapPlacement(ctx, *tenant.DatabaseId, placement.RecordVersion, core.Transition{TargetState: string(core.PlacementActive), Evidence: map[string]any{"ownerEpoch": placement.OwnerEpoch, "dataReadiness": string(core.DataReadinessLocalReady)}}); err != nil {
+			if _, err := s.Store.CompareAndSwapPlacement(ctx, *tenant.DatabaseId, placement.RecordVersion, core.Transition{TargetState: string(core.PlacementActive), Evidence: map[string]any{"ownerEpoch": placement.OwnerEpoch, "dataReadiness": string(core.DataReadinessRestoreVerified)}}); err != nil {
 				return s.failRecoveredOperation(ctx, operation, core.ErrorCodeRestoreFailed)
 			}
 		}

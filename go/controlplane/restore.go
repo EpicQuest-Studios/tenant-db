@@ -149,6 +149,15 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 		}
 	}
 	checkpoint := core.JSONObject{"artifactId": string(options.ArtifactID), "restoreKind": string(options.Kind)}
+	if options.DesiredSchemaSQL != "" {
+		checkpoint["desiredSchemaSQL"] = options.DesiredSchemaSQL
+	}
+	if options.TargetSchemaVersion != 0 {
+		checkpoint["targetSchemaVersion"] = fmt.Sprintf("%d", options.TargetSchemaVersion)
+	}
+	if options.MinimumToleratedVersion != 0 {
+		checkpoint["minimumToleratedVersion"] = fmt.Sprintf("%d", options.MinimumToleratedVersion)
+	}
 	operation, err := s.beginLifecycleOperation(ctx, operationTenantKey, core.LifecycleOperationRestore, idempotencyKey, options.ActorRef, options.Reason, core.TenantActive, checkpoint)
 	if err != nil {
 		return nil, err
@@ -468,6 +477,9 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 						TargetState: string(core.PlacementRestoring), Evidence: map[string]any{"ownerEpoch": ownerEpoch, "dataReadiness": string(core.DataReadinessUnknown)},
 					})
 					if casErr != nil {
+						if core.IsCrashFault(casErr) {
+							return nil, checkpoint, casErr
+						}
 						reloaded, loadErr := s.Store.GetPlacement(opCtx, newDatabaseID)
 						if loadErr != nil || reloaded.OwnerEpoch != ownerEpoch || reloaded.State != core.PlacementRestoring {
 							return nil, checkpoint, casErr
@@ -512,7 +524,7 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 		}
 		if identityPreserving {
 			s.Manager.MarkDeleting(newDatabaseID)
-			_, closeReport, evictErr := s.Manager.Evict(opCtx, newDatabaseID, "restore-replacement", time.Now().Add(30*time.Second))
+			_, closeReport, evictErr := s.Manager.EvictLifecycleReplacement(opCtx, newDatabaseID, "restore-replacement")
 			if evictErr != nil && !core.IsCode(evictErr, core.ErrorCodeOwnerNotFound) && !core.IsCode(evictErr, core.ErrorCodeDatabaseClosed) {
 				return nil, checkpoint, evictErr
 			}
@@ -565,6 +577,9 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 				TargetState: string(core.PlacementActive), Evidence: map[string]any{"dataReadiness": string(core.DataReadinessRestoreVerified), "storageUri": "file://" + finalPath},
 			})
 			if casErr != nil {
+				if core.IsCrashFault(casErr) {
+					return nil, checkpoint, casErr
+				}
 				reloaded, loadErr := s.Store.GetPlacement(opCtx, newDatabaseID)
 				if loadErr != nil || reloaded.State != core.PlacementActive || reloaded.OwnerEpoch != ownerEpoch {
 					return nil, checkpoint, casErr

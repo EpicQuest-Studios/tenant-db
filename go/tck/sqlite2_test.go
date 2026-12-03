@@ -28,7 +28,7 @@ func TestSharedSqlite2VectorsPass(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunSqlite2Vectors: %v", err)
 	}
-	if report.VectorCount != 14 || report.Passed != 14 || report.Failed != 0 || report.Skipped != 0 || report.Status != OutcomePass {
+	if report.VectorCount != 38 || report.Passed != 38 || report.Failed != 0 || report.Skipped != 0 || report.Status != OutcomePass {
 		data, _ := json.Marshal(report)
 		t.Fatalf("sqlite-2 report mismatch: total=%d passed=%d failed=%d skipped=%d status=%s report=%s", report.VectorCount, report.Passed, report.Failed, report.Skipped, report.Status, data)
 	}

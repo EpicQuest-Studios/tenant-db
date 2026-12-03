@@ -810,6 +810,53 @@ func (m *Manager) closeEntry(ctx context.Context, entry *handleEntry) CloseRepor
 	return report
 }
 
+// EvictLifecycleReplacement closes one generation for an authoritative
+// lifecycle replacement even when caller-scoped leases are still lexically open.
+// Revoking the lease registry prevents any new backend use immediately; the
+// underlying database/sql close still waits for driver work already in flight,
+// while subsequent use of the old generation fails as DATABASE_CLOSED. This is
+// the live-handle reconciliation path required for restore-in-place: lifecycle
+// ownership evidence outranks an idle application handle that was not yet
+// lexically released.
+func (m *Manager) EvictLifecycleReplacement(ctx context.Context, databaseID core.DatabaseId, reason string) (DrainReport, CloseReport, error) {
+	ctx = contextOrBackground(ctx)
+	started := time.Now()
+	m.mu.Lock()
+	entry := m.entries[databaseID]
+	if entry == nil {
+		m.mu.Unlock()
+		return DrainReport{}, CloseReport{}, core.NewError(core.ErrorCodeOwnerNotFound, "sqlite.handle.evict", "sqlite handle is absent", false)
+	}
+	if entry.state == HandleClosed || entry.state == HandleQuarantined {
+		remaining := len(entry.leases)
+		m.mu.Unlock()
+		return DrainReport{DatabaseID: databaseID, Generation: entry.generation, Reason: reason, InitialLeaseCount: remaining, RemainingLeaseCount: remaining, ZeroLeasesReached: remaining == 0, DurationMS: time.Since(started).Milliseconds()}, CloseReport{}, core.NewError(core.ErrorCodeDatabaseClosed, "sqlite.handle.evict", "sqlite handle generation is already closed", false)
+	}
+	entry.draining = true
+	entry.drainReason = reason
+	if entry.state == HandleActive || entry.state == HandleDeleting || entry.state == HandleFenced {
+		entry.state = HandleDraining
+	}
+	initial := len(entry.leases)
+	byType := copyLeaseTypes(entry.leasesByType)
+	entry.leases = make(map[int64]*Lease)
+	entry.leasesByType = make(map[LeaseType]int)
+	entry.signalLocked()
+	m.mu.Unlock()
+	drain := DrainReport{DatabaseID: databaseID, Generation: entry.generation, Reason: reason,
+		Deadline: started, InitialLeaseCount: initial, RemainingLeaseCount: 0,
+		CancelledLeaseCount: initial, LeasesByType: byType, ZeroLeasesReached: true,
+		DurationMS: time.Since(started).Milliseconds()}
+	report := m.closeEntry(ctx, entry)
+	m.mu.Lock()
+	m.totalEvictions++
+	m.mu.Unlock()
+	if !report.CloseVerified {
+		return drain, report, core.NewError(core.ErrorCodeDatabaseClosed, "sqlite.handle.evict", "sqlite close was not verified", false)
+	}
+	return drain, report, nil
+}
+
 // Evict drains and closes one database generation. A verified close removes the
 // entry so a later acquisition opens a new generation; failed close remains
 // resource-accounted and is never silently reusable.

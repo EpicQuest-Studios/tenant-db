@@ -71,10 +71,40 @@ func (s *EmbeddedStore) CreatePlacement(ctx context.Context, record core.Placeme
 	if err := record.Validate(); err != nil {
 		return nil, err
 	}
-	return createRecord(ctx, s, "placements", string(record.DatabaseId), "placement:"+string(record.DatabaseId), idem, &record, nil)
+	if err := core.FireCrashFaultPoint("store.createPlacement.before"); err != nil {
+		return nil, err
+	}
+	created, err := createRecord(ctx, s, "placements", string(record.DatabaseId), "placement:"+string(record.DatabaseId), idem, &record, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := core.FireCrashFaultPoint("store.createPlacement.after"); err != nil {
+		return nil, err
+	}
+	return created, nil
 }
 func (s *EmbeddedStore) CompareAndSwapPlacement(ctx context.Context, id core.DatabaseId, expected int64, tr core.Transition) (*core.PlacementRecord, error) {
-	return casRecord[core.PlacementRecord](ctx, s, "placements", string(id), expected, tr, core.ErrorCodeOwnerNotFound)
+	pointState := ""
+	if tr.TargetState == string(core.PlacementRestoring) {
+		pointState = "restoring"
+	} else if tr.TargetState == string(core.PlacementActive) {
+		pointState = "active"
+	}
+	if pointState != "" {
+		if err := core.FireCrashFaultPoint("store.compareAndSwapPlacement.before." + pointState); err != nil {
+			return nil, err
+		}
+	}
+	updated, err := casRecord[core.PlacementRecord](ctx, s, "placements", string(id), expected, tr, core.ErrorCodeOwnerNotFound)
+	if err != nil {
+		return nil, err
+	}
+	if pointState != "" {
+		if err := core.FireCrashFaultPoint("store.compareAndSwapPlacement.after." + pointState); err != nil {
+			return nil, err
+		}
+	}
+	return updated, nil
 }
 func (s *EmbeddedStore) ResolvePlacement(ctx context.Context, id core.DatabaseId) (*core.PlacementRecord, error) {
 	// The single-row read is inherently consistent for the one-authority record in

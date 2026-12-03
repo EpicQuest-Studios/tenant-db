@@ -45,6 +45,11 @@ func initialCopyPropagation(now time.Time) core.JSONObject {
 	}
 }
 
+type artifactLegalException struct {
+	legalHoldID string
+	expiresAt   *time.Time
+}
+
 func copyPropagationEntryCopy(value any, now time.Time) map[string]any {
 	entry, _ := value.(map[string]any)
 	if entry == nil {
@@ -63,24 +68,34 @@ func copyPropagationEntryCopy(value any, now time.Time) map[string]any {
 // finalCopyPropagation records only work this implementation actually proved.
 // In particular, shared-file QUERY primary storage is never marked bit-erased:
 // freelist/WAL/shared-file remnants can remain after inventory row deletion.
-// Artifact classes are likewise completed only when a tenant-scoped artifact of
-// that class existed and was purged; otherwise they are honestly not-applicable.
-func finalCopyPropagation(input core.JSONObject, isolation core.IsolationMode, now time.Time, artifacts []core.ArtifactRecord, quarantineEvidence bool) core.JSONObject {
-	hasPurpose := func(purposes ...core.ArtifactPurpose) bool {
+// Artifact classes are completed only when tenant-scoped artifacts of that
+// class existed and were purged; active legal holds become explicit retention
+// exceptions with evidence and expiry rather than silent retention.
+func finalCopyPropagation(input core.JSONObject, isolation core.IsolationMode, scope core.ErasureScope, now time.Time, artifacts []core.ArtifactRecord, quarantineEvidence bool, legalExceptions map[core.ArtifactId]artifactLegalException) core.JSONObject {
+	artifactState := func(purposes ...core.ArtifactPurpose) map[string]any {
+		relevant := make([]core.ArtifactRecord, 0)
 		for _, artifact := range artifacts {
 			for _, purpose := range purposes {
 				if artifact.Purpose == purpose {
-					return true
+					relevant = append(relevant, artifact)
+					break
 				}
 			}
 		}
-		return false
-	}
-	artifactState := func(purposes ...core.ArtifactPurpose) string {
-		if !hasPurpose(purposes...) {
-			return string(core.CopyPropagationNotApplicable)
+		entry := propagationEntry(core.CopyPropagationNotApplicable, "", now)
+		if len(relevant) == 0 {
+			return entry
 		}
-		return string(core.CopyPropagationCompleted)
+		for _, artifact := range relevant {
+			if exception, held := legalExceptions[artifact.ArtifactId]; held {
+				entry = propagationEntry(core.CopyPropagationRetentionException, "legal-hold:"+exception.legalHoldID, now)
+				if exception.expiresAt != nil {
+					entry["retentionExceptionExpiresAt"] = canonicalTimestamp(*exception.expiresAt)
+				}
+				return entry
+			}
+		}
+		return propagationEntry(core.CopyPropagationCompleted, "artifact-bytes-and-catalog-purged", now)
 	}
 	out := make(core.JSONObject, len(input))
 	for class, value := range input {
@@ -92,6 +107,7 @@ func finalCopyPropagation(input core.JSONObject, isolation core.IsolationMode, n
 				entry["evidenceRef"] = "shared-query-file-requires-physical-rebuild"
 			} else {
 				entry["state"] = string(core.CopyPropagationCompleted)
+				entry["evidenceRef"] = "primary-file-rebuilt-or-removed"
 			}
 		case core.CopyClassQuarantine:
 			if quarantineEvidence {
@@ -102,13 +118,26 @@ func finalCopyPropagation(input core.JSONObject, isolation core.IsolationMode, n
 				entry["state"] = string(core.CopyPropagationCompleted)
 			}
 		case core.CopyClassTransferArtifact:
-			entry["state"] = artifactState(core.ArtifactPurposeMovementPrefetch, core.ArtifactPurposeMovementFinal)
+			entry = artifactState(core.ArtifactPurposeMovementPrefetch, core.ArtifactPurposeMovementFinal)
 		case core.CopyClassBackupArtifact:
-			entry["state"] = artifactState(core.ArtifactPurposeBackup)
+			entry = artifactState(core.ArtifactPurposeBackup)
 		case core.CopyClassArchiveArtifact:
-			entry["state"] = artifactState(core.ArtifactPurposeArchive)
+			entry = artifactState(core.ArtifactPurposeArchive)
 		case core.CopyClassExportArtifact:
-			entry["state"] = artifactState(core.ArtifactPurposeExport)
+			entry = artifactState(core.ArtifactPurposeExport)
+		case core.CopyClassDownloadCache:
+			entry["state"] = string(core.CopyPropagationCompleted)
+			entry["evidenceRef"] = "download-grants-purged"
+		case core.CopyClassObjectVersion:
+			entry = artifactState(core.ArtifactPurposeBackup, core.ArtifactPurposeArchive, core.ArtifactPurposeExport)
+		case core.CopyClassControlPlane:
+			if scope == core.ErasureScopeTenant {
+				entry["state"] = string(core.CopyPropagationCompleted)
+				entry["evidenceRef"] = "tenant-minimized-erasure-tombstone-retained"
+			} else {
+				entry["state"] = string(core.CopyPropagationNotApplicable)
+				entry["evidenceRef"] = "tenant-control-plane-retained-for-remaining-subjects"
+			}
 		}
 		out[class] = entry
 	}
@@ -245,6 +274,72 @@ func (s *Standalone) purgeTenantArtifacts(ctx context.Context, tenantKey core.Te
 	}
 }
 
+// deleteArtifactForErasure propagates erasure to one cataloged artifact while
+// preserving active legal holds as explicit evidence. Expired holds do not
+// block propagation. A missing object is idempotently treated as deleted; the
+// catalog is still advanced to purged.
+func (s *Standalone) deleteArtifactForErasure(ctx context.Context, artifact core.ArtifactRecord, evidence map[string]any) (*artifactLegalException, error) {
+	var activeHold *artifactLegalException
+	if artifact.LegalHoldId != nil {
+		if hold, holdErr := s.Store.GetLegalHold(ctx, *artifact.LegalHoldId); holdErr == nil && hold.State == core.LegalHoldActive && time.Now().UTC().Before(hold.ExpiresAt) {
+			expiresAt := hold.ExpiresAt.UTC().Truncate(time.Millisecond)
+			activeHold = &artifactLegalException{legalHoldID: hold.LegalHoldId, expiresAt: &expiresAt}
+		}
+	}
+	request := core.ArtifactDeletionRequest{Reason: "tenant-erasure-propagation", Evidence: evidence, IncludeVersions: true}
+	if activeHold != nil {
+		request.LegalHoldId = &activeHold.legalHoldID
+	}
+	receipt, err := s.Artifacts.DeleteArtifact(ctx, artifact.Locator, request)
+	if err != nil {
+		if activeHold != nil && (core.IsCode(err, core.ErrorCodeLegalHoldActive) || receipt != nil && receipt.Blocked) {
+			return activeHold, nil
+		}
+		if !core.IsCode(err, core.ErrorCodeArtifactNotFound) {
+			return nil, err
+		}
+	}
+	if receipt != nil && receipt.Blocked {
+		if activeHold != nil {
+			return activeHold, nil
+		}
+		return nil, core.NewError(core.ErrorCodeLegalHoldActive, "controlplane.artifact.erasure", "artifact deletion was blocked", false)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if _, err := s.Store.CompareAndSwapArtifact(ctx, artifact.ArtifactId, artifact.RecordVersion, core.Transition{TargetState: string(core.ArtifactStatePurged), Evidence: map[string]any{"purgedAt": canonicalTimestamp(now)}}); err != nil {
+		reloaded, loadErr := s.Store.GetArtifactRecord(ctx, artifact.ArtifactId)
+		if loadErr != nil || reloaded.State != core.ArtifactStatePurged {
+			return nil, err
+		}
+	}
+	return nil, nil
+}
+
+func (s *Standalone) purgeTenantDownloadGrants(ctx context.Context, tenantKey core.TenantKey) error {
+	cursor := ""
+	for {
+		grants, err := s.Store.ListDownloadGrants(ctx, core.DownloadGrantFilter{TenantKey: &tenantKey}, core.PageRequest{Cursor: cursor, Limit: ptr(500)})
+		if err != nil {
+			return err
+		}
+		for _, grant := range grants.Items {
+			if grant.State == core.DownloadGrantPurged {
+				continue
+			}
+			if _, err := s.Store.CompareAndSwapDownloadGrant(ctx, grant.GrantId, grant.RecordVersion, core.Transition{TargetState: string(core.DownloadGrantPurged)}); err != nil {
+				reloaded, loadErr := s.Store.GetDownloadGrant(ctx, grant.GrantId)
+				if loadErr != nil || reloaded.State != core.DownloadGrantPurged {
+					return err
+				}
+			}
+		}
+		if grants.NextCursor == "" {
+			return nil
+		}
+		cursor = grants.NextCursor
+	}
+}
+
 func (s *Standalone) purgeQuarantineCopies(ctx context.Context, databaseID core.DatabaseId) error {
 	root := filepath.Join(s.cfg.StorageRoot, "sqlite", "quarantine", string(databaseID))
 	entries, err := os.ReadDir(root)
@@ -367,6 +462,19 @@ func (s *Standalone) RequestErasure(ctx context.Context, tenantKey core.TenantKe
 				record.DataSubjectRef = ptr(options.DataSubjectRef)
 			}
 			record, err = s.Store.PutErasureRecord(opCtx, *record, "erasure:"+idempotencyKey)
+			if err != nil {
+				return nil, checkpoint, err
+			}
+		}
+		// Idempotent replay must use the durable erasure identity returned by the
+		// registry, not a freshly generated candidate that was never cataloged.
+		erasureID = record.ErasureId
+		checkpoint = putCheckpointString(checkpoint, "erasureId", string(erasureID))
+		if err := s.updateLifecycleCheckpoint(opCtx, operation.OperationId, checkpoint); err != nil {
+			return nil, checkpoint, err
+		}
+		if record.State == core.ErasureFailed || record.State == core.ErasureCancelled {
+			record, err = s.Store.CompareAndSwapErasure(opCtx, record.ErasureId, record.RecordVersion, core.Transition{TargetState: string(core.ErasureApproved), Evidence: map[string]any{"retry": true}})
 			if err != nil {
 				return nil, checkpoint, err
 			}
@@ -502,10 +610,23 @@ func (s *Standalone) RequestErasure(ctx context.Context, tenantKey core.TenantKe
 		if err != nil {
 			return nil, checkpoint, err
 		}
-		if err := s.purgeTenantArtifacts(opCtx, tenantKey, map[string]any{"erasureId": string(erasureID)}); err != nil {
+		legalExceptions := make(map[core.ArtifactId]artifactLegalException)
+		for _, artifact := range artifactsBefore {
+			if artifact.State == core.ArtifactStatePurged {
+				continue
+			}
+			exception, purgeErr := s.deleteArtifactForErasure(opCtx, artifact, map[string]any{"erasureId": string(erasureID)})
+			if purgeErr != nil {
+				return nil, checkpoint, purgeErr
+			}
+			if exception != nil {
+				legalExceptions[artifact.ArtifactId] = *exception
+			}
+		}
+		if err := s.purgeTenantDownloadGrants(opCtx, tenantKey); err != nil {
 			return nil, checkpoint, err
 		}
-		propagation := finalCopyPropagation(erasureRecord.CopyPropagation, current.Isolation, time.Now().UTC(), artifactsBefore, options.Scope == core.ErasureScopeTenant && options.QuarantineEvidence)
+		propagation := finalCopyPropagation(erasureRecord.CopyPropagation, current.Isolation, options.Scope, time.Now().UTC().Truncate(time.Millisecond), artifactsBefore, options.Scope == core.ErasureScopeTenant && options.QuarantineEvidence, legalExceptions)
 		evidenceHash, err := propagationEvidenceHash(propagation)
 		if err != nil {
 			return nil, checkpoint, err

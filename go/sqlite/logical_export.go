@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
@@ -798,6 +799,26 @@ func decodeLogicalCSVValue(field logicalCSVField) (any, error) {
 
 // ExportTenantLogicalBundle creates the deterministic portable tdbtar1 logical
 // table bundle required for sqlite-query export. Extraction runs in one
+var logicalExportAfterTableState struct {
+	sync.RWMutex
+	hook func(ordinal int, table string) error
+}
+
+// SetLogicalExportAfterTableHook installs a deterministic synchronization hook
+// for conformance snapshot tests. Production callers leave it unset; the hook is
+// invoked inside the single read transaction after each exported table.
+func SetLogicalExportAfterTableHook(hook func(ordinal int, table string) error) func() {
+	logicalExportAfterTableState.Lock()
+	previous := logicalExportAfterTableState.hook
+	logicalExportAfterTableState.hook = hook
+	logicalExportAfterTableState.Unlock()
+	return func() {
+		logicalExportAfterTableState.Lock()
+		logicalExportAfterTableState.hook = previous
+		logicalExportAfterTableState.Unlock()
+	}
+}
+
 // read-only source transaction and is strictly inventory-scoped; no bytes or
 // schema rows belonging to other tenants are copied into a shared intermediate.
 // CSV member files are staged below the target directory, then streamed into the
@@ -812,6 +833,11 @@ func (d *Database) ExportTenantLogicalBundle(ctx context.Context, targetPath str
 // inside the single transaction opened below.
 func (d *Database) exportTenantLogicalBundle(ctx context.Context, targetPath string, tenantKey core.TenantKey, inventory core.TenantDataInventory, dataSubjectRef string, subjectColumns map[string]string, afterTable func(ordinal int, table string) error) (*LogicalExportReport, error) {
 	op := "sqlite.query.logical-export-bundle"
+	if afterTable == nil {
+		logicalExportAfterTableState.RLock()
+		afterTable = logicalExportAfterTableState.hook
+		logicalExportAfterTableState.RUnlock()
+	}
 	ctx = contextOrBackground(ctx)
 	if err := tenantKey.Validate(); err != nil {
 		return nil, err

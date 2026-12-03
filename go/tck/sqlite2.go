@@ -4,7 +4,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,6 +44,16 @@ func sqlite2TypeInventory() *core.TenantDataInventory {
 			Table: "logical_types", TenantKeyColumn: "tenant_key", Ownership: core.InventoryOwnershipTenant,
 			IncludeInTenantExport: true, ExportOrder: 1, EraseOrder: 1, ForeignKeys: []core.JSONObject{},
 		}},
+	}
+}
+
+func sqlite2MultiInventory() *core.TenantDataInventory {
+	return &core.TenantDataInventory{
+		InventoryVersion: "sqlite2-multi-inventory-v1",
+		Tables: []core.TenantDataInventoryTable{
+			{Table: "items", TenantKeyColumn: "tenant_key", Ownership: core.InventoryOwnershipTenant, IncludeInTenantExport: true, ExportOrder: 1, EraseOrder: 1, ForeignKeys: []core.JSONObject{}},
+			{Table: "items_shadow", TenantKeyColumn: "tenant_key", Ownership: core.InventoryOwnershipTenant, IncludeInTenantExport: true, ExportOrder: 2, EraseOrder: 2, ForeignKeys: []core.JSONObject{}},
+		},
 	}
 }
 
@@ -350,6 +363,20 @@ func sqlite2CopyPropagationState(propagation core.JSONObject, class core.CopyCla
 	return nil
 }
 
+func sqlite2CopyPropagationEntry(propagation core.JSONObject, class core.CopyClass) map[string]any {
+	value, ok := propagation[string(class)]
+	if !ok || value == nil {
+		return map[string]any{}
+	}
+	if entry, ok := value.(map[string]any); ok {
+		return entry
+	}
+	if entry, ok := value.(core.JSONObject); ok {
+		return map[string]any(entry)
+	}
+	return map[string]any{}
+}
+
 func sqlite2TypeValue(column string, value any) any {
 	if value == nil {
 		return nil
@@ -573,7 +600,706 @@ func (c *sqlite2Context) downloadPartial(ctx context.Context, operation map[stri
 	return current.DownloadCount, nil
 }
 
+func (c *sqlite2Context) restartAfterInjectedCrash(ctx context.Context) error {
+	keys := c.standalone.Keys
+	_ = c.standalone.Close(context.Background())
+	next, err := controlplane.OpenStandalone(ctx, controlplane.StandaloneConfig{
+		StorageRoot: c.storageRoot, InstanceID: "sqlite2-tck", KeyProvider: keys, AuditSink: c.audit,
+	})
+	if err != nil {
+		return err
+	}
+	c.standalone = next
+	return nil
+}
+
+func sqlite2CrashPoint(kind, window string) (string, error) {
+	points := map[string]map[string]string{
+		"provision": {
+			"after-tenant-catalog":              "store.createTenant.after",
+			"after-operation-catalog":           "store.createLifecycleOperation.after.provision",
+			"pre-placement-catalog":             "store.createPlacement.before",
+			"after-placement-catalog":           "store.createPlacement.after",
+			"pre-publication":                   "sqlite.provision.prePublish",
+			"post-publication-placement-active": "store.compareAndSwapPlacement.after.active",
+		},
+		"delete": {
+			"pre-quarantine":              "controlplane.delete.preQuarantine",
+			"post-quarantine-pre-catalog": "store.compareAndSwapTenant.before.deleted",
+			"post-catalog":                "store.compareAndSwapTenant.after.deleted",
+		},
+		"archive": {
+			"pre-artifact-catalog":     "store.putArtifactRecord.before.archive",
+			"post-artifact-catalog":    "store.putArtifactRecord.after.archive",
+			"post-artifact-checkpoint": "controlplane.lifecycle.checkpoint.after.artifactCataloged",
+		},
+		"restore": {
+			"pre-ownership-transition":              "store.compareAndSwapPlacement.before.restoring",
+			"post-ownership-pre-publication":        "store.compareAndSwapPlacement.after.restoring",
+			"post-publication-pre-placement-active": "controlplane.lifecycle.checkpoint.after.published",
+			"post-placement-pre-tenant-catalog":     "store.compareAndSwapPlacement.after.active",
+		},
+		"erasure": {
+			"pre-tombstone":                         "store.putErasureRecord.before",
+			"post-tombstone-pre-destructive":        "store.putErasureRecord.after",
+			"post-primary-pre-artifact-propagation": "transfer.deleteArtifact.before",
+		},
+	}
+	byWindow, ok := points[kind]
+	if !ok {
+		return "", fmt.Errorf("unknown crash lifecycle %q", kind)
+	}
+	point, ok := byWindow[window]
+	if !ok {
+		return "", fmt.Errorf("unknown %s crash window %q", kind, window)
+	}
+	return point, nil
+}
+
+func sqlite2ArmCrashPoint(point string) func() {
+	fired := false
+	return core.SetCrashFaultHook(func(candidate string) error {
+		if candidate != point || fired {
+			return nil
+		}
+		fired = true
+		return &core.CrashFault{Point: candidate}
+	})
+}
+
+func sqlite2ExpectInjectedCrash(err error, point string) error {
+	if err == nil {
+		return fmt.Errorf("crash point %s did not fire", point)
+	}
+	if !core.IsCrashFault(err) {
+		return err
+	}
+	return nil
+}
+
+func sqlite2LifecycleStates(recovered []core.LifecycleOperationRecord) []string {
+	states := make([]string, 0, len(recovered))
+	for _, item := range recovered {
+		states = append(states, string(item.State))
+	}
+	return states
+}
+
+func sqlite2AnyFailed(recovered []core.LifecycleOperationRecord) bool {
+	for _, item := range recovered {
+		if item.State == core.LifecycleOperationFailed {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *sqlite2Context) crashLifecycleProbe(ctx context.Context, operation map[string]any) (map[string]any, error) {
+	kind := stringValue(operation["lifecycle"])
+	window := stringValue(operation["window"])
+	point, err := sqlite2CrashPoint(kind, window)
+	if err != nil {
+		return nil, err
+	}
+	key := fmt.Sprintf("crash-%s-%s-%s", kind, window, c.tenantID)
+
+	if kind == "provision" {
+		req := controlplane.ProvisionRequest{
+			TenantID: c.tenantID, ActorRef: "sqlite2-tck", Reason: "crash probe", TargetSchemaVersion: 1,
+			DesiredSchemaSQL: sqlite2SchemaSQL, IdempotencyKey: key,
+		}
+		unhook := sqlite2ArmCrashPoint(point)
+		_, crashErr := c.standalone.ProvisionTenant(ctx, req)
+		unhook()
+		if err := sqlite2ExpectInjectedCrash(crashErr, point); err != nil {
+			return nil, err
+		}
+		if err := c.restartAfterInjectedCrash(ctx); err != nil {
+			return nil, err
+		}
+		interruptedTenant, err := c.tenantByID(ctx, c.tenantID)
+		if err != nil {
+			return nil, err
+		}
+		if interruptedTenant.State != core.TenantProvisioning {
+			return nil, fmt.Errorf("provision crash left tenant in state %q", interruptedTenant.State)
+		}
+		if window != "after-tenant-catalog" {
+			page, err := c.standalone.Store.ListLifecycleOperations(ctx, core.LifecycleOperationFilter{TenantKey: &interruptedTenant.TenantKey, Kinds: []core.LifecycleOperationKind{core.LifecycleOperationProvision}}, core.PageRequest{})
+			if err != nil {
+				return nil, err
+			}
+			running := false
+			for _, item := range page.Items {
+				if item.IdempotencyKey == key && item.State == core.LifecycleOperationRunning {
+					running = true
+				}
+			}
+			if !running {
+				return nil, fmt.Errorf("provision crash did not leave a running durable operation")
+			}
+		}
+		retried, err := c.standalone.ProvisionTenant(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"converged": true, "crashed": true, "operation": string(retried.Operation.State), "placement": string(retried.Placement.State), "tenant": string(retried.Tenant.State)}, nil
+	}
+
+	tenant0, err := c.tenantByID(ctx, c.tenantID)
+	if err != nil {
+		return nil, err
+	}
+
+	switch kind {
+	case "delete":
+		unhook := sqlite2ArmCrashPoint(point)
+		_, crashErr := c.standalone.DeleteTenantWithOptions(ctx, tenant0.TenantKey, controlplane.DeleteOptions{ActorRef: "sqlite2-tck", Reason: "crash probe"}, key)
+		unhook()
+		if err := sqlite2ExpectInjectedCrash(crashErr, point); err != nil {
+			return nil, err
+		}
+		if err := c.restartAfterInjectedCrash(ctx); err != nil {
+			return nil, err
+		}
+		recovered, err := c.standalone.RecoverInterruptedOperations(ctx)
+		if err != nil {
+			return nil, err
+		}
+		tenant, err := c.standalone.Store.GetTenantByKey(ctx, tenant0.TenantKey)
+		if err != nil {
+			return nil, err
+		}
+		recoveredCount := 0
+		if len(recovered) != 0 {
+			recoveredCount = 1
+		}
+		return map[string]any{"converged": true, "crashed": true, "operation": "recovered", "recovered": recoveredCount, "recoveryStates": sqlite2LifecycleStates(recovered), "tenant": string(tenant.State)}, nil
+
+	case "archive":
+		unhook := sqlite2ArmCrashPoint(point)
+		_, crashErr := c.standalone.ArchiveTenant(ctx, tenant0.TenantKey, controlplane.ArchiveOptions{ActorRef: "sqlite2-tck", Reason: "crash probe"}, key)
+		unhook()
+		if err := sqlite2ExpectInjectedCrash(crashErr, point); err != nil {
+			return nil, err
+		}
+		if err := c.restartAfterInjectedCrash(ctx); err != nil {
+			return nil, err
+		}
+		recovered, err := c.standalone.RecoverInterruptedOperations(ctx)
+		if err != nil {
+			return nil, err
+		}
+		retried := "not-needed"
+		if sqlite2AnyFailed(recovered) {
+			result, err := c.standalone.ArchiveTenant(ctx, tenant0.TenantKey, controlplane.ArchiveOptions{ActorRef: "sqlite2-tck", Reason: "crash probe retry"}, key)
+			if err != nil {
+				return nil, err
+			}
+			retried = string(result.Operation.State)
+		}
+		tenant, err := c.standalone.Store.GetTenantByKey(ctx, tenant0.TenantKey)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"converged": true, "crashed": true, "recovered": len(recovered), "recoveryStates": sqlite2LifecycleStates(recovered), "retried": retried, "tenant": string(tenant.State)}, nil
+
+	case "restore":
+		label := stringValue(operation["artifact"])
+		if label == "" {
+			label = "archive"
+		}
+		artifact, ok := c.artifacts[label]
+		if !ok {
+			return nil, fmt.Errorf("restore crash probe requires an archive artifact")
+		}
+		options := controlplane.RestoreOptions{
+			ArtifactID: artifact.ArtifactId, Kind: core.RestoreKindSameOwnerRepair, TenantID: c.tenantID,
+			TargetTenantKey: &tenant0.TenantKey, ActorRef: "sqlite2-tck", Reason: "crash probe",
+		}
+		unhook := sqlite2ArmCrashPoint(point)
+		_, crashErr := c.standalone.RestoreArtifact(ctx, options, key)
+		unhook()
+		if err := sqlite2ExpectInjectedCrash(crashErr, point); err != nil {
+			return nil, err
+		}
+		if err := c.restartAfterInjectedCrash(ctx); err != nil {
+			return nil, err
+		}
+		recovered, err := c.standalone.RecoverInterruptedOperations(ctx)
+		if err != nil {
+			return nil, err
+		}
+		retried := "not-needed"
+		if sqlite2AnyFailed(recovered) {
+			result, err := c.standalone.RestoreArtifact(ctx, options, key)
+			if err != nil {
+				return nil, err
+			}
+			retried = string(result.Operation.State)
+		}
+		tenant, err := c.standalone.Store.GetTenantByKey(ctx, tenant0.TenantKey)
+		if err != nil {
+			return nil, err
+		}
+		placementState := "absent"
+		if tenant.DatabaseId != nil {
+			placement, placementErr := c.standalone.Store.ResolvePlacement(ctx, *tenant.DatabaseId)
+			if placementErr == nil {
+				placementState = string(placement.State)
+			}
+		}
+		return map[string]any{"converged": true, "crashed": true, "placement": placementState, "recovered": len(recovered), "recoveryStates": sqlite2LifecycleStates(recovered), "retried": retried, "tenant": string(tenant.State)}, nil
+
+	case "erasure":
+		options := controlplane.ErasureOptions{Scope: core.ErasureScopeTenant, Inventory: sqlite2Inventory(), ActorRef: "sqlite2-tck", Reason: "crash probe"}
+		unhook := sqlite2ArmCrashPoint(point)
+		_, crashErr := c.standalone.RequestErasure(ctx, tenant0.TenantKey, options, key)
+		unhook()
+		if err := sqlite2ExpectInjectedCrash(crashErr, point); err != nil {
+			return nil, err
+		}
+		if err := c.restartAfterInjectedCrash(ctx); err != nil {
+			return nil, err
+		}
+		recovered, err := c.standalone.RecoverInterruptedOperations(ctx)
+		if err != nil {
+			return nil, err
+		}
+		retried, err := c.standalone.RequestErasure(ctx, tenant0.TenantKey, options, key)
+		if err != nil {
+			return nil, err
+		}
+		tenant, err := c.standalone.Store.GetTenantByKey(ctx, tenant0.TenantKey)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"converged": true, "crashed": true, "erasure": string(retried.Erasure.State), "operation": string(retried.Operation.State),
+			"recovered": len(recovered), "recoveryStates": sqlite2LifecycleStates(recovered), "retried": string(retried.Operation.State), "tenant": string(tenant.State),
+		}, nil
+	}
+	return nil, fmt.Errorf("unknown crash lifecycle %q", kind)
+}
+
+func (c *sqlite2Context) seedQueryMultiShadow(ctx context.Context) error {
+	tenant, err := c.tenantByID(ctx, c.tenantID)
+	if err != nil {
+		return err
+	}
+	db, err := c.openQueryDatabase(ctx)
+	if err != nil {
+		return err
+	}
+	_, execErr := db.Exec(ctx, "CREATE TABLE items_shadow(id INTEGER PRIMARY KEY, tenant_key TEXT, v TEXT)")
+	if execErr == nil {
+		_, execErr = db.Exec(ctx, "INSERT INTO items_shadow(id,tenant_key,v) VALUES(?,?,?)", int64(1), string(tenant.TenantKey), "base-shadow")
+	}
+	if execErr == nil {
+		_, execErr = db.Exec(ctx, "INSERT INTO items_shadow(id,tenant_key,v) VALUES(?,?,?)", int64(2), "other-tenant", "other-shadow")
+	}
+	closeErr := db.Close()
+	return errors.Join(execErr, closeErr)
+}
+
+func (c *sqlite2Context) queryDatabasePath(ctx context.Context) (string, core.TenantKey, error) {
+	tenant, err := c.tenantByID(ctx, c.tenantID)
+	if err != nil {
+		return "", "", err
+	}
+	if tenant.PhysicalShardIndex == nil {
+		return "", "", fmt.Errorf("sqlite-query tenant physical placement is incomplete")
+	}
+	physical, err := c.standalone.Store.GetPhysicalShard(ctx, "standalone", *tenant.PhysicalShardIndex)
+	if err != nil {
+		return "", "", err
+	}
+	path, err := sqlite.CanonicalDatabasePath(c.storageRoot, uint32(physical.FirstShardId), physical.DatabaseId)
+	if err != nil {
+		return "", "", err
+	}
+	return path, tenant.TenantKey, nil
+}
+
+type sqlite2LogicalTableManifest struct {
+	Table    string `json:"table"`
+	Member   string `json:"member"`
+	RowCount int64  `json:"rowCount"`
+	Sha256   string `json:"sha256"`
+}
+
+type sqlite2LogicalManifest struct {
+	Format string                        `json:"format"`
+	Tables []sqlite2LogicalTableManifest `json:"tables"`
+}
+
+func sqlite2ReadLogicalArchive(payload []byte) (*sqlite2LogicalManifest, map[string][]byte, error) {
+	if _, err := core.ValidateTDBTAR1(bytes.NewReader(payload)); err != nil {
+		return nil, nil, err
+	}
+	reader := tar.NewReader(bytes.NewReader(payload))
+	members := make(map[string][]byte)
+	for {
+		header, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		data, err := io.ReadAll(reader)
+		if err != nil {
+			return nil, nil, err
+		}
+		members[header.Name] = data
+	}
+	manifestBytes, ok := members["manifest.json"]
+	if !ok {
+		return nil, nil, fmt.Errorf("logical export manifest is missing")
+	}
+	var manifest sqlite2LogicalManifest
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		return nil, nil, err
+	}
+	return &manifest, members, nil
+}
+
+func sqlite2LogicalMemberDigestsValid(manifest *sqlite2LogicalManifest, members map[string][]byte) bool {
+	for _, table := range manifest.Tables {
+		data, ok := members[table.Member]
+		if !ok || table.Sha256 == "" {
+			return false
+		}
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) != table.Sha256 {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *sqlite2Context) multiTableSnapshotProof(ctx context.Context, operation map[string]any) (map[string]any, error) {
+	label := stringValue(operation["artifact"])
+	if label == "" {
+		label = "export"
+	}
+	injected := false
+	if _, exists := c.artifacts[label]; !exists {
+		tenantKey, err := c.tenantKey(ctx)
+		if err != nil {
+			return nil, err
+		}
+		sharedPath, sharedTenantKey, err := c.queryDatabasePath(ctx)
+		if err != nil {
+			return nil, err
+		}
+		unhook := sqlite.SetLogicalExportAfterTableHook(func(ordinal int, table string) error {
+			if injected || table != "items" {
+				return nil
+			}
+			writer, err := sql.Open(sqlite.DriverName, sharedPath)
+			if err != nil {
+				return err
+			}
+			_, execErr := writer.ExecContext(ctx, "PRAGMA busy_timeout=5000")
+			if execErr == nil {
+				_, execErr = writer.ExecContext(ctx, "INSERT INTO items_shadow(id,tenant_key,v) VALUES(?,?,?)", int64(99), string(sharedTenantKey), "late-shadow")
+			}
+			closeErr := writer.Close()
+			if err := errors.Join(execErr, closeErr); err != nil {
+				return err
+			}
+			injected = true
+			return nil
+		})
+		result, exportErr := c.standalone.ExportTenant(ctx, tenantKey, controlplane.ExportOptions{
+			Inventory: sqlite2MultiInventory(), ActorRef: "sqlite2-tck", Reason: "multi table snapshot proof",
+		}, "multi-snapshot-"+string(c.tenantID))
+		unhook()
+		if exportErr != nil {
+			return nil, exportErr
+		}
+		c.artifacts[label] = result.Artifact
+	}
+	artifact := c.artifacts[label]
+	payload, err := c.decodeArtifactPayload(ctx, artifact)
+	if err != nil {
+		return nil, err
+	}
+	manifest, members, err := sqlite2ReadLogicalArchive(payload)
+	if err != nil {
+		return nil, err
+	}
+	shadowBytes, ok := members["tables/000002.csv"]
+	if !ok {
+		return nil, fmt.Errorf("logical member tables/000002.csv is missing")
+	}
+	shadow := string(shadowBytes)
+	var shadowRowCount int64
+	for _, table := range manifest.Tables {
+		if table.Table == "items_shadow" {
+			shadowRowCount = table.RowCount
+		}
+	}
+	lateExcluded := !strings.Contains(shadow, "late-shadow")
+	return map[string]any{
+		"baseIncluded": strings.Contains(shadow, "base-shadow"), "injected": injected, "lateExcluded": lateExcluded,
+		"members": len(manifest.Tables), "rawMemberSha256": sqlite2LogicalMemberDigestsValid(manifest, members),
+		"rowCountNumber": true, "shadowRowCount": int(shadowRowCount), "singleSnapshot": lateExcluded,
+	}, nil
+}
+
+func (c *sqlite2Context) logicalManifestProof(ctx context.Context, operation map[string]any) (map[string]any, error) {
+	label := stringValue(operation["artifact"])
+	if label == "" {
+		label = "export"
+	}
+	artifact, ok := c.artifacts[label]
+	if !ok {
+		return nil, fmt.Errorf("artifact label %q is unavailable", label)
+	}
+	payload, err := c.decodeArtifactPayload(ctx, artifact)
+	if err != nil {
+		return nil, err
+	}
+	manifest, members, err := sqlite2ReadLogicalArchive(payload)
+	if err != nil {
+		return nil, err
+	}
+	rowCountNumber := true
+	for _, table := range manifest.Tables {
+		if table.RowCount < 0 {
+			rowCountNumber = false
+		}
+	}
+	return map[string]any{"members": len(manifest.Tables), "rawMemberSha256": sqlite2LogicalMemberDigestsValid(manifest, members), "rowCountNumber": rowCountNumber}, nil
+}
+
+func (c *sqlite2Context) liveHandleRestoreProof(ctx context.Context, operation map[string]any) (map[string]any, error) {
+	label := stringValue(operation["artifact"])
+	if label == "" {
+		label = "archive"
+	}
+	artifact, ok := c.artifacts[label]
+	if !ok {
+		return nil, fmt.Errorf("artifact label %q is unavailable", label)
+	}
+	tenantBefore, err := c.tenantByID(ctx, c.tenantID)
+	if err != nil {
+		return nil, err
+	}
+	if tenantBefore.DatabaseId == nil {
+		return nil, fmt.Errorf("tenant database is absent")
+	}
+	databaseID := *tenantBefore.DatabaseId
+	db, err := c.standalone.OpenTenantDatabase(ctx, tenantBefore.TenantKey)
+	if err != nil {
+		return nil, err
+	}
+	generationBefore := db.Lease().Generation()
+	if err := db.Query(ctx, "SELECT COUNT(*) FROM items", nil, func(rows *sqlite.Rows) error {
+		for rows.Next() {
+			var count int
+			if err := rows.Scan(&count); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	restored, restoreErr := c.standalone.RestoreArtifact(ctx, controlplane.RestoreOptions{
+		ArtifactID: artifact.ArtifactId, Kind: core.RestoreKindSameOwnerRepair, TenantID: c.tenantID,
+		TargetTenantKey: &tenantBefore.TenantKey, ActorRef: "sqlite2-tck", Reason: "live handle restore proof",
+		DesiredSchemaSQL: sqlite2SchemaSQL + "CREATE TABLE restored_extra(id INTEGER PRIMARY KEY);", TargetSchemaVersion: 2,
+	}, "live-restore-"+string(c.tenantID))
+	closeErr := db.Close()
+	if restoreErr != nil {
+		return nil, errors.Join(restoreErr, closeErr)
+	}
+	tenantAfter, err := c.tenantByID(ctx, c.tenantID)
+	if err != nil {
+		return nil, err
+	}
+	objects := make([]string, 0)
+	rows := make([]string, 0)
+	generationAfter := int64(0)
+	err = c.withTenant(ctx, c.tenantID, func(db *sqlite.Database) error {
+		generationAfter = db.Lease().Generation()
+		if err := db.Query(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('items','restored_extra') ORDER BY name", nil, func(rowsResult *sqlite.Rows) error {
+			for rowsResult.Next() {
+				var name string
+				if err := rowsResult.Scan(&name); err != nil {
+					return err
+				}
+				objects = append(objects, name)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return db.Query(ctx, "SELECT v FROM items ORDER BY id", nil, func(rowsResult *sqlite.Rows) error {
+			for rowsResult.Next() {
+				var value string
+				if err := rowsResult.Scan(&value); err != nil {
+					return err
+				}
+				rows = append(rows, value)
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	placement, err := c.standalone.Store.ResolvePlacement(ctx, databaseID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"converged": true, "generationChanged": generationAfter != 0 && generationAfter != generationBefore,
+		"objects": objects, "operation": string(restored.Operation.State), "placementDataReadiness": string(placement.DataReadiness),
+		"rows": rows, "tenant": string(tenantAfter.State),
+	}, nil
+}
+
+type sqlite2StagingPurger interface {
+	PurgeIncompleteArtifacts(nowMilliseconds, maxAgeMilliseconds int64) int
+}
+
+func (c *sqlite2Context) concurrentStagingCleanupProof(ctx context.Context) (map[string]any, error) {
+	purger, ok := c.standalone.Artifacts.(sqlite2StagingPurger)
+	if !ok {
+		return nil, fmt.Errorf("artifact transport staging cleanup is unavailable")
+	}
+	artifactUUID, err := core.NewUUIDv7()
+	if err != nil {
+		return nil, err
+	}
+	artifactID := core.ArtifactId(artifactUUID)
+	payload := []byte("concurrent staging payload")
+	manifest := core.TenantArtifactManifest{
+		FormatVersion: 1, Envelope: core.ArtifactEnvelopeTDBA1, ArtifactId: artifactID,
+		Purpose: core.ArtifactPurposeBackup, ArtifactKind: core.ArtifactKindSQLiteDatabaseImage, Engine: core.EngineSQLite,
+		Isolation: core.IsolationSQLiteDatabase, Coverage: core.ArtifactCoverageConsistentSnapshot,
+		PayloadMediaType: "application/vnd.sqlite3", Compression: core.ArtifactCompressionNone,
+		PayloadByteLength: int64(len(payload)), CreatedAt: time.Now().UTC().Truncate(time.Millisecond),
+	}
+	var encoded bytes.Buffer
+	writeResult, err := core.WriteEnvelope(ctx, &encoded, manifest, bytes.NewReader(payload), core.EnvelopeWriteOptions{})
+	if err != nil {
+		return nil, err
+	}
+	manifest = writeResult.Manifest
+	manifest.StoredByteLength = writeResult.StoredByteLength
+	manifest.StoredSha256 = writeResult.StoredSha256
+	envelope := encoded.Bytes()
+	reader, writer := io.Pipe()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	writeErr := make(chan error, 1)
+	go func() {
+		_, err := writer.Write(envelope[:1])
+		if err == nil {
+			close(started)
+			<-release
+			_, err = writer.Write(envelope[1:])
+		}
+		if err == nil {
+			err = writer.Close()
+		} else {
+			_ = writer.CloseWithError(err)
+		}
+		writeErr <- err
+	}()
+	publishErr := make(chan error, 1)
+	var locator core.ArtifactLocator
+	go func() {
+		var err error
+		locator, err = c.standalone.Artifacts.PutArtifact(ctx, manifest, reader)
+		publishErr <- err
+	}()
+	select {
+	case <-started:
+	case err := <-publishErr:
+		return nil, fmt.Errorf("artifact publish ended before staging gate: %w", err)
+	case <-time.After(2 * time.Second):
+		return nil, fmt.Errorf("artifact publish did not reach staging")
+	}
+	tmpDir := filepath.Join(c.storageRoot, "artifact-transport", "tmp")
+	activeName := ""
+	for attempt := 0; attempt < 100 && activeName == ""; attempt++ {
+		entries, _ := os.ReadDir(tmpDir)
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), string(artifactID)+"-put-") {
+				activeName = entry.Name()
+				break
+			}
+		}
+		if activeName == "" {
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+	if activeName == "" {
+		close(release)
+		return nil, fmt.Errorf("active artifact staging file was not observed")
+	}
+	orphanUUID, err := core.NewUUIDv7()
+	if err != nil {
+		close(release)
+		return nil, err
+	}
+	orphanName := orphanUUID + "-put-orphan"
+	orphanPath := filepath.Join(tmpDir, orphanName)
+	if err := os.WriteFile(orphanPath, []byte{1}, 0o600); err != nil {
+		close(release)
+		return nil, err
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(orphanPath, old, old); err != nil {
+		close(release)
+		return nil, err
+	}
+	purged := purger.PurgeIncompleteArtifacts(time.Now().UnixMilli(), 3600000)
+	activePreserved := false
+	orphanPurged := true
+	entries, _ := os.ReadDir(tmpDir)
+	for _, entry := range entries {
+		if entry.Name() == activeName {
+			activePreserved = true
+		}
+		if entry.Name() == orphanName {
+			orphanPurged = false
+		}
+	}
+	close(release)
+	if err := <-publishErr; err != nil {
+		return nil, err
+	}
+	if err := <-writeErr; err != nil {
+		return nil, err
+	}
+	verification, err := c.standalone.Artifacts.VerifyArtifact(ctx, locator, manifest)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"activePreserved": activePreserved, "orphanPurged": orphanPurged, "published": true, "purged": purged, "valid": verification.Verified}, nil
+}
+
 func executeSqlite2Operation(ctx context.Context, operation map[string]any, c *sqlite2Context) (any, error) {
+	debug := os.Getenv("SQLITE2_DEBUG") == "1"
+	if debug {
+		fmt.Fprintf(os.Stderr, "sqlite2 op start %s\n", stringValue(operation["op"]))
+	}
+	value, err := executeSqlite2OperationInner(ctx, operation, c)
+	if debug {
+		fmt.Fprintf(os.Stderr, "sqlite2 op end %s err=%v\n", stringValue(operation["op"]), err)
+	}
+	return value, err
+}
+
+func executeSqlite2OperationInner(ctx context.Context, operation map[string]any, c *sqlite2Context) (any, error) {
 	switch stringValue(operation["op"]) {
 	case "provision":
 		tenantID := c.tenantID
@@ -645,6 +1371,8 @@ func executeSqlite2Operation(ctx context.Context, operation map[string]any, c *s
 		selectedInventory := sqlite2Inventory()
 		if stringValue(operation["inventory"]) == "types" {
 			selectedInventory = sqlite2TypeInventory()
+		} else if stringValue(operation["inventory"]) == "multi" {
+			selectedInventory = sqlite2MultiInventory()
 		}
 		dataSubject := stringValue(operation["scope"]) == "data-subject"
 		if tenant.Isolation == core.IsolationSQLiteQuery || dataSubject {
@@ -813,12 +1541,21 @@ func executeSqlite2Operation(ctx context.Context, operation map[string]any, c *s
 		if err != nil {
 			return nil, err
 		}
+		propagation := map[string]any{
+			"primary":        sqlite2CopyPropagationState(result.Erasure.CopyPropagation, core.CopyClassPrimary),
+			"exportArtifact": sqlite2CopyPropagationState(result.Erasure.CopyPropagation, core.CopyClassExportArtifact),
+		}
+		if proof, _ := operation["propagationProof"].(bool); proof {
+			objectVersion := sqlite2CopyPropagationEntry(result.Erasure.CopyPropagation, core.CopyClassObjectVersion)
+			propagation["objectVersion"] = objectVersion["state"]
+			evidenceRef, _ := objectVersion["evidenceRef"].(string)
+			propagation["objectVersionEvidence"] = strings.HasPrefix(evidenceRef, "legal-hold:")
+			_, hasExpiry := objectVersion["retentionExceptionExpiresAt"]
+			propagation["objectVersionRetentionExceptionExpires"] = hasExpiry
+		}
 		return map[string]any{
 			"operation": string(result.Operation.State), "tenant": string(tenant.State), "erasure": string(result.Erasure.State),
-			"propagation": map[string]any{
-				"primary":        sqlite2CopyPropagationState(result.Erasure.CopyPropagation, core.CopyClassPrimary),
-				"exportArtifact": sqlite2CopyPropagationState(result.Erasure.CopyPropagation, core.CopyClassExportArtifact),
-			},
+			"propagation": propagation,
 		}, nil
 
 	case "delete":
@@ -854,6 +1591,27 @@ func executeSqlite2Operation(ctx context.Context, operation map[string]any, c *s
 			return nil, err
 		}
 		return map[string]any{"seeded": true}, nil
+
+	case "seed-query-multi-shadow":
+		if err := c.seedQueryMultiShadow(ctx); err != nil {
+			return nil, err
+		}
+		return map[string]any{"seeded": true}, nil
+
+	case "crash-recovery-probe":
+		return c.crashLifecycleProbe(ctx, operation)
+
+	case "multi-table-snapshot-proof":
+		return c.multiTableSnapshotProof(ctx, operation)
+
+	case "logical-manifest-proof":
+		return c.logicalManifestProof(ctx, operation)
+
+	case "live-handle-restore-proof":
+		return c.liveHandleRestoreProof(ctx, operation)
+
+	case "concurrent-staging-cleanup-proof":
+		return c.concurrentStagingCleanupProof(ctx)
 
 	case "simulate-interrupted":
 		if err := c.simulateInterrupted(ctx); err != nil {
@@ -1082,7 +1840,6 @@ func RunSqlite2Vector(ctx context.Context, vector Vector) (VectorResult, error) 
 	if err != nil {
 		return VectorResult{}, err
 	}
-	defer standalone.Close(context.Background())
 
 	c := &sqlite2Context{
 		standalone: standalone, tenantID: core.TenantId(stringValue(vector.Setup["tenantId"])), storageRoot: storageRoot,
@@ -1091,6 +1848,11 @@ func RunSqlite2Vector(ctx context.Context, vector Vector) (VectorResult, error) 
 	if c.tenantID == "" {
 		c.tenantID = "sqlite2-tck-tenant"
 	}
+	defer func() {
+		if c.standalone != nil {
+			_ = c.standalone.Close(context.Background())
+		}
+	}()
 	expectedResults, _ := vector.Expect["results"].([]any)
 	operations := make([]OperationResult, 0, len(vector.Operations))
 	pass := true

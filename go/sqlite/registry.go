@@ -603,7 +603,7 @@ func (s *EmbeddedStore) CreateTenant(ctx context.Context, record core.TenantReco
 	if record.TenantId != nil {
 		scope += ":" + string(*record.TenantId)
 	}
-	return createRecord(ctx, s, "tenant_records", string(record.TenantKey), scope, idempotencyKey, &record, func(conn *sql.Conn, candidate *core.TenantRecord) error {
+	created, err := createRecord(ctx, s, "tenant_records", string(record.TenantKey), scope, idempotencyKey, &record, func(conn *sql.Conn, candidate *core.TenantRecord) error {
 		if candidate.TenantId == nil {
 			return fmt.Errorf("tenantId is required")
 		}
@@ -623,10 +623,31 @@ func (s *EmbeddedStore) CreateTenant(ctx context.Context, record core.TenantReco
 		}
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	if err := core.FireCrashFaultPoint("store.createTenant.after"); err != nil {
+		return nil, err
+	}
+	return created, nil
 }
 
 func (s *EmbeddedStore) CompareAndSwapTenant(ctx context.Context, tenantKey core.TenantKey, expected int64, transition core.Transition) (*core.TenantRecord, error) {
-	return casRecord[core.TenantRecord](ctx, s, "tenant_records", string(tenantKey), expected, transition, core.ErrorCodeTenantNotFound)
+	if transition.TargetState == string(core.TenantDeleted) {
+		if err := core.FireCrashFaultPoint("store.compareAndSwapTenant.before.deleted"); err != nil {
+			return nil, err
+		}
+	}
+	record, err := casRecord[core.TenantRecord](ctx, s, "tenant_records", string(tenantKey), expected, transition, core.ErrorCodeTenantNotFound)
+	if err != nil {
+		return nil, err
+	}
+	if transition.TargetState == string(core.TenantDeleted) {
+		if err := core.FireCrashFaultPoint("store.compareAndSwapTenant.after.deleted"); err != nil {
+			return nil, err
+		}
+	}
+	return record, nil
 }
 
 func (s *EmbeddedStore) ListTenants(ctx context.Context, filter core.TenantFilter, page core.PageRequest) (*core.Page[core.TenantRecord], error) {
@@ -648,7 +669,16 @@ func (s *EmbeddedStore) ListTenants(ctx context.Context, filter core.TenantFilte
 }
 
 func (s *EmbeddedStore) CreateLifecycleOperation(ctx context.Context, record core.LifecycleOperationRecord, idem string) (*core.LifecycleOperationRecord, error) {
-	return createRecord(ctx, s, "lifecycle_operations", string(record.OperationId), string(record.Kind)+":"+string(record.TenantKey), idem, &record, nil)
+	created, err := createRecord(ctx, s, "lifecycle_operations", string(record.OperationId), string(record.Kind)+":"+string(record.TenantKey), idem, &record, nil)
+	if err != nil {
+		return nil, err
+	}
+	if record.Kind == core.LifecycleOperationProvision {
+		if err := core.FireCrashFaultPoint("store.createLifecycleOperation.after.provision"); err != nil {
+			return nil, err
+		}
+	}
+	return created, nil
 }
 func (s *EmbeddedStore) GetLifecycleOperation(ctx context.Context, id core.OperationId) (*core.LifecycleOperationRecord, error) {
 	return loadRecord[core.LifecycleOperationRecord](ctx, s.db, "lifecycle_operations", string(id), core.ErrorCodeTenantNotFound)
@@ -666,7 +696,21 @@ func (s *EmbeddedStore) ListLifecycleOperations(ctx context.Context, filter core
 }
 
 func (s *EmbeddedStore) PutArtifactRecord(ctx context.Context, record core.ArtifactRecord) (*core.ArtifactRecord, error) {
-	return putRecord(ctx, s, "artifact_records", string(record.ArtifactId), &record)
+	if record.Purpose == core.ArtifactPurposeArchive {
+		if err := core.FireCrashFaultPoint("store.putArtifactRecord.before.archive"); err != nil {
+			return nil, err
+		}
+	}
+	put, err := putRecord(ctx, s, "artifact_records", string(record.ArtifactId), &record)
+	if err != nil {
+		return nil, err
+	}
+	if record.Purpose == core.ArtifactPurposeArchive {
+		if err := core.FireCrashFaultPoint("store.putArtifactRecord.after.archive"); err != nil {
+			return nil, err
+		}
+	}
+	return put, nil
 }
 func (s *EmbeddedStore) GetArtifactRecord(ctx context.Context, id core.ArtifactId) (*core.ArtifactRecord, error) {
 	return loadRecord[core.ArtifactRecord](ctx, s.db, "artifact_records", string(id), core.ErrorCodeArtifactNotFound)
@@ -708,7 +752,17 @@ func (s *EmbeddedStore) ListDownloadGrants(ctx context.Context, filter core.Down
 }
 
 func (s *EmbeddedStore) PutErasureRecord(ctx context.Context, record core.ErasureRecord, idem string) (*core.ErasureRecord, error) {
-	return createRecord(ctx, s, "erasure_records", string(record.ErasureId), "erasure", idem, &record, nil)
+	if err := core.FireCrashFaultPoint("store.putErasureRecord.before"); err != nil {
+		return nil, err
+	}
+	created, err := createRecord(ctx, s, "erasure_records", string(record.ErasureId), "erasure", idem, &record, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := core.FireCrashFaultPoint("store.putErasureRecord.after"); err != nil {
+		return nil, err
+	}
+	return created, nil
 }
 func (s *EmbeddedStore) GetErasureRecord(ctx context.Context, id core.ErasureId) (*core.ErasureRecord, error) {
 	return loadRecord[core.ErasureRecord](ctx, s.db, "erasure_records", string(id), core.ErrorCodeTenantNotFound)

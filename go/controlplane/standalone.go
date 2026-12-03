@@ -290,6 +290,9 @@ func (s *Standalone) ProvisionTenant(ctx context.Context, req ProvisionRequest) 
 	}
 
 	fail := func(cause error) error {
+		if core.IsCrashFault(cause) {
+			return cause
+		}
 		var out error = cause
 		if placement != nil {
 			if _, err := s.casPlacementState(ctx, databaseID, core.PlacementFailed, "", nil, validatePlacement); err != nil && !core.IsCode(err, core.ErrorCodeOwnerNotFound) {
@@ -305,6 +308,9 @@ func (s *Standalone) ProvisionTenant(ctx context.Context, req ProvisionRequest) 
 	publishedPath := finalPath
 	_, publishErr := sqlite.StageInitializePublishDatabase(ctx, s.Manager.Config(), shardID, identity, schemaState, sqlite.StagingPurposeProvision, operation.OperationId)
 	if publishErr != nil {
+		if core.IsCrashFault(publishErr) {
+			return nil, publishErr
+		}
 		// Publication/fsync can be ambiguous. Validate the independently computed
 		// canonical path rather than trusting a zero result from the staging call.
 		if validateErr := sqlite.ValidateDatabaseFile(ctx, finalPath, s.Manager.Config(), &identity); validateErr != nil {
@@ -510,6 +516,9 @@ func (s *Standalone) casPlacementState(ctx context.Context, id core.DatabaseId, 
 		tr.ExpectedState = string(expected)
 	}
 	updated, casErr := s.Store.CompareAndSwapPlacement(ctx, id, current.RecordVersion, tr)
+	if core.IsCrashFault(casErr) {
+		return nil, casErr
+	}
 	if casErr == nil {
 		if err := validate(updated); err != nil {
 			return nil, err
@@ -694,6 +703,9 @@ func (s *Standalone) deleteTenantFileSetInternal(ctx context.Context, tenantKey 
 	}
 	if closeReport.DatabaseID != "" && !closeReport.CloseVerified {
 		return nil, core.NewError(core.ErrorCodeDatabaseClosed, op, "tenant sqlite close was not verified", false)
+	}
+	if err := core.FireCrashFaultPoint("controlplane.delete.preQuarantine"); err != nil {
+		return nil, err
 	}
 	if tenant.State != core.TenantDeleted {
 		if _, err := sqlite.DeletePublishedFileSet(s.cfg.StorageRoot, *tenant.ShardId, *tenant.DatabaseId, nil); err != nil {

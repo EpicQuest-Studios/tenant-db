@@ -187,7 +187,7 @@ func TestQueryErasureCopyPropagationIsHonest(t *testing.T) {
 			t.Fatalf("copy propagation omits mandated class %s", class)
 		}
 	}
-	final := finalCopyPropagation(initial, core.IsolationSQLiteQuery, now, []core.ArtifactRecord{{Purpose: core.ArtifactPurposeExport}}, false)
+	final := finalCopyPropagation(initial, core.IsolationSQLiteQuery, core.ErasureScopeTenant, now, []core.ArtifactRecord{{Purpose: core.ArtifactPurposeExport}}, false, nil)
 	primary := final[string(core.CopyClassPrimary)].(map[string]any)
 	if primary["state"] == string(core.CopyPropagationCompleted) {
 		t.Fatalf("shared-file query primary bit-erasure falsely completed: %#v", primary)

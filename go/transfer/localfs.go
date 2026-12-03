@@ -225,6 +225,42 @@ func (t *LocalFSTransferTransport) PutArtifact(ctx context.Context, manifest cor
 	return locator, nil
 }
 
+// PurgeIncompleteArtifacts removes abandoned local put-staging files whose
+// modification time is at least maxAge older than now. Files newer than the
+// cutoff may belong to an in-flight publication and are deliberately retained.
+// It returns the number of staging files removed.
+func (t *LocalFSTransferTransport) PurgeIncompleteArtifacts(nowMilliseconds, maxAgeMilliseconds int64) int {
+	if nowMilliseconds <= 0 {
+		nowMilliseconds = time.Now().UnixMilli()
+	}
+	if maxAgeMilliseconds < 0 {
+		maxAgeMilliseconds = 0
+	}
+	cutoff := time.UnixMilli(nowMilliseconds).Add(-time.Duration(maxAgeMilliseconds) * time.Millisecond)
+	entries, err := os.ReadDir(filepath.Join(t.root, "tmp"))
+	if err != nil {
+		return 0
+	}
+	purged := 0
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.Contains(entry.Name(), "-put-") {
+			continue
+		}
+		path := filepath.Join(t.root, "tmp", entry.Name())
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if !info.ModTime().Before(cutoff) && !info.ModTime().Equal(cutoff) {
+			continue
+		}
+		if err := os.Remove(path); err == nil {
+			purged++
+		}
+	}
+	return purged
+}
+
 func fileSHA256(path string) (string, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -319,6 +355,9 @@ func (t *LocalFSTransferTransport) VerifyArtifact(ctx context.Context, locator c
 // DeleteArtifact removes the immutable object plus same-artifact incomplete
 // local staging files. A legal hold produces an explicit blocked receipt.
 func (t *LocalFSTransferTransport) DeleteArtifact(ctx context.Context, locator core.ArtifactLocator, request core.ArtifactDeletionRequest) (*core.ArtifactDeletionReceipt, error) {
+	if err := core.FireCrashFaultPoint("transfer.deleteArtifact.before"); err != nil {
+		return nil, err
+	}
 	if err := core.ContextError("transfer.localfs.delete", contextOrBackground(ctx).Err()); err != nil {
 		return nil, err
 	}

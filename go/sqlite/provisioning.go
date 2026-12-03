@@ -164,6 +164,9 @@ func StageInitializePublishDatabase(ctx context.Context, cfg Config, shardID uin
 	if err := prepareDatabaseDirectories(finalPath); err != nil {
 		return "", err
 	}
+	if err := core.FireCrashFaultPoint("sqlite.provision.prePublish"); err != nil {
+		return "", err
+	}
 	if err := os.Link(stagePath, finalPath); err != nil {
 		if os.IsExist(err) {
 			if validateErr := validateExistingPublished(ctx, finalPath, cfg, &identity); validateErr == nil {
