@@ -16,6 +16,7 @@ const expectedProof = 'cross,"language\n-row|<null>|NULL|-9223372036854775808|92
 const expectedSchemaRows = ['alpha|draft|000102ff', 'beta|published|fffefdfc'];
 const expectedSchemaEnumLabels = ['draft', 'published'];
 const expectedSchemaFunctionConfig = 'search_path=public';
+const expectedPortableSchemaDependencyKeys = ['function:schema_exchange_answer', 'type:schema_exchange_status', 'type:schema_exchange_subject'].sort();
 
 function usage() { return 'usage: verify-postgres-artifact-exchange.mjs [--out report.json] [--keep]'; }
 function parseArgs(argv) {
@@ -45,6 +46,22 @@ function runExpectFailure(command, args, cwd = repoRoot) {
 function readJson(file) { return JSON.parse(readFileSync(file, 'utf8')); }
 function assertCondition(condition, message) { if (!condition) throw new Error(message); }
 function sha256(bytes) { return createHash('sha256').update(bytes).digest('hex'); }
+
+function portableDependencyKeys(dependencies, name) {
+  return dependencies.dependencies.map((entry, index) => {
+    assertCondition(typeof entry?.kind === 'string' && entry.kind.length !== 0, `${name}: portable dependency ${index} lacks a kind`);
+    assertCondition(typeof entry?.name === 'string' && entry.name.length !== 0, `${name}: portable dependency ${index} lacks a name`);
+    return `${entry.kind}:${entry.name}`;
+  }).sort();
+}
+
+function assertPortableDependencySetEquality(reference, actual) {
+  const referenceSet = new Set(reference.keys);
+  const actualSet = new Set(actual.keys);
+  const missing = [...referenceSet].filter((key) => !actualSet.has(key));
+  const unexpected = [...actualSet].filter((key) => !referenceSet.has(key));
+  assertCondition(missing.length === 0 && unexpected.length === 0, `${actual.name}: portable dependency set mismatch against ${reference.name}; missing ${JSON.stringify(missing)}; unexpected ${JSON.stringify(unexpected)}`);
+}
 
 async function decodeArtifact(file) {
   const bytes = new Uint8Array(readFileSync(file));
@@ -130,10 +147,14 @@ async function assertPortableSchemaArtifact(file, producer, name) {
   assertCondition(functionEvidence !== undefined, `${name}: schema artifact lacks schema-local function evidence`);
   assertCondition(Array.isArray(functionEvidence?.config) && functionEvidence.config.includes(expectedSchemaFunctionConfig), `${name}: schema function config evidence ${JSON.stringify(functionEvidence?.config)}`);
   assertCondition(functionEvidence?.configuration === undefined, `${name}: schema artifact uses non-portable function configuration key`);
+  const allPortableKeys = portableDependencyKeys(dependencies, name);
+  const tenantPortableKeys = dependencies.dependencies.filter((entry) => entry?.ownership === 'tenant').map((entry) => `${entry.kind}:${entry.name}`).sort();
+  assertPortableDependencySetEquality({ name: 'expected schema fixture portable dependencies', keys: expectedPortableSchemaDependencyKeys }, { name: `${name} tenant portable dependencies`, keys: tenantPortableKeys });
   const portableKinds = new Map(dependencies.dependencies.filter((entry) => entry?.ownership === 'tenant').map((entry) => [`${entry.kind}:${entry.name}`, entry]));
   assertCondition(portableKinds.has('type:schema_exchange_status'), `${name}: portable dependency manifest lacks schema-local enum`);
   assertCondition(portableKinds.has('type:schema_exchange_subject'), `${name}: portable dependency manifest lacks schema-local domain`);
   assertCondition(portableKinds.has('function:schema_exchange_answer'), `${name}: portable dependency manifest lacks schema-local function`);
+  return allPortableKeys;
 }
 
 function assertSchemaProducer(producer, language, name, encrypted) {
@@ -181,8 +202,8 @@ async function assertSchemaDirection(name, paths, producerLanguage, consumerLang
   assertCondition(consumer.functionConfig === expectedSchemaFunctionConfig, `${name}: schema functionConfig ${consumer.functionConfig}`);
   assertCondition(consumer.subjectUsesDomain === true, `${name}: restored subject column does not use schema-local domain`);
   assertCondition(consumer.domainConstraintEnforced === true, `${name}: restored schema-local domain constraint is not enforced`);
-  await assertPortableSchemaArtifact(paths.artifact, producer, name);
-  return { name, artifactKind: 'postgres-schema-dump', producerLanguage, consumerLanguage, encrypted, artifactId: producer.artifactId, tablesRestored: 1, rowsRestored: 2, enumLabels: expectedSchemaEnumLabels, functionResult: 42, functionConfig: expectedSchemaFunctionConfig, domainConstraintEnforced: true, portableSchemaArtifact: true };
+  const portableKeys = await assertPortableSchemaArtifact(paths.artifact, producer, name);
+  return { outcome: { name, artifactKind: 'postgres-schema-dump', producerLanguage, consumerLanguage, encrypted, artifactId: producer.artifactId, tablesRestored: 1, rowsRestored: 2, enumLabels: expectedSchemaEnumLabels, functionResult: 42, functionConfig: expectedSchemaFunctionConfig, domainConstraintEnforced: true, portableSchemaArtifact: true }, portableDependencyKeys: portableKeys };
 }
 
 function assertProducer(producer, language, name, encrypted) {
@@ -280,6 +301,7 @@ async function main() {
       { name: 'schema-typescript-to-go-encrypted', artifactKind: 'schema', producerLanguage: 'typescript', consumerLanguage: 'go', encrypted: true, producerTenant: `pgs-ts-enc-${stamp}` },
       { name: 'schema-go-to-typescript-encrypted', artifactKind: 'schema', producerLanguage: 'go', consumerLanguage: 'typescript', encrypted: true, producerTenant: `pgs-go-enc-${stamp}` },
     ];
+    const schemaDependencySets = new Map();
     for (const exchange of schemaDirections) {
       const dir = path.join(work, exchange.name);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -299,8 +321,17 @@ async function main() {
       }
       if (exchange.consumerLanguage === 'typescript') run(process.execPath, [tsHelper, ...restoreArgs(exchange, paths)], repoRoot);
       else runGo(goBin, restoreArgs(exchange, paths), path.join(repoRoot, 'go'));
-      outcomes.push(await assertSchemaDirection(exchange.name, paths, exchange.producerLanguage, exchange.consumerLanguage, exchange.encrypted));
+      const result = await assertSchemaDirection(exchange.name, paths, exchange.producerLanguage, exchange.consumerLanguage, exchange.encrypted);
+      const currentDependencies = { name: exchange.name, keys: result.portableDependencyKeys };
+      const priorDependencies = schemaDependencySets.get(exchange.producerLanguage);
+      if (priorDependencies === undefined) schemaDependencySets.set(exchange.producerLanguage, currentDependencies);
+      else assertPortableDependencySetEquality(priorDependencies, currentDependencies);
+      outcomes.push(result.outcome);
     }
+    const typescriptDependencies = schemaDependencySets.get('typescript');
+    const goDependencies = schemaDependencySets.get('go');
+    assertCondition(typescriptDependencies !== undefined && goDependencies !== undefined, 'schema exchange did not produce both TypeScript and Go portable dependency sets');
+    assertPortableDependencySetEquality({ name: 'typescript schema producer', keys: typescriptDependencies.keys }, { name: 'go schema producer', keys: goDependencies.keys });
     const report = { schemaVersion: 1, status: 'pass', queryArtifactKind: 'postgres-copy-bundle', schemaArtifactKind: 'postgres-schema-dump', directions: outcomes };
     mkdirSync(path.dirname(options.out), { recursive: true, mode: 0o700 });
     writeFileSync(options.out, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 });

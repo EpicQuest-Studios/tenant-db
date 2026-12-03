@@ -827,6 +827,11 @@ function validateDependencyEvidence(evidence: Record<string, unknown>, sourceSch
       throw postgresError("ARTIFACT_FORMAT_UNSUPPORTED", "postgres.schema-restore.dependencies", `extension ${name} is installed inside the tenant schema and cannot be staged as a shared dependency`);
     }
   }
+  for (const object of asArray(evidence, "functions")) {
+    if (!Array.isArray(object.config) || object.config.some((entry) => typeof entry !== "string")) {
+      throw postgresError("ARTIFACT_CORRUPT", "postgres.schema-restore.dependencies", "function dependency evidence lacks complete configuration");
+    }
+  }
   // Schema-contained objects are recreated by pg_restore itself, so their shell
   // definitions are never replayed and need not be present (Go deletes them);
   // only external shared dependencies require a validated shell definition.
