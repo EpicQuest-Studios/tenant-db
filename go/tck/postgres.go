@@ -696,67 +696,31 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 		closed.ReleaseMode = postgres.ReleaseControlled
 		closed.ClosedProfileProof = true
 		closedControlledSupported := closed.Validate() == nil
-		if _, err := c.admin.Exec(ctx, `SET tenantdb.pooler_probe = 'session-value'`); err != nil {
+		runtimeURL, err := postgresTCKRoleURL(c.databaseURL, "tenantdb_runtime", "runtimepass")
+		if err != nil {
 			return nil, err
 		}
-		sessionLockHeld := false
-		xactProbeLockHeld := false
-		defer func() {
-			if xactProbeLockHeld {
-				_, _ = c.admin.Exec(context.Background(), `SELECT pg_advisory_unlock(93173002)`)
-			}
-			if sessionLockHeld {
-				_, _ = c.admin.Exec(context.Background(), `SELECT pg_advisory_unlock(93173001)`)
-			}
-			_, _ = c.admin.Exec(context.Background(), `RESET tenantdb.pooler_probe`)
-		}()
-		if _, err := c.admin.Exec(ctx, `BEGIN`); err != nil {
+		direct, err := runPostgresWirePoolerTopologyProbe(ctx, "direct", runtimeURL)
+		if err != nil {
 			return nil, err
 		}
-		if _, err := c.admin.Exec(ctx, `SET LOCAL tenantdb.pooler_probe = 'local-value'`); err != nil {
+		sessionPooled, err := runPostgresWirePoolerTopologyProbe(ctx, "session", runtimeURL)
+		if err != nil {
 			return nil, err
 		}
-		var inside string
-		if err := c.admin.QueryRow(ctx, `SELECT current_setting('tenantdb.pooler_probe')`).Scan(&inside); err != nil {
+		transactionPooled, err := runPostgresWirePoolerTopologyProbe(ctx, "transaction", runtimeURL)
+		if err != nil {
 			return nil, err
 		}
-		if _, err := c.admin.Exec(ctx, `COMMIT`); err != nil {
-			return nil, err
-		}
-		var after string
-		if err := c.admin.QueryRow(ctx, `SELECT current_setting('tenantdb.pooler_probe')`).Scan(&after); err != nil {
-			return nil, err
-		}
-		if err := c.admin.QueryRow(ctx, `SELECT pg_try_advisory_lock(93173001)`).Scan(&sessionLockHeld); err != nil {
-			return nil, err
-		}
-		if _, err := c.admin.Exec(ctx, `BEGIN`); err != nil {
-			return nil, err
-		}
-		var xactLockAcquired bool
-		if err := c.admin.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(93173002)`).Scan(&xactLockAcquired); err != nil {
-			return nil, err
-		}
-		if _, err := c.admin.Exec(ctx, `COMMIT`); err != nil {
-			return nil, err
-		}
-		if err := c.admin.QueryRow(ctx, `SELECT pg_try_advisory_lock(93173002)`).Scan(&xactProbeLockHeld); err != nil {
-			return nil, err
-		}
-		sessionSetPersisted := after == "session-value"
-		localSetVisibleInTransaction := inside == "local-value"
-		localSetReset := after == "session-value"
-		xactAdvisoryReleased := xactLockAcquired && xactProbeLockHeld
-		transactionBoundaryEvidence := sessionSetPersisted && localSetVisibleInTransaction && localSetReset && xactAdvisoryReleased
+		transactionBoundaryEvidence := transactionPooled["wireProtocol"] == true && transactionPooled["proxied"] == true && transactionPooled["transactionBoundaryReleaseObserved"] == true && transactionPooled["multiplexingObserved"] == true && transactionPooled["sessionSetPersisted"] == false && transactionPooled["crossClientSessionStateLeak"] == true && transactionPooled["backendReassignmentObserved"] == true && transactionPooled["backendMultiplexedAcrossClients"] == true && transactionPooled["backendReusedAfterCommit"] == true && transactionPooled["localSetVisibleInTransaction"] == true && transactionPooled["localSetReset"] == true && transactionPooled["xactAdvisoryReleased"] == true && sessionPooled["sessionSetPersisted"] == true && sessionPooled["crossClientSessionStateLeak"] == false && sessionPooled["backendPidStable"] == true && direct["sessionSetPersisted"] == true && direct["crossClientSessionStateLeak"] == false && direct["backendPidStable"] == true
 		return map[string]any{
 			"migratorTransactionSupported": migratorTransactionSupported,
 			"rawTransactionSupported":      rawTransactionSupported,
 			"closedControlledSupported":    closedControlledSupported,
-			"sessionSetPersisted":          sessionSetPersisted,
-			"localSetVisibleInTransaction": localSetVisibleInTransaction,
-			"localSetReset":                localSetReset,
-			"xactAdvisoryReleased":         xactAdvisoryReleased,
-			"transactionBoundaryEvidence":  transactionBoundaryEvidence,
+			"topologies": map[string]any{
+				"direct": direct, "sessionPooled": sessionPooled, "transactionPooled": transactionPooled,
+			},
+			"transactionBoundaryEvidence": transactionBoundaryEvidence,
 		}, nil
 
 	case "lifecycle-guard":
@@ -870,13 +834,25 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 			return tx.QueryRow(ctx, `SELECT 1`, nil, new(int))
 		})
 		runtimeObservedRejected := core.IsCode(runtimeErr, core.ErrorCodeResourceExhausted)
+		streamErr := budgeted.Runtime().Transaction(ctx, c.tenantRef(), postgres.TenantTxOptions{ReadOnly: true}, func(tx *postgres.Tx) error {
+			return tx.Query(ctx, `SELECT 1`, nil, func(rows *postgres.Rows) error {
+				for rows.Next() {
+					var value int
+					if err := rows.Scan(&value); err != nil {
+						return err
+					}
+				}
+				return rows.Err()
+			})
+		})
+		streamObservedRejected := core.IsCode(streamErr, core.ErrorCodeResourceExhausted)
 		scheduler, err := budgeted.ControlPlane().NewSchemaScheduler(postgres.SchemaSchedulerConfig{WorkerID: "budget-worker", LeaseDuration: 5 * time.Second, PermitCount: 1})
 		if err != nil {
 			return nil, err
 		}
 		_, schedulerErr := scheduler.RunOnce(ctx)
 		schedulerObservedRejected := core.IsCode(schedulerErr, core.ErrorCodeResourceExhausted)
-		return map[string]any{"valid": valid, "required": int(required), "remainingHeadroom": int(remaining), "runtimeObservedRejected": runtimeObservedRejected, "schedulerObservedRejected": schedulerObservedRejected}, nil
+		return map[string]any{"valid": valid, "required": int(required), "remainingHeadroom": int(remaining), "runtimeObservedRejected": runtimeObservedRejected, "streamObservedRejected": streamObservedRejected, "schedulerObservedRejected": schedulerObservedRejected}, nil
 
 	case "export-restore":
 		if err := runtime.Transaction(ctx, c.tenantRef(), postgres.TenantTxOptions{}, func(tx *postgres.Tx) error {

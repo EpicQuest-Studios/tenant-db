@@ -288,7 +288,7 @@ async function captureSchemaDependencyEvidence(
     }
   }
   const functions = (await connection.query<Record<string, unknown>>(
-    `SELECT n.nspname AS schema,p.proname AS name,pg_get_function_identity_arguments(p.oid) AS identity_arguments,pg_get_userbyid(p.proowner) AS owner,l.lanname AS language,p.prosecdef AS security_definer,p.provolatile::text AS volatility,p.prokind::text AS function_kind,(n.nspname=$1) AS contained_in_schema,true AS required_for_restore,p.prosrc AS body,to_jsonb(coalesce(p.proconfig,'{}'::text[])) AS configuration,pg_get_functiondef(p.oid) AS definition
+    `SELECT n.nspname AS schema,p.proname AS name,pg_get_function_identity_arguments(p.oid) AS identity_arguments,pg_get_userbyid(p.proowner) AS owner,l.lanname AS language,p.prosecdef AS security_definer,p.provolatile::text AS volatility,p.prokind::text AS function_kind,(n.nspname=$1) AS contained_in_schema,true AS required_for_restore,p.prosrc AS body,to_jsonb(coalesce(p.proconfig,'{}'::text[])) AS config,pg_get_functiondef(p.oid) AS definition
      FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace JOIN pg_language l ON l.oid=p.prolang
      WHERE n.nspname IN ($1,'public') AND p.prokind IN ('f','p') AND NOT EXISTS(SELECT 1 FROM pg_depend d WHERE d.objid=p.oid AND d.deptype='e') ORDER BY n.nspname,p.proname,identity_arguments`, [schemaName])).map(jsonObject);
   const sequences = (await connection.query<Record<string, unknown>>(
@@ -802,7 +802,7 @@ function validateFunctionEvidence(evidence: Record<string, unknown>, sourceSchem
     if (functionObject.contained_in_schema !== true && functionObject.schema !== sourceSchema) continue;
     const body = typeof functionObject.body === "string" ? functionObject.body : "";
     if (body.length === 0) throw postgresError("ARTIFACT_CORRUPT", "postgres.schema-restore.dependencies", "function dependency evidence lacks the complete function body");
-    if (textReferencesSchema(body, sourceSchema) || configurationReferencesSchema(functionObject.configuration, sourceSchema)) {
+    if (textReferencesSchema(body, sourceSchema) || configurationReferencesSchema(functionObject.config, sourceSchema)) {
       throw postgresError("ARTIFACT_FORMAT_UNSUPPORTED", "postgres.schema-restore.dependencies", `function ${String(functionObject.name ?? "<unnamed>")} references the source schema in its body or configuration and cannot be safely retargeted`);
     }
   }
@@ -877,9 +877,9 @@ function evidenceStringArray(value: unknown): readonly string[] {
 // Project dependency evidence into the semantic cross-language shape shared with
 // the Go implementation. Incidental per-capture keys (oid, composite_attributes,
 // required_for_restore, contained_in_schema, shell definitions for pg_restore-owned
-// objects) are representation details, not fidelity semantics: Go deletes shell
-// definitions for schema-contained objects and emits config where TypeScript emits
-// configuration. Integer-like values are normalized to decimal strings because the
+// objects) are representation details, not fidelity semantics: both implementations
+// delete shell definitions for schema-contained objects and carry function settings
+// under the portable config key. Integer-like values are normalized to decimal strings because the
 // canonical profile carries int64 as decimal strings in both languages.
 function projectTypeEvidence(entry: Record<string, unknown>): Record<string, unknown> {
   const projected: Record<string, unknown> = { schema: entry.schema, name: entry.name, kind: entry.kind, owner: entry.owner };
@@ -901,7 +901,7 @@ function projectFunctionEvidence(entry: Record<string, unknown>): Record<string,
     schema: entry.schema, name: entry.name, owner: entry.owner, language: entry.language,
     security_definer: entry.security_definer === true, volatility: entry.volatility, function_kind: entry.function_kind,
     identity_arguments: entry.identity_arguments, body: entry.body, definition: entry.definition,
-    configuration: evidenceStringArray(entry.configuration ?? entry.config),
+    config: evidenceStringArray(entry.config),
   };
 }
 
@@ -946,9 +946,9 @@ async function validateStagedSchemaFidelity(connection: PostgresLowLevelConnecti
     if (expected === undefined || count !== expected) throw postgresError("ARTIFACT_CORRUPT", "postgres.schema-restore.validate", "staged table row count does not match export evidence");
     await connection.query(`SELECT 1 FROM ${quotePostgresQualifiedName(stagingSchema, row.table_name)} WHERE false`);
   }
-  const stagedFunctions = await connection.query<{ name: string; body: string; configuration: readonly string[] | null }>(`SELECT p.proname AS name,p.prosrc AS body,p.proconfig AS configuration FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1`, [stagingSchema]);
+  const stagedFunctions = await connection.query<{ name: string; body: string; config: readonly string[] | null }>(`SELECT p.proname AS name,p.prosrc AS body,p.proconfig AS config FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1`, [stagingSchema]);
   for (const functionObject of stagedFunctions) {
-    if (textReferencesSchema(functionObject.body, sourceSchema) || configurationReferencesSchema(functionObject.configuration ?? [], sourceSchema)) {
+    if (textReferencesSchema(functionObject.body, sourceSchema) || configurationReferencesSchema(functionObject.config ?? [], sourceSchema)) {
       throw postgresError("ARTIFACT_CORRUPT", "postgres.schema-restore.validate", `staged function ${functionObject.name} still references the source schema in its body or configuration and cannot be safely activated`);
     }
   }

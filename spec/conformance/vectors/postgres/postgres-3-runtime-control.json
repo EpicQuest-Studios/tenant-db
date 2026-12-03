@@ -328,11 +328,60 @@
             "migratorTransactionSupported": false,
             "rawTransactionSupported": false,
             "closedControlledSupported": true,
-            "sessionSetPersisted": true,
-            "localSetVisibleInTransaction": true,
-            "localSetReset": true,
-            "xactAdvisoryReleased": true,
-            "transactionBoundaryEvidence": true
+            "transactionBoundaryEvidence": true,
+            "topologies": {
+              "direct": {
+                "wireProtocol": true,
+                "proxied": false,
+                "backendConnections": 0,
+                "transactionBoundaryReleaseObserved": false,
+                "multiplexingObserved": false,
+                "sessionSetPersisted": true,
+                "crossClientSessionStateLeak": false,
+                "backendPidStable": true,
+                "backendReassignmentObserved": false,
+                "backendMultiplexedAcrossClients": false,
+                "backendReusedAfterCommit": true,
+                "localSetVisibleInTransaction": true,
+                "localSetReset": true,
+                "xactAdvisoryReleased": true,
+                "clientBackendSeparationWhilePinned": true
+              },
+              "sessionPooled": {
+                "wireProtocol": true,
+                "proxied": true,
+                "backendConnections": 2,
+                "transactionBoundaryReleaseObserved": false,
+                "multiplexingObserved": false,
+                "sessionSetPersisted": true,
+                "crossClientSessionStateLeak": false,
+                "backendPidStable": true,
+                "backendReassignmentObserved": false,
+                "backendMultiplexedAcrossClients": false,
+                "backendReusedAfterCommit": true,
+                "localSetVisibleInTransaction": true,
+                "localSetReset": true,
+                "xactAdvisoryReleased": true,
+                "clientBackendSeparationWhilePinned": true
+              },
+              "transactionPooled": {
+                "wireProtocol": true,
+                "proxied": true,
+                "backendConnections": 2,
+                "transactionBoundaryReleaseObserved": true,
+                "multiplexingObserved": true,
+                "sessionSetPersisted": false,
+                "crossClientSessionStateLeak": true,
+                "backendPidStable": false,
+                "backendReassignmentObserved": true,
+                "backendMultiplexedAcrossClients": true,
+                "backendReusedAfterCommit": true,
+                "localSetVisibleInTransaction": true,
+                "localSetReset": true,
+                "xactAdvisoryReleased": true,
+                "clientBackendSeparationWhilePinned": true
+              }
+            }
           }
         },
         {
@@ -342,6 +391,7 @@
             "required": 32,
             "remainingHeadroom": 55,
             "runtimeObservedRejected": true,
+            "streamObservedRejected": true,
             "schedulerObservedRejected": true
           }
         }

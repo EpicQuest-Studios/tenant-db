@@ -221,6 +221,7 @@ class PostgresTenantDatabaseFacade implements TenantDatabase {
   }
 
   async *stream<T = Record<string, unknown>>(sql: string, params?: SqlBindParameters, options?: CallOptions): AsyncIterable<T> {
+    if (this.runtime.options.connectionBudget !== undefined) await this.runtime.assertObservedConnectionBudget();
     const connection = await this.runtime.pool.acquire("postgres.tenant.stream");
     let transaction: PostgresTenantTransaction | undefined;
     let committed = false;

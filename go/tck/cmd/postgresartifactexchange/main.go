@@ -65,22 +65,26 @@ type producerEvidence struct {
 }
 
 type consumerEvidence struct {
-	SchemaVersion    int      `json:"schemaVersion"`
-	Language         string   `json:"language"`
-	Mode             string   `json:"mode"`
-	ProducerLanguage string   `json:"producerLanguage"`
-	TenantID         string   `json:"tenantId"`
-	TenantKey        string   `json:"tenantKey"`
-	ArtifactID       string   `json:"artifactId"`
-	Operation        string   `json:"operation"`
-	TenantState      string   `json:"tenantState"`
-	RowsRestored     string   `json:"rowsRestored"`
-	Rows             []string `json:"rows,omitempty"`
-	EnumLabels       []string `json:"enumLabels,omitempty"`
-	ArtifactKind     string   `json:"artifactKind,omitempty"`
-	SchemaName       string   `json:"schemaName,omitempty"`
-	TablesRestored   int      `json:"tablesRestored,omitempty"`
-	SchemaRestored   bool     `json:"schemaRestored,omitempty"`
+	SchemaVersion            int      `json:"schemaVersion"`
+	Language                 string   `json:"language"`
+	Mode                     string   `json:"mode"`
+	ProducerLanguage         string   `json:"producerLanguage"`
+	TenantID                 string   `json:"tenantId"`
+	TenantKey                string   `json:"tenantKey"`
+	ArtifactID               string   `json:"artifactId"`
+	Operation                string   `json:"operation"`
+	TenantState              string   `json:"tenantState"`
+	RowsRestored             string   `json:"rowsRestored"`
+	Rows                     []string `json:"rows,omitempty"`
+	EnumLabels               []string `json:"enumLabels,omitempty"`
+	ArtifactKind             string   `json:"artifactKind,omitempty"`
+	SchemaName               string   `json:"schemaName,omitempty"`
+	TablesRestored           int      `json:"tablesRestored,omitempty"`
+	SchemaRestored           bool     `json:"schemaRestored,omitempty"`
+	FunctionResult           int      `json:"functionResult,omitempty"`
+	FunctionConfig           string   `json:"functionConfig,omitempty"`
+	SubjectUsesDomain        bool     `json:"subjectUsesDomain,omitempty"`
+	DomainConstraintEnforced bool     `json:"domainConstraintEnforced,omitempty"`
 }
 
 func main() {
@@ -242,8 +246,13 @@ func produceSchema(ctx context.Context, opts options) error {
 	quotedSchema, _ := postgres.QuoteIdentifier(tenant.SchemaName)
 	for _, statement := range []string{
 		`CREATE TYPE ` + quotedSchema + `.schema_exchange_status AS ENUM ('draft','published')`,
-		`CREATE TABLE ` + quotedSchema + `.schema_exchange_items(id integer NOT NULL, tenant_id uuid, subject text NOT NULL, payload bytea NOT NULL, status ` + quotedSchema + `.schema_exchange_status NOT NULL)`,
+		`CREATE DOMAIN ` + quotedSchema + `.schema_exchange_subject AS text CHECK (VALUE <> '')`,
+		`CREATE TABLE ` + quotedSchema + `.schema_exchange_items(id integer NOT NULL, tenant_id uuid, subject ` + quotedSchema + `.schema_exchange_subject NOT NULL, payload bytea NOT NULL, status ` + quotedSchema + `.schema_exchange_status NOT NULL)`,
+		`CREATE FUNCTION ` + quotedSchema + `.schema_exchange_answer() RETURNS integer LANGUAGE sql IMMUTABLE SET search_path = public AS $$ SELECT 42 $$`,
 		`ALTER TYPE ` + quotedSchema + `.schema_exchange_status OWNER TO tenantdb_owner`,
+		`ALTER DOMAIN ` + quotedSchema + `.schema_exchange_subject OWNER TO tenantdb_owner`,
+		`ALTER FUNCTION ` + quotedSchema + `.schema_exchange_answer() OWNER TO tenantdb_owner`,
+		`REVOKE ALL ON FUNCTION ` + quotedSchema + `.schema_exchange_answer() FROM PUBLIC`,
 		`ALTER TABLE ` + quotedSchema + `.schema_exchange_items OWNER TO tenantdb_owner`,
 		`INSERT INTO ` + quotedSchema + `.schema_exchange_items(id,tenant_id,subject,payload,status) VALUES(1,$1::uuid,'alpha',decode('000102ff','hex'),'draft'),(2,$1::uuid,'beta',decode('fffefdfc','hex'),'published')`,
 	} {
@@ -409,7 +418,23 @@ func restoreSchema(ctx context.Context, opts options) error {
 	if err := enumRows.Err(); err != nil {
 		return err
 	}
-	return emit(opts.out, consumerEvidence{SchemaVersion: 1, Language: "go", Mode: "restore", ArtifactKind: "postgres-schema-dump", ProducerLanguage: producer.Language, TenantID: producer.TenantID, TenantKey: producer.TenantKey, SchemaName: producer.SchemaName, ArtifactID: producer.ArtifactID, Operation: "completed", TenantState: "", RowsRestored: fmt.Sprint(len(rows)), Rows: rows, EnumLabels: enumLabels, TablesRestored: len(objects), SchemaRestored: schemaRestored})
+	var functionResult int
+	if err := admin.QueryRow(ctx, `SELECT `+quotedSchema+`.schema_exchange_answer()`).Scan(&functionResult); err != nil {
+		return err
+	}
+	var functionConfig string
+	if err := admin.QueryRow(ctx, `SELECT array_to_string(coalesce(p.proconfig,'{}'::text[]),',') FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND p.proname='schema_exchange_answer' AND pg_get_function_identity_arguments(p.oid)=''`, producer.SchemaName).Scan(&functionConfig); err != nil {
+		return err
+	}
+	var subjectUsesDomain bool
+	if err := admin.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace rn ON rn.oid=c.relnamespace JOIN pg_type t ON t.oid=a.atttypid JOIN pg_namespace tn ON tn.oid=t.typnamespace WHERE rn.nspname=$1 AND c.relname='schema_exchange_items' AND a.attname='subject' AND tn.nspname=$1 AND t.typname='schema_exchange_subject')`, producer.SchemaName).Scan(&subjectUsesDomain); err != nil {
+		return err
+	}
+	domainConstraintEnforced := false
+	if _, err := admin.Exec(ctx, `SELECT ''::`+quotedSchema+`.schema_exchange_subject`); err != nil {
+		domainConstraintEnforced = true
+	}
+	return emit(opts.out, consumerEvidence{SchemaVersion: 1, Language: "go", Mode: "restore", ArtifactKind: "postgres-schema-dump", ProducerLanguage: producer.Language, TenantID: producer.TenantID, TenantKey: producer.TenantKey, SchemaName: producer.SchemaName, ArtifactID: producer.ArtifactID, Operation: "completed", TenantState: "", RowsRestored: fmt.Sprint(len(rows)), Rows: rows, EnumLabels: enumLabels, TablesRestored: len(objects), SchemaRestored: schemaRestored, FunctionResult: functionResult, FunctionConfig: functionConfig, SubjectUsesDomain: subjectUsesDomain, DomainConstraintEnforced: domainConstraintEnforced})
 }
 
 func produce(ctx context.Context, opts options) error {

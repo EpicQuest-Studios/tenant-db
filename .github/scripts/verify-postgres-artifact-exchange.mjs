@@ -15,6 +15,7 @@ const encryptionKeyId = 'artifact-exchange-key';
 const expectedProof = 'cross,"language\n-row|<null>|NULL|-9223372036854775808|9223372036854775807|1.5|4|000102ff';
 const expectedSchemaRows = ['alpha|draft|000102ff', 'beta|published|fffefdfc'];
 const expectedSchemaEnumLabels = ['draft', 'published'];
+const expectedSchemaFunctionConfig = 'search_path=public';
 
 function usage() { return 'usage: verify-postgres-artifact-exchange.mjs [--out report.json] [--keep]'; }
 function parseArgs(argv) {
@@ -123,6 +124,16 @@ async function assertPortableSchemaArtifact(file, producer, name) {
   const enumEvidence = Array.isArray(dependencies.types) ? dependencies.types.find((entry) => entry.name === 'schema_exchange_status') : undefined;
   assertCondition(Array.isArray(enumEvidence?.enumLabels) && JSON.stringify(enumEvidence.enumLabels) === JSON.stringify(expectedSchemaEnumLabels), `${name}: schema artifact lacks camelCase enumLabels evidence`);
   assertCondition(enumEvidence?.enum_labels === undefined, `${name}: schema artifact uses forbidden snake_case enum_labels`);
+  const domainEvidence = Array.isArray(dependencies.types) ? dependencies.types.find((entry) => entry.name === 'schema_exchange_subject' && entry.kind === 'd') : undefined;
+  assertCondition(domainEvidence !== undefined, `${name}: schema artifact lacks schema-local domain evidence`);
+  const functionEvidence = Array.isArray(dependencies.functions) ? dependencies.functions.find((entry) => entry.name === 'schema_exchange_answer') : undefined;
+  assertCondition(functionEvidence !== undefined, `${name}: schema artifact lacks schema-local function evidence`);
+  assertCondition(Array.isArray(functionEvidence?.config) && functionEvidence.config.includes(expectedSchemaFunctionConfig), `${name}: schema function config evidence ${JSON.stringify(functionEvidence?.config)}`);
+  assertCondition(functionEvidence?.configuration === undefined, `${name}: schema artifact uses non-portable function configuration key`);
+  const portableKinds = new Map(dependencies.dependencies.filter((entry) => entry?.ownership === 'tenant').map((entry) => [`${entry.kind}:${entry.name}`, entry]));
+  assertCondition(portableKinds.has('type:schema_exchange_status'), `${name}: portable dependency manifest lacks schema-local enum`);
+  assertCondition(portableKinds.has('type:schema_exchange_subject'), `${name}: portable dependency manifest lacks schema-local domain`);
+  assertCondition(portableKinds.has('function:schema_exchange_answer'), `${name}: portable dependency manifest lacks schema-local function`);
 }
 
 function assertSchemaProducer(producer, language, name, encrypted) {
@@ -166,8 +177,12 @@ async function assertSchemaDirection(name, paths, producerLanguage, consumerLang
   assertCondition(consumer.rowsRestored === 2 || consumer.rowsRestored === '2', `${name}: schema rowsRestored ${consumer.rowsRestored}`);
   assertCondition(Array.isArray(consumer.rows) && JSON.stringify(consumer.rows) === JSON.stringify(expectedSchemaRows), `${name}: schema rows ${JSON.stringify(consumer.rows)}`);
   assertCondition(Array.isArray(consumer.enumLabels) && JSON.stringify(consumer.enumLabels) === JSON.stringify(expectedSchemaEnumLabels), `${name}: schema enumLabels ${JSON.stringify(consumer.enumLabels)}`);
+  assertCondition(consumer.functionResult === 42 || consumer.functionResult === '42', `${name}: schema functionResult ${consumer.functionResult}`);
+  assertCondition(consumer.functionConfig === expectedSchemaFunctionConfig, `${name}: schema functionConfig ${consumer.functionConfig}`);
+  assertCondition(consumer.subjectUsesDomain === true, `${name}: restored subject column does not use schema-local domain`);
+  assertCondition(consumer.domainConstraintEnforced === true, `${name}: restored schema-local domain constraint is not enforced`);
   await assertPortableSchemaArtifact(paths.artifact, producer, name);
-  return { name, artifactKind: 'postgres-schema-dump', producerLanguage, consumerLanguage, encrypted, artifactId: producer.artifactId, tablesRestored: 1, rowsRestored: 2, enumLabels: expectedSchemaEnumLabels, portableSchemaArtifact: true };
+  return { name, artifactKind: 'postgres-schema-dump', producerLanguage, consumerLanguage, encrypted, artifactId: producer.artifactId, tablesRestored: 1, rowsRestored: 2, enumLabels: expectedSchemaEnumLabels, functionResult: 42, functionConfig: expectedSchemaFunctionConfig, domainConstraintEnforced: true, portableSchemaArtifact: true };
 }
 
 function assertProducer(producer, language, name, encrypted) {

@@ -104,7 +104,13 @@ async function produceSchema(options) {
     await context.operator.withConnection(async (connection) => {
       await connection.execute(`CREATE TYPE "${schemaName}"."schema_exchange_status" AS ENUM ('draft','published')`);
       await connection.execute(`ALTER TYPE "${schemaName}"."schema_exchange_status" OWNER TO tenantdb_owner`);
+      await connection.execute(`CREATE DOMAIN "${schemaName}"."schema_exchange_subject" AS text CHECK (VALUE <> '')`);
+      await connection.execute(`ALTER DOMAIN "${schemaName}"."schema_exchange_subject" OWNER TO tenantdb_owner`);
       await connection.execute(`ALTER TABLE "${schemaName}"."schema_exchange_items" ADD COLUMN status "${schemaName}"."schema_exchange_status" NOT NULL`);
+      await connection.execute(`ALTER TABLE "${schemaName}"."schema_exchange_items" ALTER COLUMN subject TYPE "${schemaName}"."schema_exchange_subject" USING subject::"${schemaName}"."schema_exchange_subject"`);
+      await connection.execute(`CREATE FUNCTION "${schemaName}"."schema_exchange_answer"() RETURNS integer LANGUAGE sql IMMUTABLE SET search_path = public AS $$ SELECT 42 $$`);
+      await connection.execute(`ALTER FUNCTION "${schemaName}"."schema_exchange_answer"() OWNER TO tenantdb_owner`);
+      await connection.execute(`REVOKE ALL ON FUNCTION "${schemaName}"."schema_exchange_answer"() FROM PUBLIC`);
       await connection.execute(`ALTER TABLE "${schemaName}"."schema_exchange_items" OWNER TO tenantdb_owner`);
       await connection.execute(`INSERT INTO "${schemaName}"."schema_exchange_items"(id,tenant_id,subject,payload,status) VALUES(1,$1::uuid,'alpha',decode('000102ff','hex'),'draft'),(2,$1::uuid,'beta',decode('fffefdfc','hex'),'published')`, [provisioned.tenantKey]);
       await applyPostgresTenantTableGrants(connection, schemaName, 'schema_exchange_items');
@@ -136,6 +142,14 @@ async function restoreSchema(options) {
     const restored = await context.operator.withConnection(async (connection) => restorePostgresSchemaDump(connection, { artifact, config: { url: options.databaseUrl, applicationName: 'postgres-schema-artifact-exchange-restore' }, targetTenantKey: producer.tenantKey, targetSchemaName: producer.schemaName, keyProvider: new DeterministicKeyProvider() }));
     const rows = await context.operator.withConnection(async (connection) => connection.query(`SELECT subject || '|' || status::text || '|' || encode(payload,'hex') AS proof FROM "${producer.schemaName}"."schema_exchange_items" ORDER BY id`));
     const enumLabels = await context.operator.withConnection(async (connection) => connection.query(`SELECT e.enumlabel AS label FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace JOIN pg_enum e ON e.enumtypid=t.oid WHERE n.nspname=$1 AND t.typname='schema_exchange_status' ORDER BY e.enumsortorder`, [producer.schemaName]));
+    const functionRows = await context.operator.withConnection(async (connection) => connection.query(`SELECT "${producer.schemaName}"."schema_exchange_answer"() AS value`));
+    const functionConfigRows = await context.operator.withConnection(async (connection) => connection.query(`SELECT array_to_string(coalesce(p.proconfig,'{}'::text[]),',') AS config FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND p.proname='schema_exchange_answer' AND pg_get_function_identity_arguments(p.oid)=''`, [producer.schemaName]));
+    const subjectDomainRows = await context.operator.withConnection(async (connection) => connection.query(`SELECT EXISTS(SELECT 1 FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace rn ON rn.oid=c.relnamespace JOIN pg_type t ON t.oid=a.atttypid JOIN pg_namespace tn ON tn.oid=t.typnamespace WHERE rn.nspname=$1 AND c.relname='schema_exchange_items' AND a.attname='subject' AND tn.nspname=$1 AND t.typname='schema_exchange_subject') AS present`, [producer.schemaName]));
+    let domainConstraintEnforced = false;
+    await context.operator.withConnection(async (connection) => {
+      try { await connection.query(`SELECT ''::"${producer.schemaName}"."schema_exchange_subject" AS value`); }
+      catch { domainConstraintEnforced = true; }
+    });
     const rowProofs = rows.map((row) => String(row.proof));
     const labels = enumLabels.map((row) => String(row.label));
     return {
@@ -144,6 +158,8 @@ async function restoreSchema(options) {
       tablesRestored: restored.tablesRestored, schemaRestored: restored.schemaName === producer.schemaName,
       rowsRestored: String(rowProofs.length), rows: rowProofs,
       enumLabels: labels, enumLabelsRestored: labels.join(','),
+      functionResult: Number(functionRows[0]?.value ?? 0), functionConfig: String(functionConfigRows[0]?.config ?? ''),
+      subjectUsesDomain: subjectDomainRows[0]?.present === true, domainConstraintEnforced,
     };
   } finally { await context.close(); }
 }

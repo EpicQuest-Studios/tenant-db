@@ -27,6 +27,7 @@ import { LocalKeyProvider } from "../transfer/key-provider.js";
 import { decodeTdba1Envelope, encodeTdba1Envelope } from "../core/tdba1.js";
 import { buildTdbtar1Archive, validateTdbtar1Archive } from "../core/tdbtar1.js";
 import { machineReadableReportJson, type ConformanceVector, type MachineReadableTckReport, type TckResult, type VectorOutcome, type OperationOutcome } from "./tck-runner.js";
+import { closePostgresWireProbe, connectPostgresWireProbe, queryPostgresWireProbe, startPostgresWirePooler, type PostgresWirePooler, type PostgresWireProbeClient } from "./postgres-wire-pooler.js";
 
 function ok(value: JsonValue): TckResult { return { status: "ok", value }; }
 function err(error: unknown): TckResult { return { status: "error", error: error instanceof TenantDbError ? { code: error.code } : { kind: "unexpected-error" } }; }
@@ -43,6 +44,69 @@ interface PgContext {
   schemaName?: string;
   tenantRow?: PostgresTenantLifecycleRow;
   provisionedKeys: string[];
+}
+
+
+async function postgresWireProbeRow(client: PostgresWireProbeClient, sql: string): Promise<Record<string, unknown>> {
+  const rows = await queryPostgresWireProbe(client, sql);
+  return (rows[0] ?? {}) as Record<string, unknown>;
+}
+
+function probeBoolean(row: Record<string, unknown>, key: string): boolean {
+  return row[key] === true || row[key] === "t" || row[key] === "true";
+}
+
+function probeValue(row: Record<string, unknown>, key: string): string | null {
+  const value = row[key];
+  return value === null || value === undefined ? null : String(value);
+}
+
+async function runPostgresPoolerTopologyProbe(topology: "direct" | "session" | "transaction", upstreamUrl: string): Promise<Record<string, JsonValue>> {
+  let pooler: PostgresWirePooler | undefined;
+  let endpoint = upstreamUrl;
+  if (topology !== "direct") {
+    pooler = await startPostgresWirePooler({ upstreamUrl, mode: topology, maxBackendConnections: 2 });
+    endpoint = pooler.clientUrl();
+  }
+  const clientA = await connectPostgresWireProbe(endpoint);
+  const clientB = await connectPostgresWireProbe(endpoint);
+  try {
+    const initial = await postgresWireProbeRow(clientA, `SELECT pg_backend_pid() AS pid,set_config('tenantdb.pooler_probe','session-value',false) AS value`);
+    await postgresWireProbeRow(clientB, "BEGIN");
+    const pinned = await postgresWireProbeRow(clientB, `SELECT pg_backend_pid() AS pid,current_setting('tenantdb.pooler_probe',true) AS value`);
+    const originalAfterReassignment = await postgresWireProbeRow(clientA, `SELECT pg_backend_pid() AS pid,current_setting('tenantdb.pooler_probe',true) AS value`);
+    await postgresWireProbeRow(clientB, `SET LOCAL tenantdb.pooler_probe = 'local-value'`);
+    const local = await postgresWireProbeRow(clientB, `SELECT pg_backend_pid() AS pid,current_setting('tenantdb.pooler_probe',true) AS value`);
+    const xactLock = await postgresWireProbeRow(clientB, `SELECT pg_try_advisory_xact_lock(93173102) AS acquired`);
+    await postgresWireProbeRow(clientB, "COMMIT");
+    const afterCommit = await postgresWireProbeRow(clientB, `SELECT pg_backend_pid() AS pid,current_setting('tenantdb.pooler_probe',true) AS value,pg_try_advisory_lock(93173102) AS lock_acquired`);
+    if (probeBoolean(afterCommit, "lock_acquired")) await postgresWireProbeRow(clientB, `SELECT pg_advisory_unlock(93173102) AS unlocked`);
+    const metrics = pooler?.metrics();
+    const initialPid = Number(initial.pid ?? 0);
+    const pinnedPid = Number(pinned.pid ?? 0);
+    const reassignedPid = Number(originalAfterReassignment.pid ?? 0);
+    const afterCommitPid = Number(afterCommit.pid ?? 0);
+    return {
+      wireProtocol: true,
+      proxied: topology !== "direct",
+      backendConnections: metrics?.backendConnectionsCreated ?? 0,
+      transactionBoundaryReleaseObserved: (metrics?.transactionBoundaryReleases ?? 0) > 0,
+      multiplexingObserved: (metrics?.multiplexingAssignments ?? 0) > 0,
+      sessionSetPersisted: probeValue(originalAfterReassignment, "value") === "session-value",
+      crossClientSessionStateLeak: probeValue(pinned, "value") === "session-value",
+      backendPidStable: initialPid !== 0 && initialPid === reassignedPid,
+      backendReassignmentObserved: initialPid !== 0 && reassignedPid !== 0 && initialPid !== reassignedPid,
+      backendMultiplexedAcrossClients: initialPid !== 0 && initialPid === pinnedPid,
+      backendReusedAfterCommit: pinnedPid !== 0 && afterCommitPid === pinnedPid,
+      localSetVisibleInTransaction: probeValue(local, "value") === "local-value",
+      localSetReset: probeValue(afterCommit, "value") !== "local-value",
+      xactAdvisoryReleased: probeBoolean(xactLock, "acquired") && probeBoolean(afterCommit, "lock_acquired"),
+      clientBackendSeparationWhilePinned: pinnedPid !== 0 && reassignedPid !== 0 && pinnedPid !== reassignedPid,
+    };
+  } finally {
+    await Promise.allSettled([closePostgresWireProbe(clientA), closePostgresWireProbe(clientB)]);
+    if (pooler !== undefined) await pooler.close();
+  }
 }
 
 function runtimeUrl(url: string): string {
@@ -233,24 +297,12 @@ async function operation(name: string, vector: ConformanceVector, context: PgCon
         const migratorTransaction = evaluatePoolerCompatibility({ poolerMode: "transaction", releaseMode: "strict", profile: "closed-tenant-api", closedProfileProof: true, purpose: "migrator" });
         const rawTransaction = evaluatePoolerCompatibility({ poolerMode: "transaction", releaseMode: "strict", profile: "arbitrary-raw-sql" });
         const closedControlled = evaluatePoolerCompatibility({ poolerMode: "transaction", releaseMode: "controlled", profile: "closed-tenant-api", closedProfileProof: true });
-        const sqlEvidence = await context.operator.withConnection(async (c) => {
-          await c.execute(`SET tenantdb.pooler_probe = 'session-value'`);
-          await c.execute("BEGIN");
-          await c.execute(`SET LOCAL tenantdb.pooler_probe = 'local-value'`);
-          const inside = String((await c.query<{ value: string }>(`SELECT current_setting('tenantdb.pooler_probe') AS value`))[0]?.value ?? "");
-          await c.execute("COMMIT");
-          const after = String((await c.query<{ value: string }>(`SELECT current_setting('tenantdb.pooler_probe') AS value`))[0]?.value ?? "");
-          const sessionLock = (await c.query<{ ok: boolean }>(`SELECT pg_try_advisory_lock(93173001) AS ok`))[0]?.ok === true;
-          await c.execute("BEGIN");
-          await c.query(`SELECT pg_try_advisory_xact_lock(93173002)`);
-          await c.execute("COMMIT");
-          const xactReleased = (await c.query<{ ok: boolean }>(`SELECT pg_try_advisory_lock(93173002) AS ok`))[0]?.ok === true;
-          if (xactReleased) await c.query(`SELECT pg_advisory_unlock(93173002)`);
-          if (sessionLock) await c.query(`SELECT pg_advisory_unlock(93173001)`);
-          await c.execute(`RESET tenantdb.pooler_probe`);
-          return { sessionSetPersisted: after === "session-value", localSetVisibleInTransaction: inside === "local-value", localSetReset: after === "session-value", xactAdvisoryReleased: xactReleased };
-        });
-        return ok({ migratorTransactionSupported: migratorTransaction.supported, rawTransactionSupported: rawTransaction.supported, closedControlledSupported: closedControlled.supported, ...sqlEvidence, transactionBoundaryEvidence: sqlEvidence.sessionSetPersisted && sqlEvidence.localSetVisibleInTransaction && sqlEvidence.localSetReset && sqlEvidence.xactAdvisoryReleased });
+        const probeUrl = runtimeUrl(context.baseUrl);
+        const direct = await runPostgresPoolerTopologyProbe("direct", probeUrl);
+        const sessionPooled = await runPostgresPoolerTopologyProbe("session", probeUrl);
+        const transactionPooled = await runPostgresPoolerTopologyProbe("transaction", probeUrl);
+        const transactionBoundaryEvidence = transactionPooled.wireProtocol === true && transactionPooled.proxied === true && transactionPooled.transactionBoundaryReleaseObserved === true && transactionPooled.multiplexingObserved === true && transactionPooled.sessionSetPersisted === false && transactionPooled.crossClientSessionStateLeak === true && transactionPooled.backendReassignmentObserved === true && transactionPooled.backendMultiplexedAcrossClients === true && transactionPooled.backendReusedAfterCommit === true && transactionPooled.localSetVisibleInTransaction === true && transactionPooled.localSetReset === true && transactionPooled.xactAdvisoryReleased === true && sessionPooled.sessionSetPersisted === true && sessionPooled.crossClientSessionStateLeak === false && sessionPooled.backendPidStable === true && direct.sessionSetPersisted === true && direct.crossClientSessionStateLeak === false && direct.backendPidStable === true;
+        return ok({ migratorTransactionSupported: migratorTransaction.supported, rawTransactionSupported: rawTransaction.supported, closedControlledSupported: closedControlled.supported, topologies: { direct, sessionPooled, transactionPooled }, transactionBoundaryEvidence });
       }
       case "lifecycle-guard": {
         await context.control.withConnection(async (c) => quiescePostgresTenant(c, { tenantKey: context.tenantKey! as never, currentState: "active", targetState: "suspended" }));
@@ -287,6 +339,14 @@ async function operation(name: string, vector: ConformanceVector, context: PgCon
             await budgetedRuntime.runTenantTransaction(tenantContext(context), (tx) => tx.execute("SELECT 1"));
           } catch (error) {
             runtimeObservedRejected = error instanceof TenantDbError && error.code === "RESOURCE_EXHAUSTED";
+          }
+          let streamObservedRejected = false;
+          try {
+            await budgetedRuntime.withTenant(tenantContext(context), async (db) => {
+              for await (const row of db.stream("SELECT 1")) void row;
+            });
+          } catch (error) {
+            streamObservedRejected = error instanceof TenantDbError && error.code === "RESOURCE_EXHAUSTED";
           } finally {
             await budgetedRuntime.close().catch(() => undefined);
           }
@@ -296,7 +356,7 @@ async function operation(name: string, vector: ConformanceVector, context: PgCon
           } catch (error) {
             schedulerObservedRejected = error instanceof TenantDbError && error.code === "RESOURCE_EXHAUSTED";
           }
-          return ok({ valid: evaluation.valid, required: evaluation.serverConnectionsRequired, remainingHeadroom: evaluation.remainingHeadroom, runtimeObservedRejected, schedulerObservedRejected });
+          return ok({ valid: evaluation.valid, required: evaluation.serverConnectionsRequired, remainingHeadroom: evaluation.remainingHeadroom, runtimeObservedRejected, streamObservedRejected, schedulerObservedRejected });
         } finally {
           await context.migrator.release(heldMigrator);
         }
