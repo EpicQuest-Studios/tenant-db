@@ -102,7 +102,12 @@ async function produceSchema(options) {
       if (completions.length !== 1) throw new Error('schema provisioning reconciliation did not complete');
     } finally { await migrator.end(); }
     await context.control.withConnection(async (connection) => activatePostgresTenant(connection, { tenantKey: provisioned.tenantKey, inventory: schemaInventory(schemaName) }));
-    const exported = await context.control.withConnection(async (connection) => exportPostgresSchemaDump(connection, { url: options.databaseUrl, applicationName: 'postgres-schema-artifact-exchange' }, { tenantKey: provisioned.tenantKey, schemaName, quiesce: false }));
+    const keyProvider = new DeterministicKeyProvider();
+    const encryption = encrypted(options) ? await preparePostgresTdba1Encryption(keyProvider, options.keyId) : undefined;
+    const exported = await context.control.withConnection(async (connection) => exportPostgresSchemaDump(connection, { url: options.databaseUrl, applicationName: 'postgres-schema-artifact-exchange' }, {
+      tenantKey: provisioned.tenantKey, schemaName, quiesce: false,
+      ...(encryption === undefined ? {} : { encryption: encryption.encryption, encryptionMaterial: encryption.material }),
+    }));
     mkdirSync(path.dirname(options.artifactOut), { recursive: true, mode: 0o700 });
     writeFileSync(options.artifactOut, exported.artifact, { mode: 0o600 });
     const manifestJson = canonicalTdba1HeaderJson(exported.manifest);
@@ -119,7 +124,7 @@ async function restoreSchema(options) {
   const context = await openContext(options);
   try {
     const artifact = new Uint8Array(readFileSync(options.artifact));
-    const restored = await context.operator.withConnection(async (connection) => restorePostgresSchemaDump(connection, { artifact, config: { url: options.databaseUrl, applicationName: 'postgres-schema-artifact-exchange-restore' }, targetTenantKey: producer.tenantKey, targetSchemaName: producer.schemaName }));
+    const restored = await context.operator.withConnection(async (connection) => restorePostgresSchemaDump(connection, { artifact, config: { url: options.databaseUrl, applicationName: 'postgres-schema-artifact-exchange-restore' }, targetTenantKey: producer.tenantKey, targetSchemaName: producer.schemaName, keyProvider: new DeterministicKeyProvider() }));
     return {
       schemaVersion: 1, language: 'typescript', mode: 'restore', artifactKind: 'postgres-schema-dump', producerLanguage: producer.language, tenantId: producer.tenantId,
       tenantKey: producer.tenantKey, schemaName: producer.schemaName, artifactId: producer.artifactId, operation: 'completed',

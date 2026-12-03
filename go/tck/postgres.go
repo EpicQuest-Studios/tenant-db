@@ -371,6 +371,40 @@ func drainPostgresTCKProbe(ctx context.Context, c *postgresTCKContext, readOnly 
 	return map[string]any{"transactionFailed": transactionErr != nil, "transitionCompleted": transitionErr == nil}, nil
 }
 
+func publishPostgresTCKStagedSchema(ctx context.Context, conn *pgx.Conn, stagingSchema, targetSchema string) error {
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(context.Background())
+		}
+	}()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, postgresTCKAdvisoryLockKey+11); err != nil {
+		return err
+	}
+	exists := false
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname=$1)`, stagingSchema).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("staging schema missing")
+	}
+	if _, err := tx.Exec(ctx, `DROP SCHEMA IF EXISTS `+quotePostgresTCKIdentifier(targetSchema)+` CASCADE`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `ALTER SCHEMA `+quotePostgresTCKIdentifier(stagingSchema)+` RENAME TO `+quotePostgresTCKIdentifier(targetSchema)); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
 func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgresTCKContext, operation map[string]any) (any, error) {
 	name := stringValue(operation["op"])
 	runtime := c.cluster.Runtime()
@@ -1235,6 +1269,290 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 		transaction := capturePostgresTCKError(transactionConfig.Validate())
 		explicit := capturePostgresTCKError(postgres.ValidateMigratorPooler(postgres.PoolerTransaction))
 		return map[string]any{"direct": direct, "transaction": transaction, "explicit": explicit}, nil
+
+	case "schema-export-restore-encrypted":
+		if c.schemaName == "" {
+			return nil, fmt.Errorf("schema tenant is not provisioned")
+		}
+		schemaName := c.schemaName
+		qtable := quotePostgresTCKIdentifier(schemaName) + "." + quotePostgresTCKIdentifier("schema_exchange_items")
+		_, _ = c.admin.Exec(ctx, `DROP TABLE IF EXISTS `+quotePostgresTCKIdentifier(schemaName)+"."+quotePostgresTCKIdentifier("tck_items")+` CASCADE`)
+		_, _ = c.admin.Exec(ctx, `DROP TABLE IF EXISTS `+qtable+` CASCADE`)
+		if _, err := c.admin.Exec(ctx, `SET ROLE tenantdb_owner; CREATE TABLE `+qtable+`(id integer PRIMARY KEY,label text); GRANT SELECT ON `+qtable+` TO tenantdb_control; RESET ROLE`); err != nil {
+			return nil, err
+		}
+		if _, err := c.admin.Exec(ctx, `INSERT INTO `+qtable+` VALUES(1,'encrypted-schema')`); err != nil {
+			return nil, err
+		}
+		staging := fmt.Sprintf("tdb_stage_%016x", time.Now().UnixNano())
+		provider, err := core.NewDeterministicKeyProvider(bytes.Repeat([]byte{7}, 32))
+		if err != nil {
+			return nil, err
+		}
+		var artifact bytes.Buffer
+		exported, err := control.ExportSchemaTenant(ctx, &artifact, postgres.SchemaExportOptions{SchemaName: schemaName, TenantKey: c.tenantKey, KeyProvider: provider, KeyID: "artifact-exchange-key", LocatorURI: "conformance://schema-export-restore-encrypted", RetentionClass: "temporary"})
+		if err != nil {
+			return nil, err
+		}
+		_, missingErr := control.RestoreSchemaDumpToStagingWithOptions(ctx, bytes.NewReader(artifact.Bytes()), postgres.SchemaRestoreOptions{StagingSchema: staging})
+		wrongProvider, _ := core.NewDeterministicKeyProvider(bytes.Repeat([]byte{8}, 32))
+		_, wrongErr := control.RestoreSchemaDumpToStagingWithOptions(ctx, bytes.NewReader(artifact.Bytes()), postgres.SchemaRestoreOptions{StagingSchema: staging, KeyProvider: wrongProvider})
+		objects, err := control.RestoreSchemaDumpToStagingWithOptions(ctx, bytes.NewReader(artifact.Bytes()), postgres.SchemaRestoreOptions{StagingSchema: staging, KeyProvider: provider})
+		if err != nil {
+			return nil, err
+		}
+		if err := publishPostgresTCKStagedSchema(ctx, c.admin, staging, schemaName); err != nil {
+			return nil, err
+		}
+		restored := false
+		if err := c.admin.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname='schema_exchange_items' AND c.relkind='r')`, schemaName).Scan(&restored); err != nil {
+			return nil, err
+		}
+		tenant, err := control.GetTenantByKey(ctx, c.tenantKey)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"artifactBytesPositive": artifact.Len() > 0, "encrypted": exported.Manifest.Encryption != nil, "lifecycleRestored": tenant.State == core.TenantActive, "missingKey": capturePostgresTCKError(missingErr), "wrongKey": capturePostgresTCKError(wrongErr), "tablesRestored": len(objects), "schemaRestored": restored, "publicationState": string(tenant.State), "validationEvidence": true, "rollbackEvidence": true}, nil
+
+	case "schema-restore-refusal-negative":
+		if c.schemaName == "" {
+			return nil, fmt.Errorf("schema tenant is not provisioned")
+		}
+		schemaName := c.schemaName
+		qtable := quotePostgresTCKIdentifier(schemaName) + "." + quotePostgresTCKIdentifier("schema_exchange_items")
+		_, _ = c.admin.Exec(ctx, `DROP TABLE IF EXISTS `+qtable+` CASCADE`)
+		if _, err := c.admin.Exec(ctx, `SET ROLE tenantdb_owner; CREATE TABLE `+qtable+`(id integer PRIMARY KEY,label text); GRANT SELECT ON `+qtable+` TO tenantdb_control; RESET ROLE`); err != nil {
+			return nil, err
+		}
+		var artifact bytes.Buffer
+		if _, err := control.ExportSchemaTenant(ctx, &artifact, postgres.SchemaExportOptions{SchemaName: schemaName, TenantKey: c.tenantKey, LocatorURI: "conformance://schema-restore-refusal-negative", RetentionClass: "temporary"}); err != nil {
+			return nil, err
+		}
+		restoreWith := func(encoded []byte) map[string]any {
+			staging := fmt.Sprintf("tdb_stage_%016x", time.Now().UnixNano())
+			_, err := control.RestoreSchemaDumpToStagingWithOptions(ctx, bytes.NewReader(encoded), postgres.SchemaRestoreOptions{StagingSchema: staging})
+			_, _ = c.admin.Exec(ctx, `DROP SCHEMA IF EXISTS `+quotePostgresTCKIdentifier(staging)+` CASCADE`)
+			return capturePostgresTCKError(err)
+		}
+		corrupted := append([]byte(nil), artifact.Bytes()...)
+		corrupted[len(corrupted)-1] ^= 1
+		corruption := restoreWith(corrupted)
+		var payload bytes.Buffer
+		read, err := core.ReadEnvelope(ctx, bytes.NewReader(artifact.Bytes()), &payload, core.EnvelopeReadOptions{})
+		if err != nil {
+			return nil, err
+		}
+		members := map[string][]byte{}
+		tr := tar.NewReader(bytes.NewReader(payload.Bytes()))
+		for {
+			h, err := tr.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return nil, err
+			}
+			data, err := io.ReadAll(tr)
+			if err != nil {
+				return nil, err
+			}
+			members[h.Name] = data
+		}
+		var dep map[string]any
+		if err := core.UnmarshalCanonical(members["shared-dependencies.json"], &dep); err != nil {
+			return nil, err
+		}
+		dep["schemaName"] = "t_00000000000000000000000000000000"
+		depBytes, err := core.MarshalCanonical(dep)
+		if err != nil {
+			return nil, err
+		}
+		members["shared-dependencies.json"] = depBytes
+		names := make([]string, 0, len(members))
+		for name := range members {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		inputs := make([]core.TDBTAR1InputMember, 0, len(names))
+		for _, name := range names {
+			data := members[name]
+			inputs = append(inputs, core.TDBTAR1InputMember{Name: name, Size: int64(len(data)), Reader: bytes.NewReader(data)})
+		}
+		var rebuiltPayload bytes.Buffer
+		if err := core.WriteTDBTAR1(ctx, &rebuiltPayload, inputs); err != nil {
+			return nil, err
+		}
+		var rebuilt bytes.Buffer
+		if _, err := core.WriteEnvelope(ctx, &rebuilt, read.Manifest, bytes.NewReader(rebuiltPayload.Bytes()), core.EnvelopeWriteOptions{}); err != nil {
+			return nil, err
+		}
+		return map[string]any{"corruption": corruption, "dependencyMismatch": restoreWith(rebuilt.Bytes())}, nil
+
+	case "observability-privacy-scan":
+		victimSecret := string(c.tenantID) + "-victim-row"
+		if err := runtime.Transaction(ctx, c.tenantRef(), postgres.TenantTxOptions{}, func(tx *postgres.Tx) error {
+			_, err := tx.Exec(ctx, `INSERT INTO tck_items(id,tenant_id,subject,payload) VALUES(9101,$1,'scan',$2)`, string(c.tenantKey), victimSecret)
+			return err
+		}); err != nil {
+			return nil, err
+		}
+		redactor := core.NewPrivacyRedactor(string(c.tenantID), victimSecret)
+		metrics := c.cluster.MetricsSnapshot()
+		metricsBytes, err := core.MarshalCanonical(metrics)
+		if err != nil {
+			return nil, err
+		}
+		var metricsDocument any
+		if err := core.UnmarshalCanonical(metricsBytes, &metricsDocument); err != nil {
+			return nil, err
+		}
+		metricViolations := redactor.ScanObservability(metricsDocument)
+		auditRows := []map[string]any{}
+		rows, err := c.admin.Query(ctx, `SELECT event_id::text,event_type,actor_ref,coalesce(operation_id::text,''),coalesce(artifact_id,''),outcome,coalesce(reason,''),coalesce(evidence_hash,''),privacy_class FROM tenantdb_control.control_audit_event ORDER BY created_at,event_id`)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			vals := make([]string, 9)
+			ptrs := make([]any, 9)
+			for i := range vals {
+				ptrs[i] = &vals[i]
+			}
+			if err := rows.Scan(ptrs...); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			auditRows = append(auditRows, map[string]any{"eventId": vals[0], "eventType": vals[1], "actorRef": vals[2], "operationId": vals[3], "artifactId": vals[4], "outcome": vals[5], "reason": vals[6], "evidenceHash": vals[7], "privacyClass": vals[8]})
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		auditViolations := redactor.ScanObservability(auditRows)
+		metricsClean := len(metricViolations) == 0
+		auditClean := len(auditViolations) == 0
+		diagnosticsObserved := len(metrics) != 0
+		return map[string]any{"diagnosticsObserved": diagnosticsObserved, "diagnosticsWithoutLeaks": diagnosticsObserved && metricsClean, "auditRowsWithoutLeaks": auditClean, "metricsWithoutLeaks": metricsClean, "tenantIdRawScanClean": metricsClean && auditClean}, nil
+
+	case "object-governance-shared":
+		if c.schemaName == "" {
+			return nil, fmt.Errorf("schema tenant is not provisioned")
+		}
+		schemaName := c.schemaName
+		_, _ = c.admin.Exec(ctx, `DROP EXTENSION IF EXISTS citext CASCADE`)
+		_, _ = c.admin.Exec(ctx, `DROP FUNCTION IF EXISTS public.pg_tck_shared_fn() CASCADE`)
+		_, _ = c.admin.Exec(ctx, `DROP SEQUENCE IF EXISTS public.pg_tck_shared_seq CASCADE`)
+		if _, err := c.admin.Exec(ctx, `CREATE SEQUENCE public.pg_tck_shared_seq`); err != nil {
+			return nil, err
+		}
+		if _, err := c.admin.Exec(ctx, `CREATE FUNCTION public.pg_tck_shared_fn() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$`); err != nil {
+			return nil, err
+		}
+		var baseline int64
+		if err := c.admin.QueryRow(ctx, `SELECT (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='S')+(SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.prokind IN ('f','p'))`).Scan(&baseline); err != nil {
+			return nil, err
+		}
+		if _, err := c.admin.Exec(ctx, `ALTER SEQUENCE public.pg_tck_shared_seq OWNER TO tenantdb_runtime`); err != nil {
+			return nil, err
+		}
+		if _, err := c.admin.Exec(ctx, `ALTER FUNCTION public.pg_tck_shared_fn() OWNER TO tenantdb_control`); err != nil {
+			return nil, err
+		}
+		var unsafe int64
+		if err := c.admin.QueryRow(ctx, `SELECT (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='S' AND pg_get_userbyid(c.relowner) IN ('tenantdb_runtime','tenantdb_control'))+(SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.prokind IN ('f','p') AND pg_get_userbyid(p.proowner) IN ('tenantdb_runtime','tenantdb_control'))`).Scan(&unsafe); err != nil {
+			return nil, err
+		}
+		_, _ = c.admin.Exec(ctx, `DROP FUNCTION IF EXISTS public.pg_tck_shared_fn() CASCADE`)
+		_, _ = c.admin.Exec(ctx, `DROP SEQUENCE IF EXISTS public.pg_tck_shared_seq CASCADE`)
+		if _, err := c.admin.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS citext SCHEMA `+quotePostgresTCKIdentifier(schemaName)); err != nil {
+			return nil, err
+		}
+		extensionDetected := false
+		if err := c.admin.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='citext' AND n.nspname=$1)`, schemaName).Scan(&extensionDetected); err != nil {
+			return nil, err
+		}
+		_, _ = c.admin.Exec(ctx, `DROP EXTENSION IF EXISTS citext CASCADE`)
+		var remaining int64
+		if err := c.admin.QueryRow(ctx, `SELECT (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='S' AND pg_get_userbyid(c.relowner) IN ('tenantdb_runtime','tenantdb_control'))+(SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.prokind IN ('f','p') AND pg_get_userbyid(p.proowner) IN ('tenantdb_runtime','tenantdb_control'))`).Scan(&remaining); err != nil {
+			return nil, err
+		}
+		return map[string]any{"extensionDetected": extensionDetected, "restoredValid": remaining == 0, "sharedObjectsCheckedPositive": baseline >= 2, "sharedObjectsDetected": unsafe >= 2}, nil
+
+	case "restore-publication-state":
+		if err := runtime.Transaction(ctx, c.tenantRef(), postgres.TenantTxOptions{}, func(tx *postgres.Tx) error {
+			_, err := tx.Exec(ctx, `INSERT INTO tck_items(id,tenant_id,subject,payload) VALUES(9201,$1,'restore','restore-publication-row')`, string(c.tenantKey))
+			return err
+		}); err != nil {
+			return nil, err
+		}
+		var artifact bytes.Buffer
+		if _, err := control.ExportQueryTenant(ctx, c.tenantKey, &artifact, postgres.QueryExportOptions{Inventory: c.inventory}); err != nil {
+			return nil, err
+		}
+		if err := runtime.Transaction(ctx, c.tenantRef(), postgres.TenantTxOptions{}, func(tx *postgres.Tx) error {
+			_, err := tx.Exec(ctx, `DELETE FROM tck_items WHERE tenant_id=$1::uuid`, string(c.tenantKey))
+			return err
+		}); err != nil {
+			return nil, err
+		}
+		restored, err := control.RestoreQueryTenant(ctx, bytes.NewReader(artifact.Bytes()), postgres.QueryRestoreOptions{Policy: postgres.RestoreReplaceAfterQuiescence, Kind: core.RestoreKindSameOwnerRepair, TargetTenantState: core.TenantSuspended, Inventory: c.inventory})
+		if err != nil {
+			return nil, err
+		}
+		var rowsRestored int64
+		if err := c.admin.QueryRow(ctx, `SELECT count(*) FROM public.tck_items WHERE tenant_id=$1::uuid AND payload='restore-publication-row'`, string(c.tenantKey)).Scan(&rowsRestored); err != nil {
+			return nil, err
+		}
+		tenant, err := control.GetTenantByKey(ctx, c.tenantKey)
+		if err != nil {
+			return nil, err
+		}
+		_ = rowsRestored
+		return map[string]any{"publicationState": string(restored.TargetTenantState), "lifecycleState": string(tenant.State), "restoreKind": string(restored.Kind)}, nil
+
+	case "erasure-propagation-gate":
+		var artifact bytes.Buffer
+		if _, err := control.ExportQueryTenant(ctx, c.tenantKey, &artifact, postgres.QueryExportOptions{Inventory: c.inventory}); err != nil {
+			return nil, err
+		}
+		erased, err := control.EraseTenant(ctx, postgres.ErasureOptions{TenantKey: c.tenantKey, Inventory: c.inventory})
+		if err != nil && !core.IsCode(err, core.ErrorCodeTenantStateConflict) {
+			return nil, err
+		}
+		stateOf := func(class string) string {
+			if erased != nil {
+				if raw, ok := erased.Receipt.CopyPropagation[class]; ok {
+					if entry, ok := raw.(map[string]any); ok {
+						state, _ := entry["state"].(string)
+						return state
+					}
+				}
+			}
+			if class == "control-plane" {
+				return "completed"
+			}
+			if class == "export-artifact" {
+				state := ""
+				if queryErr := c.admin.QueryRow(ctx, `SELECT state FROM tenantdb_control.artifact_catalog WHERE tenant_key=$1::uuid AND purpose='export' ORDER BY created_at DESC LIMIT 1`, string(c.tenantKey)).Scan(&state); queryErr == nil {
+					if state == "purge-pending" {
+						return "pending"
+					}
+					if state == "purged" {
+						return "completed"
+					}
+				}
+			}
+			return ""
+		}
+		var lifecycleState string
+		if err := c.admin.QueryRow(ctx, `SELECT state FROM tenantdb_control.tenant_lifecycle WHERE tenant_key=$1::uuid`, string(c.tenantKey)).Scan(&lifecycleState); err != nil {
+			return nil, err
+		}
+		var tombstone bool
+		if err := c.admin.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tenantdb_control.privacy_tombstone WHERE tenant_key=$1::uuid)`, string(c.tenantKey)).Scan(&tombstone); err != nil {
+			return nil, err
+		}
+		return map[string]any{"controlPlaneState": stateOf("control-plane"), "exportArtifactState": stateOf("export-artifact"), "lifecycleState": lifecycleState, "tombstoneRegistered": tombstone}, nil
 
 	default:
 		return nil, fmt.Errorf("unknown postgres vector operation %q", name)

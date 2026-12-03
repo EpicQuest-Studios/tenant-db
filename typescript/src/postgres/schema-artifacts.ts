@@ -139,9 +139,9 @@ function jsonObject(row: Record<string, unknown>): Record<string, JsonValue> {
 async function dependencyManifest(connection: PostgresLowLevelConnection, schemaName: string): Promise<readonly SharedDependencyEntry[]> {
   const rows = await connection.query<Record<string, unknown>>(
     `SELECT 'sequence' AS kind, c.relname AS name, pg_get_userbyid(c.relowner) AS owner, NULL::text AS version, jsonb_build_object('owner',pg_get_userbyid(c.relowner),'grantees',coalesce((SELECT jsonb_agg(jsonb_build_object('grantee',pg_get_userbyid(a.grantee),'privileges',a.privilege_type)) FROM aclexplode(c.relacl) a),'[]'::jsonb)) AS metadata
-     FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='S'
-     UNION ALL SELECT 'function', p.proname, pg_get_userbyid(p.proowner), NULL, jsonb_build_object('owner',pg_get_userbyid(p.proowner),'identityArguments',pg_get_function_identity_arguments(p.oid),'grantees',coalesce((SELECT jsonb_agg(jsonb_build_object('grantee',pg_get_userbyid(a.grantee),'privileges',a.privilege_type)) FROM aclexplode(p.proacl) a),'[]'::jsonb)) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1
-     UNION ALL SELECT 'type', t.typname, pg_get_userbyid(t.typowner), NULL, jsonb_build_object('owner',pg_get_userbyid(t.typowner)) FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname=$1 AND t.typtype IN ('e','c','d') AND NOT EXISTS(SELECT 1 FROM pg_class c WHERE c.reltype=t.oid)
+     FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='S' AND NOT EXISTS(SELECT 1 FROM pg_depend d WHERE d.objid=c.oid AND d.deptype='e')
+     UNION ALL SELECT 'function', p.proname, pg_get_userbyid(p.proowner), NULL, jsonb_build_object('owner',pg_get_userbyid(p.proowner),'identityArguments',pg_get_function_identity_arguments(p.oid),'grantees',coalesce((SELECT jsonb_agg(jsonb_build_object('grantee',pg_get_userbyid(a.grantee),'privileges',a.privilege_type)) FROM aclexplode(p.proacl) a),'[]'::jsonb)) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 AND p.prokind IN ('f','p') AND NOT EXISTS(SELECT 1 FROM pg_depend d WHERE d.objid=p.oid AND d.deptype='e')
+     UNION ALL SELECT 'type', t.typname, pg_get_userbyid(t.typowner), NULL, jsonb_build_object('owner',pg_get_userbyid(t.typowner)) FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname=$1 AND t.typtype IN ('e','c','d') AND NOT EXISTS(SELECT 1 FROM pg_class c WHERE c.reltype=t.oid AND c.relkind<>'c') AND NOT EXISTS(SELECT 1 FROM pg_depend d WHERE d.objid=t.oid AND d.deptype='e')
      UNION ALL SELECT 'extension', e.extname, 'internal', e.extversion, jsonb_build_object('owner','internal','schema',(SELECT nspname FROM pg_namespace WHERE oid=e.extnamespace)) FROM pg_extension e WHERE e.extname <> 'plpgsql'
      ORDER BY 1,2`,
     [schemaName],
@@ -189,7 +189,7 @@ async function captureSchemaDependencyEvidence(
   for (const row of tableRows) {
     const table = String(row.table_name);
     const count = (await connection.query<{ n: bigint }>(`SELECT count(*)::bigint AS n FROM ${quotePostgresQualifiedName(schemaName, table)}`))[0]?.n ?? 0n;
-    tables.push({ ...jsonObject(row), schema: schemaName, table, sourceRowCount: count.toString(), artifactRowCount: "0" });
+    tables.push({ ...jsonObject(row), schema: schemaName, table, sourceRowCount: count.toString(), artifactRowCount: "0", rowCount: "0" });
   }
   const grants = (await connection.query<Record<string, unknown>>(
     `SELECT * FROM (
@@ -209,6 +209,7 @@ async function captureSchemaDependencyEvidence(
   return {
     format: "postgres-shared-dependencies/v1",
     formatVersion: 1,
+    schema: schemaName,
     schemaName,
     tenantKey,
     generatedAt: new Date().toISOString(),
@@ -407,12 +408,7 @@ function normalizeSchemaText(value: unknown, from: string, to: string): unknown 
 
 function comparableEvidence(evidence: Record<string, unknown>, schemaName: string): Record<string, unknown> {
   const contained = (key: string) => asArray(evidence, key).filter((entry) => entry.contained_in_schema === true || entry.containedInSchema === true);
-  const tables = asArray(evidence, "tables").map((entry) => {
-    const copy = { ...entry };
-    delete copy.sourceRowCount;
-    delete copy.source_row_count;
-    return copy;
-  });
+  const tables = asArray(evidence, "tables").map((entry) => ({ schema: entry.schema, table: entry.table, owner: entry.owner, rowCount: entry.rowCount ?? entry.artifactRowCount ?? "0" }));
   return { schemaName, tables, functions: contained("functions"), sequences: contained("sequences"), types: contained("types"), grants: asArray(evidence, "grants") };
 }
 

@@ -130,6 +130,28 @@ func erasureCopyPropagation(now, until time.Time, artifacts artifactPropagationS
 	}
 }
 
+func copyPropagationAcceptable(propagation core.JSONObject, now time.Time) bool {
+	for _, raw := range propagation {
+		entry, ok := raw.(map[string]any)
+		if !ok {
+			return false
+		}
+		state, _ := entry["state"].(string)
+		if state == "" || state == string(core.CopyPropagationPending) || state == string(core.CopyPropagationInProgress) || state == string(core.CopyPropagationBlocked) {
+			return false
+		}
+		if state == string(core.CopyPropagationRetentionException) {
+			evidence, _ := entry["evidenceRef"].(string)
+			expiresText, _ := entry["retentionExceptionExpiresAt"].(string)
+			expires, err := core.ParseCanonicalTimestamp(expiresText)
+			if evidence == "" || err != nil || !expires.After(now) {
+				return false
+			}
+		}
+	}
+	return len(propagation) != 0
+}
+
 // propagateErasureToCatalogedArtifacts synchronously applies the local part of
 // artifact propagation before the tenant may be marked erased. file:// artifacts
 // that can be removed become purged; remote/external locators are durably marked
@@ -208,7 +230,7 @@ func propagateErasureToCatalogedArtifacts(ctx context.Context, cp *ControlPlane,
 	}
 	defer stateRows.Close()
 	classWorst := map[string]int{}
-	rank := map[string]int{string(core.CopyPropagationCompleted): 0, string(core.CopyPropagationRetentionException): 1, string(core.CopyPropagationInProgress): 2}
+	rank := map[string]int{string(core.CopyPropagationCompleted): 0, string(core.CopyPropagationRetentionException): 1, string(core.CopyPropagationPending): 2, string(core.CopyPropagationInProgress): 2, string(core.CopyPropagationBlocked): 2}
 	classOf := map[string]string{}
 	now := time.Now().UTC()
 	for stateRows.Next() {
@@ -219,7 +241,7 @@ func propagateErasureToCatalogedArtifacts(ctx context.Context, cp *ControlPlane,
 		}
 		summary.Total++
 		class := artifactCopyClass(purpose)
-		propagation := string(core.CopyPropagationInProgress)
+		propagation := string(core.CopyPropagationPending)
 		switch state {
 		case "purged":
 			summary.Purged++
@@ -251,7 +273,7 @@ func propagateErasureToCatalogedArtifacts(ctx context.Context, cp *ControlPlane,
 		case 1:
 			summary.ByCopyClass[class] = string(core.CopyPropagationRetentionException)
 		default:
-			summary.ByCopyClass[class] = string(core.CopyPropagationInProgress)
+			summary.ByCopyClass[class] = string(core.CopyPropagationPending)
 		}
 	}
 	return summary, nil
@@ -399,11 +421,6 @@ func (cp *ControlPlane) EraseTenant(ctx context.Context, options ErasureOptions)
 	if err != nil {
 		return nil, err
 	}
-	for class, state := range artifactSummary.ByCopyClass {
-		if state != string(core.CopyPropagationCompleted) && state != string(core.CopyPropagationRetentionException) {
-			return nil, core.NewError(core.ErrorCodeTenantStateConflict, op, "tenant cannot transition to erased because "+class+" propagation is not receipt-verified or validly retention-excepted", false)
-		}
-	}
 	evidence := map[string]any{"erasureId": erasureID, "tenantKey": string(options.TenantKey), "scope": "tenant", "tables": result.TablesCompleted, "rowsDeleted": fmt.Sprint(result.RowsDeleted)}
 	evidenceBytes, _ := json.Marshal(evidence)
 	sum := sha256.Sum256(evidenceBytes)
@@ -423,8 +440,11 @@ func (cp *ControlPlane) EraseTenant(ctx context.Context, options ErasureOptions)
 	if _, err := tx.Exec(ctx, `INSERT INTO tenantdb_control.privacy_tombstone(erasure_id,tenant_key,scope,suppression_required_until,evidence_hash,completed_at,record_version) VALUES($1::uuid,$2::uuid,'tenant',$3,$4,$5,1) ON CONFLICT(erasure_id) DO NOTHING`, erasureID, string(options.TenantKey), options.SuppressionRequiredUntil, hash, now); err != nil {
 		return nil, classifyPGError(op, err)
 	}
-	if _, err := tx.Exec(ctx, `UPDATE tenantdb_control.tenant_lifecycle SET state='erased',record_version=record_version+1,updated_at=now() WHERE tenant_key=$1::uuid`, string(options.TenantKey)); err != nil {
-		return nil, classifyPGError(op, err)
+	propagation := erasureCopyPropagation(now, options.SuppressionRequiredUntil, artifactSummary)
+	if copyPropagationAcceptable(propagation, now) {
+		if _, err := tx.Exec(ctx, `UPDATE tenantdb_control.tenant_lifecycle SET state='erased',record_version=record_version+1,updated_at=now() WHERE tenant_key=$1::uuid`, string(options.TenantKey)); err != nil {
+			return nil, classifyPGError(op, err)
+		}
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO tenantdb_control.control_audit_event(event_id,event_type,actor_ref,tenant_key,operation_id,outcome,created_at,privacy_class,evidence_hash) VALUES($1,'postgres.erasure.completed','tenantdb_control',$2::uuid,$3,'success',$4,'pseudonymous',$5) ON CONFLICT(event_id) DO NOTHING`, erasureID, string(options.TenantKey), erasureID, now, hash); err != nil {
 		return nil, classifyPGError(op, err)
@@ -433,7 +453,10 @@ func (cp *ControlPlane) EraseTenant(ctx context.Context, options ErasureOptions)
 		return nil, classifyPGError(op, err)
 	}
 	committed = true
-	result.Receipt = core.ErasureReceipt{ErasureId: core.ErasureId(erasureID), TenantKey: &options.TenantKey, Scope: core.ErasureScopeTenant, State: core.ErasureCompleted, CopyPropagation: erasureCopyPropagation(now, options.SuppressionRequiredUntil, artifactSummary), EvidenceHash: hash, SuppressionRequiredUntil: options.SuppressionRequiredUntil, BestEffortPhysical: true, CompletedAt: now}
+	if !copyPropagationAcceptable(propagation, now) {
+		return nil, core.NewError(core.ErrorCodeTenantStateConflict, op, "tenant cannot transition to erased because artifact propagation is not receipt-verified or validly retention-excepted", false)
+	}
+	result.Receipt = core.ErasureReceipt{ErasureId: core.ErasureId(erasureID), TenantKey: &options.TenantKey, Scope: core.ErasureScopeTenant, State: core.ErasureCompleted, CopyPropagation: propagation, EvidenceHash: hash, SuppressionRequiredUntil: options.SuppressionRequiredUntil, BestEffortPhysical: true, CompletedAt: now}
 	return result, nil
 }
 
