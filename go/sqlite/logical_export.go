@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -849,4 +851,306 @@ func (d *Database) ExportTenantLogicalBundle(ctx context.Context, targetPath str
 		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, op, "validated tar member count mismatch", false)
 	}
 	return report, fsyncDir(filepath.Dir(targetPath))
+}
+
+type logicalBundleManifest struct {
+	Format           string `json:"format"`
+	InventoryVersion string `json:"inventoryVersion"`
+	Tables           []struct {
+		Table           string `json:"table"`
+		TenantKeyColumn string `json:"tenantKeyColumn"`
+		Member          string `json:"member"`
+		RowCount        int64  `json:"rowCount"`
+		Sha256          string `json:"sha256"`
+		SchemaSQL       string `json:"schemaSql"`
+	} `json:"tables"`
+}
+
+func decodeLogicalCSVValue(text string, declaredType string) (any, error) {
+	upper := strings.ToUpper(declaredType)
+	switch {
+	case strings.Contains(upper, "INT"):
+		if text == "" {
+			return nil, nil
+		}
+		return strconv.ParseInt(text, 10, 64)
+	case strings.Contains(upper, "REAL") || strings.Contains(upper, "FLOA") || strings.Contains(upper, "DOUB"):
+		if text == "" {
+			return nil, nil
+		}
+		return strconv.ParseFloat(text, 64)
+	case strings.Contains(upper, "BLOB"):
+		if text == "" {
+			return nil, nil
+		}
+		if !strings.HasPrefix(text, "\\x") {
+			return nil, fmt.Errorf("blob value is not tdbtar1 hex lexical form")
+		}
+		return hex.DecodeString(text[2:])
+	case strings.Contains(upper, "BOOL"):
+		if text == "" {
+			return nil, nil
+		}
+		return text == "1" || strings.EqualFold(text, "true"), nil
+	default:
+		// CSV has no distinct empty-string/NULL lexical form in this profile.
+		// Text values round-trip as text; SQL NULL is represented only for
+		// numerically/blob-typed columns above.
+		return text, nil
+	}
+}
+
+// MaterializeLogicalExportBundle converts a validated tdbtar1 logical table
+// bundle produced by ExportTenantLogicalBundle into a tenant-scoped SQLite
+// database image at the same path. Import executes the manifest's portable
+// table schema and inserts rows through SQLite typed parameters; no SQL text
+// is interpolated. The resulting image carries tenant-db identity/schema
+// metadata and is checkpointed as a normal self-contained SQLite payload.
+func MaterializeLogicalExportBundle(ctx context.Context, targetPath string, cfg Config, identity IdentityMetadata, schemaState SchemaStateMetadata) error {
+	op := "sqlite.query.logical-export-import"
+	ctx = contextOrBackground(ctx)
+	if err := validateIdentityMetadata(identity); err != nil {
+		return err
+	}
+	if identity.Isolation != core.IsolationSQLiteDatabase || identity.TenantKey == nil {
+		return fmt.Errorf("logical import target identity must be tenant-scoped sqlite-database metadata")
+	}
+	validated, err := os.Open(targetPath)
+	if err != nil {
+		return err
+	}
+	_, validateErr := core.ValidateTDBTAR1(validated)
+	closeValidateErr := validated.Close()
+	if validateErr != nil {
+		return validateErr
+	}
+	if closeValidateErr != nil {
+		return closeValidateErr
+	}
+	// Keep the tar bytes while replacing targetPath with the materialized SQLite
+	// image. The temporary copy is operation-local and removed in all exits.
+	tarCopy := targetPath + ".tdbtar-import.tmp"
+	in, err := os.Open(targetPath)
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(tarCopy, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		_ = in.Close()
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	syncErr := error(nil)
+	if copyErr == nil {
+		syncErr = out.Sync()
+	}
+	closeOutErr := out.Close()
+	closeInErr := in.Close()
+	if copyErr != nil || syncErr != nil || closeOutErr != nil || closeInErr != nil {
+		_ = os.Remove(tarCopy)
+		return firstNonNil(copyErr, syncErr, closeOutErr, closeInErr)
+	}
+	if err := os.Remove(targetPath); err != nil {
+		_ = os.Remove(tarCopy)
+		return err
+	}
+	defer os.Remove(tarCopy)
+
+	db, err := OpenInitializedFile(ctx, targetPath, cfg, identity, schemaState)
+	if err != nil {
+		return err
+	}
+	cleanupImage := func(err error) error {
+		_ = db.Close()
+		_ = os.Remove(targetPath)
+		_ = os.Remove(targetPath + "-wal")
+		_ = os.Remove(targetPath + "-shm")
+		return err
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return cleanupImage(err)
+	}
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		_ = conn.Close()
+		return cleanupImage(classifyDriverError(op+".begin", err))
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+
+	tarFile, err := os.Open(tarCopy)
+	if err != nil {
+		_ = conn.Close()
+		return cleanupImage(err)
+	}
+	tr := tar.NewReader(tarFile)
+	header, err := tr.Next()
+	if err != nil || header.Name != "manifest.json" {
+		_ = tarFile.Close()
+		_ = conn.Close()
+		return cleanupImage(core.NewError(core.ErrorCodeArtifactCorrupt, op, "logical bundle manifest member is missing or unordered", false))
+	}
+	manifestBytes, err := io.ReadAll(tr)
+	if err != nil {
+		_ = tarFile.Close()
+		_ = conn.Close()
+		return cleanupImage(err)
+	}
+	var manifest logicalBundleManifest
+	if err := core.UnmarshalCanonical(manifestBytes, &manifest); err != nil || manifest.Format != "tdbtar1" {
+		_ = tarFile.Close()
+		_ = conn.Close()
+		return cleanupImage(core.NewError(core.ErrorCodeArtifactFormatUnsupported, op, "logical bundle manifest is malformed", false))
+	}
+
+	insertedTotal := int64(0)
+	for index, table := range manifest.Tables {
+		expectedMember := fmt.Sprintf("tables/%06d.csv", index+1)
+		header, err := tr.Next()
+		if err != nil || header.Name != expectedMember || table.Member != expectedMember {
+			_ = tarFile.Close()
+			_ = conn.Close()
+			return cleanupImage(core.NewError(core.ErrorCodeArtifactCorrupt, op, "logical bundle table member is missing or unordered", false))
+		}
+		if strings.TrimSpace(table.SchemaSQL) == "" {
+			_ = tarFile.Close()
+			_ = conn.Close()
+			return cleanupImage(core.NewError(core.ErrorCodeArtifactFormatUnsupported, op, "logical bundle table schema is empty", false))
+		}
+		if _, err := conn.ExecContext(ctx, table.SchemaSQL); err != nil {
+			_ = tarFile.Close()
+			_ = conn.Close()
+			return cleanupImage(classifyDriverError(op+".schema", err))
+		}
+		quotedTable, err := QuoteSQLiteIdentifier(table.Table)
+		if err != nil {
+			_ = tarFile.Close()
+			_ = conn.Close()
+			return cleanupImage(err)
+		}
+		columnTypes := make(map[string]string)
+		typeRows, err := conn.QueryContext(ctx, "SELECT name,type FROM pragma_table_info("+quoteSQLiteString(table.Table)+") ORDER BY cid")
+		if err != nil {
+			_ = tarFile.Close()
+			_ = conn.Close()
+			return cleanupImage(classifyDriverError(op+".types", err))
+		}
+		for typeRows.Next() {
+			var name, typ string
+			if err := typeRows.Scan(&name, &typ); err != nil {
+				_ = typeRows.Close()
+				_ = tarFile.Close()
+				_ = conn.Close()
+				return cleanupImage(err)
+			}
+			columnTypes[name] = typ
+		}
+		if err := typeRows.Close(); err != nil {
+			_ = tarFile.Close()
+			_ = conn.Close()
+			return cleanupImage(err)
+		}
+
+		reader := csv.NewReader(tr)
+		columns, err := reader.Read()
+		if err != nil {
+			_ = tarFile.Close()
+			_ = conn.Close()
+			return cleanupImage(core.NewError(core.ErrorCodeArtifactCorrupt, op, "logical bundle table CSV header is missing", false))
+		}
+		quotedColumns := make([]string, len(columns))
+		placeholders := make([]string, len(columns))
+		for i, column := range columns {
+			if _, ok := columnTypes[column]; !ok {
+				_ = tarFile.Close()
+				_ = conn.Close()
+				return cleanupImage(core.NewError(core.ErrorCodeArtifactCorrupt, op, "logical bundle CSV column is absent from schema", false))
+			}
+			quotedColumns[i], err = QuoteSQLiteIdentifier(column)
+			if err != nil {
+				_ = tarFile.Close()
+				_ = conn.Close()
+				return cleanupImage(err)
+			}
+			placeholders[i] = "?"
+		}
+		insertSQL := "INSERT INTO " + quotedTable + "(" + strings.Join(quotedColumns, ",") + ") VALUES(" + strings.Join(placeholders, ",") + ")"
+		var inserted int64
+		for {
+			record, err := reader.Read()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				_ = tarFile.Close()
+				_ = conn.Close()
+				return cleanupImage(core.NewError(core.ErrorCodeArtifactCorrupt, op, "logical bundle table CSV is malformed", false))
+			}
+			if len(record) != len(columns) {
+				_ = tarFile.Close()
+				_ = conn.Close()
+				return cleanupImage(core.NewError(core.ErrorCodeArtifactCorrupt, op, "logical bundle CSV row width mismatch", false))
+			}
+			values := make([]any, len(record))
+			for i, text := range record {
+				values[i], err = decodeLogicalCSVValue(text, columnTypes[columns[i]])
+				if err != nil {
+					_ = tarFile.Close()
+					_ = conn.Close()
+					return cleanupImage(core.NewError(core.ErrorCodeArtifactCorrupt, op, "logical bundle CSV scalar lexical form is invalid", false))
+				}
+			}
+			if _, err := conn.ExecContext(ctx, insertSQL, values...); err != nil {
+				_ = tarFile.Close()
+				_ = conn.Close()
+				return cleanupImage(classifyDriverError(op+".insert", err))
+			}
+			inserted++
+		}
+		if inserted != table.RowCount {
+			_ = tarFile.Close()
+			_ = conn.Close()
+			return cleanupImage(core.NewError(core.ErrorCodeArtifactCorrupt, op, "logical bundle row-count evidence mismatch", false))
+		}
+		insertedTotal += inserted
+	}
+	if _, err := tr.Next(); err != io.EOF {
+		_ = tarFile.Close()
+		_ = conn.Close()
+		return cleanupImage(core.NewError(core.ErrorCodeArtifactCorrupt, op, "logical bundle has unexpected trailing members", false))
+	}
+	if err := tarFile.Close(); err != nil {
+		_ = conn.Close()
+		return cleanupImage(err)
+	}
+	if insertedTotal < 0 {
+		_ = conn.Close()
+		return cleanupImage(fmt.Errorf("invalid logical row count"))
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		_ = conn.Close()
+		return cleanupImage(classifyDriverError(op+".commit", err))
+	}
+	committed = true
+	if err := conn.Close(); err != nil {
+		return cleanupImage(err)
+	}
+	if err := db.Close(); err != nil {
+		return err
+	}
+	_, _, _, err = FinalizeStagedSQLiteImage(ctx, targetPath, cfg, &identity, IntegrityQuick)
+	return err
+}
+
+func firstNonNil(errs ...error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }

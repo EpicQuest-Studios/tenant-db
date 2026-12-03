@@ -255,6 +255,47 @@ func (s *Standalone) CancelLifecycleOperation(ctx context.Context, operationID c
 	return updated, nil
 }
 
+// RecoverInterruptedOperations fails every durable non-terminal lifecycle
+// operation after a process restart. Recovery is deliberately conservative:
+// an interrupted archive/export is backup evidence failure, an interrupted
+// restore is restore failure, and all other lifecycle kinds use the generic
+// tenant-state conflict code. Retrying the original idempotency key remains
+// possible after this terminal failure evidence is installed.
+func (s *Standalone) RecoverInterruptedOperations(ctx context.Context) ([]core.LifecycleOperationRecord, error) {
+	page, err := s.Store.ListLifecycleOperations(ctx, core.LifecycleOperationFilter{
+		States: []core.LifecycleOperationState{
+			core.LifecycleOperationPending, core.LifecycleOperationRunning,
+			core.LifecycleOperationBlocked, core.LifecycleOperationWaitingApproval,
+		},
+	}, core.PageRequest{Limit: ptr(500)})
+	if err != nil {
+		return nil, err
+	}
+	recovered := make([]core.LifecycleOperationRecord, 0, len(page.Items))
+	for _, operation := range page.Items {
+		code := core.ErrorCodeTenantStateConflict
+		switch operation.Kind {
+		case core.LifecycleOperationArchive, core.LifecycleOperationExport:
+			code = core.ErrorCodeBackupFailed
+		case core.LifecycleOperationRestore:
+			code = core.ErrorCodeRestoreFailed
+		}
+		updated, err := s.Store.CompareAndSwapLifecycleOperation(ctx, operation.OperationId, operation.RecordVersion, core.Transition{
+			ExpectedState: string(operation.State), TargetState: string(core.LifecycleOperationFailed),
+			Evidence: map[string]any{"errorCode": string(code)},
+		})
+		if err != nil {
+			reloaded, loadErr := s.Store.GetLifecycleOperation(ctx, operation.OperationId)
+			if loadErr != nil {
+				return nil, err
+			}
+			updated = reloaded
+		}
+		recovered = append(recovered, *updated)
+	}
+	return recovered, nil
+}
+
 func (s *Standalone) emitAudit(ctx context.Context, eventType, actorRef string, outcome core.AuditOutcome, privacyClass core.AuditPrivacyClass, evidence map[string]any) error {
 	if s.Audit == nil {
 		return nil

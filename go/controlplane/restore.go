@@ -241,7 +241,36 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 			}
 		}
 		// Validate the source image before rewrite; rewrite only metadata identity
-		// and then revalidate the exact target evidence.
+		// and then revalidate the exact target evidence. sqlite-query logical
+		// exports are portable tdbtar1 table bundles rather than SQLite images, so
+		// they are first materialized into a tenant-scoped image using the target
+		// identity the restore will publish.
+		logicalExport := manifest.ArtifactKind == core.ArtifactKindSQLiteLogicalExport
+		if logicalExport {
+			logicalSchemaUnitID := options.SchemaUnitID
+			if logicalSchemaUnitID == "" {
+				logicalSchemaUnitID = core.SchemaUnitId("sqlite-db/" + string(newDatabaseID))
+			}
+			generation := int64(1)
+			if options.Kind != core.RestoreKindExportImport && tenant != nil {
+				generation = tenant.LifecycleGeneration
+			}
+			nowMS := time.Now().UTC().UnixMilli()
+			applied := int64(1)
+			logicalIdentity := sqlite.IdentityMetadata{
+				NamespaceID: s.cfg.NamespaceID, ShardID: shardID, DatabaseID: newDatabaseID,
+				TenantKey: &newTenantKey, Isolation: core.IsolationSQLiteDatabase,
+				LifecycleGeneration: generation, MetadataVersion: sqlite.TenantDBMetadataVersion,
+				CreatedAtUnixMillis: nowMS,
+			}
+			logicalSchemaState := sqlite.SchemaStateMetadata{
+				SchemaUnitID: logicalSchemaUnitID, TargetSchemaVersion: 1, AppliedSchemaVersion: &applied,
+				MinimumToleratedSchemaVersion: 0, State: "current", UpdatedAtUnixMillis: nowMS,
+			}
+			if err := sqlite.MaterializeLogicalExportBundle(opCtx, staging, s.Manager.Config(), logicalIdentity, logicalSchemaState); err != nil {
+				return nil, checkpoint, err
+			}
+		}
 		sourceIdentity, schemaState, err := sqlite.ReadMetadataFile(opCtx, staging, s.Manager.Config())
 		if err != nil {
 			return nil, checkpoint, err
@@ -258,6 +287,10 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 			}
 		}
 		targetIdentity := sourceIdentity
+		// Namespace identity is deployment-local. A portable artifact imported into
+		// this control plane adopts the local namespace even when it was produced by
+		// another namespace/language binding.
+		targetIdentity.NamespaceID = s.cfg.NamespaceID
 		targetIdentity.DatabaseID = newDatabaseID
 		targetIdentity.TenantKey = &newTenantKey
 		targetIdentity.Isolation = core.IsolationSQLiteDatabase

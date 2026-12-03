@@ -70,6 +70,47 @@ func propagationEvidenceHash(propagation core.JSONObject) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// PurgeTenantArtifacts durably purges artifact payloads and revokes download
+// grants for one already-deleted tenant without purging the tenant metadata
+// record itself. force=true overrides artifact retention windows after the
+// tenant has reached a terminal deletion state; legal holds always fail closed.
+func (s *Standalone) PurgeTenantArtifacts(ctx context.Context, tenantKey core.TenantKey, actorRef, reason, idempotencyKey string, force bool) (*core.LifecycleOperationRecord, error) {
+	opName := "controlplane.artifacts.purge"
+	tenant, err := s.Store.GetTenantByKey(ctx, tenantKey)
+	if err != nil {
+		return nil, err
+	}
+	if tenant.State != core.TenantDeleted && tenant.State != core.TenantErased && tenant.State != core.TenantPurged {
+		return nil, lifecycleError(opName, tenant.State)
+	}
+	if !force {
+		page, listErr := s.Store.ListArtifacts(ctx, core.ArtifactFilter{TenantKey: &tenantKey}, core.PageRequest{})
+		if listErr != nil {
+			return nil, listErr
+		}
+		for _, artifact := range page.Items {
+			if artifact.State == core.ArtifactStateAvailable && artifact.RetainUntil != nil && time.Now().Before(*artifact.RetainUntil) {
+				return nil, core.NewError(core.ErrorCodeRetentionNotExpired, opName, "artifact retention has not expired", true)
+			}
+		}
+	}
+	operation, err := s.beginLifecycleOperation(ctx, tenantKey, core.LifecycleOperationPurge, idempotencyKey, actorRef, reason, tenant.State, core.JSONObject{})
+	if err != nil {
+		return nil, err
+	}
+	return s.runLifecycleOperation(ctx, operation, func(opCtx context.Context, operation *core.LifecycleOperationRecord) ([]core.ArtifactId, core.JSONObject, error) {
+		checkpoint := operation.Checkpoint
+		if checkpoint == nil {
+			checkpoint = core.JSONObject{}
+		}
+		if err := s.purgeTenantArtifacts(opCtx, tenantKey, map[string]any{"operationId": string(operation.OperationId)}); err != nil {
+			return nil, checkpoint, err
+		}
+		_ = s.emitAudit(opCtx, "tenant.artifacts.purged", actorRef, core.AuditOutcomeSuccess, core.AuditPrivacyControlPlaneConfidential, map[string]any{"operationId": string(operation.OperationId), "tenantKey": string(tenantKey)})
+		return nil, checkpoint, nil
+	})
+}
+
 func (s *Standalone) purgeTenantArtifacts(ctx context.Context, tenantKey core.TenantKey, evidence map[string]any) error {
 	page, err := s.Store.ListArtifacts(ctx, core.ArtifactFilter{TenantKey: &tenantKey}, core.PageRequest{})
 	if err != nil {
