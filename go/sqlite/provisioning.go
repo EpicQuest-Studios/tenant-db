@@ -232,9 +232,12 @@ func ValidateDatabaseFile(ctx context.Context, path string, cfg Config, expected
 	if err := applyRequiredPragmas(ctx, conn, cfg, false); err != nil {
 		_ = conn.Close()
 		_ = db.Close()
-		return err
+		return validationError("sqlite.validate.pragmas", err)
 	}
 	err = ValidateMetadata(ctx, conn, expected)
+	if err != nil {
+		err = validationError("sqlite.validate.metadata", err)
+	}
 	closeErr := conn.Close()
 	dbErr := db.Close()
 	return errors.Join(err, closeErr, dbErr)

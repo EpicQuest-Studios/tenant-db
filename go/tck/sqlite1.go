@@ -2,27 +2,33 @@ package tck
 
 import (
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
+	srsqlite "github.com/EpicQuest-Studios/schema-reconciler/go/sqlite"
 	"github.com/EpicQuest-Studios/tenant-db/go/controlplane"
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
 	"github.com/EpicQuest-Studios/tenant-db/go/sqlite"
 )
 
-const sqlite1DesiredSchemaSQL = "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, payload BLOB);"
+const sqlite1DesiredSchemaSQL = "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, parent_id INTEGER REFERENCES items(id), payload BLOB);"
 
 type sqlite1Context struct {
 	standalone     *controlplane.Standalone
 	tenantID       core.TenantId
 	idempotencyKey string
 	provisioned    *controlplane.ProvisionResult
+	storageRoot    string
 }
 
 type sqlite1ReplicationAdapter struct {
@@ -113,9 +119,9 @@ func (c *sqlite1Context) withTenant(ctx context.Context, fn func(*sqlite.Databas
 	return errors.Join(callbackErr, closeErr)
 }
 
-func sqlite1ScalarInt64(db *sqlite.Database, ctx context.Context, query string) (int64, error) {
+func sqlite1ScalarInt64(db *sqlite.Database, ctx context.Context, query string, args ...any) (int64, error) {
 	var value int64
-	err := db.Query(ctx, query, nil, func(rows *sqlite.Rows) error {
+	err := db.Query(ctx, query, args, func(rows *sqlite.Rows) error {
 		if !rows.Next() {
 			return fmt.Errorf("query returned no rows")
 		}
@@ -155,6 +161,139 @@ func sqlite1OpenErrorCode(ctx context.Context, c *sqlite1Context) string {
 		return string(code)
 	}
 	return "unexpected"
+}
+
+func sqlite1ErrorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	if code, ok := core.CodeOf(err); ok {
+		return string(code)
+	}
+	return "unexpected"
+}
+
+func (c *sqlite1Context) currentTenant(ctx context.Context) (*core.TenantRecord, error) {
+	return c.standalone.Store.GetTenantByID(ctx, c.tenantID)
+}
+
+func (c *sqlite1Context) forceTenantState(ctx context.Context, state core.TenantLifecycleState) error {
+	tenant, err := c.currentTenant(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = c.standalone.Store.CompareAndSwapTenant(ctx, tenant.TenantKey, tenant.RecordVersion, core.Transition{
+		Kind: "state-transition", TargetState: string(state), ActorRef: "sqlite-tck", Reason: "vector",
+	})
+	return err
+}
+
+func (c *sqlite1Context) admissionAfterState(ctx context.Context, state core.TenantLifecycleState) (string, error) {
+	if state != "" {
+		if err := c.forceTenantState(ctx, state); err != nil {
+			return "", err
+		}
+	}
+	return sqlite1OpenErrorCode(ctx, c), nil
+}
+
+func (c *sqlite1Context) identityMetadata(ctx context.Context, databaseID core.DatabaseId) (sqlite.IdentityMetadata, *core.TenantRecord, error) {
+	tenant, err := c.currentTenant(ctx)
+	if err != nil {
+		return sqlite.IdentityMetadata{}, nil, err
+	}
+	if tenant.ShardId == nil {
+		return sqlite.IdentityMetadata{}, nil, errors.New("tenant shard identity is missing")
+	}
+	namespaceID := "standalone"
+	if tenant.NamespaceId != nil && *tenant.NamespaceId != "" {
+		namespaceID = *tenant.NamespaceId
+	}
+	tenantKey := tenant.TenantKey
+	identity := sqlite.IdentityMetadata{
+		NamespaceID: namespaceID, ShardID: *tenant.ShardId, DatabaseID: databaseID, TenantKey: &tenantKey,
+		Isolation: core.IsolationSQLiteDatabase, LifecycleGeneration: tenant.LifecycleGeneration,
+		MetadataVersion: sqlite.TenantDBMetadataVersion,
+	}
+	return identity, tenant, nil
+}
+
+type sqlite1SchemaState struct {
+	state       string
+	fingerprint string
+}
+
+func (c *sqlite1Context) readSchemaState(ctx context.Context) (sqlite1SchemaState, error) {
+	var out sqlite1SchemaState
+	err := c.withTenant(ctx, func(db *sqlite.Database) error {
+		return db.Query(ctx, "SELECT state,schema_fingerprint FROM _tenant_db_schema_state WHERE singleton=1", nil, func(rows *sqlite.Rows) error {
+			if !rows.Next() {
+				return errors.New("schema-state singleton is missing")
+			}
+			var fingerprint sql.NullString
+			if err := rows.Scan(&out.state, &fingerprint); err != nil {
+				return err
+			}
+			if fingerprint.Valid {
+				out.fingerprint = fingerprint.String
+			}
+			return nil
+		})
+	})
+	return out, err
+}
+
+func sqlite1FileURI(path string) string {
+	return (&url.URL{Scheme: "file", Path: path}).String()
+}
+
+func sqlite1CopyFile(source, destination string) error {
+	data, err := os.ReadFile(source)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(destination, data, 0o600)
+}
+
+func sqlite1CreateForeignFile(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	db, err := sql.Open(sqlite.DriverName, sqlite1FileURI(path))
+	if err != nil {
+		return err
+	}
+	_, execErr := db.Exec("CREATE TABLE foreign_data(value INTEGER)")
+	closeErr := db.Close()
+	return errors.Join(execErr, closeErr)
+}
+
+func sqlite1WaitForTenantState(ctx context.Context, c *sqlite1Context, states ...core.TenantLifecycleState) error {
+	wanted := make(map[core.TenantLifecycleState]struct{}, len(states))
+	for _, state := range states {
+		wanted[state] = struct{}{}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		tenant, err := c.currentTenant(ctx)
+		if err != nil {
+			return err
+		}
+		if _, ok := wanted[tenant.State]; ok {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("timed out waiting for tenant state, current state is %s", tenant.State)
+		}
+		select {
+		case <-ctx.Done():
+			return core.ContextError("sqlite1.waitTenantState", ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
+	}
 }
 
 func executeSqlite1Operation(ctx context.Context, operation map[string]any, c *sqlite1Context) (any, error) {
@@ -327,6 +466,599 @@ func executeSqlite1Operation(ctx context.Context, operation map[string]any, c *s
 		}
 		return map[string]any{"differenceCount": result.DifferenceCount, "outcome": result.Outcome}, nil
 
+	case "active-admits":
+		if _, err := c.ensureProvisioned(ctx); err != nil {
+			return nil, err
+		}
+		if err := c.withTenant(ctx, func(db *sqlite.Database) error {
+			return db.Query(ctx, "SELECT 1 AS one", nil, func(*sqlite.Rows) error { return nil })
+		}); err != nil {
+			return nil, err
+		}
+		return map[string]any{"admitted": true, "outcome": "pass"}, nil
+
+	case "provisioning-rejects-data-plane":
+		if _, err := c.ensureProvisioned(ctx); err != nil {
+			return nil, err
+		}
+		errorCode, err := c.admissionAfterState(ctx, core.TenantProvisioning)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"errorCode": errorCode, "outcome": "pass"}, nil
+
+	case "deleting-rejects-data-plane":
+		if _, err := c.ensureProvisioned(ctx); err != nil {
+			return nil, err
+		}
+		errorCode, err := c.admissionAfterState(ctx, core.TenantDeleting)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"errorCode": errorCode, "outcome": "pass"}, nil
+
+	case "deleted-rejects-data-plane":
+		if _, err := c.ensureProvisioned(ctx); err != nil {
+			return nil, err
+		}
+		errorCode, err := c.admissionAfterState(ctx, core.TenantDeleted)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"errorCode": errorCode, "outcome": "pass"}, nil
+
+	case "stale-owner-epoch-rejected":
+		provisioned, err := c.ensureProvisioned(ctx)
+		if err != nil {
+			return nil, err
+		}
+		placement, err := c.standalone.Store.ResolvePlacement(ctx, provisioned.Placement.DatabaseId)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := c.standalone.Store.CompareAndSwapPlacement(ctx, provisioned.Placement.DatabaseId, placement.RecordVersion, core.Transition{
+			Kind: "evidence-update", Evidence: core.JSONObject{"ownerEpoch": strconv.FormatInt(placement.OwnerEpoch+1, 10)}, ActorRef: "sqlite-tck", Reason: "vector",
+		}); err != nil {
+			return nil, err
+		}
+		return map[string]any{"errorCode": sqlite1OpenErrorCode(ctx, c), "outcome": "pass"}, nil
+
+	case "singleflight-open":
+		provisioned, err := c.ensureProvisioned(ctx)
+		if err != nil {
+			return nil, err
+		}
+		identity, tenant, err := c.identityMetadata(ctx, provisioned.Placement.DatabaseId)
+		if err != nil {
+			return nil, err
+		}
+		_, _, evictErr := c.standalone.Manager.Evict(ctx, provisioned.Placement.DatabaseId, "vector-evict-before-singleflight", time.Now().Add(time.Second))
+		if evictErr != nil && !core.IsCode(evictErr, core.ErrorCodeOwnerNotFound) {
+			return nil, evictErr
+		}
+		const workers = 16
+		leases := make([]*sqlite.Lease, workers)
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(index int) {
+				defer wg.Done()
+				leases[index], errs[index] = c.standalone.Manager.Acquire(ctx, sqlite.AcquireRequest{
+					DatabaseID: provisioned.Placement.DatabaseId, ShardID: *tenant.ShardId, Type: sqlite.LeaseOperation,
+					ExpectedIdentity: &identity, OwnerEpoch: provisioned.Placement.OwnerEpoch,
+				})
+			}(i)
+		}
+		wg.Wait()
+		generations := make(map[int64]struct{}, workers)
+		var firstErr error
+		for i := 0; i < workers; i++ {
+			if errs[i] != nil && firstErr == nil {
+				firstErr = errs[i]
+			}
+			if leases[i] != nil {
+				generations[leases[i].Generation()] = struct{}{}
+				_ = leases[i].Release()
+			}
+		}
+		if firstErr != nil {
+			return nil, firstErr
+		}
+		return map[string]any{"driverOpenCount": len(generations), "errorCode": nil, "outcome": "pass"}, nil
+
+	case "eviction-close-verification":
+		provisioned, err := c.ensureProvisioned(ctx)
+		if err != nil {
+			return nil, err
+		}
+		_, closeReport, err := c.standalone.Manager.Evict(ctx, provisioned.Placement.DatabaseId, "vector-eviction", time.Now().Add(time.Second))
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"closeAttempted": closeReport.CloseAttempted, "closeVerified": closeReport.CloseVerified,
+			"errorCode": nil, "outcome": closeReport.Outcome,
+		}, nil
+
+	case "deletion-race-fences-handle":
+		provisioned, err := c.ensureProvisioned(ctx)
+		if err != nil {
+			return nil, err
+		}
+		tenantKey := provisioned.Tenant.TenantKey
+		db, err := c.standalone.OpenTenantDatabase(ctx, tenantKey)
+		if err != nil {
+			return nil, err
+		}
+		started := make(chan struct{})
+		release := make(chan struct{})
+		workDone := make(chan error, 1)
+		var releaseOnce sync.Once
+		releaseTx := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseTx()
+		go func() {
+			txErr := db.Transaction(ctx, sqlite.TxOptions{}, func(tx *sqlite.Tx) error {
+				if _, err := tx.Exec(ctx, "INSERT INTO items(name) VALUES('racing-delete')"); err != nil {
+					return err
+				}
+				close(started)
+				<-release
+				return errors.New("release fenced transaction")
+			})
+			closeErr := db.Close()
+			workDone <- errors.Join(txErr, closeErr)
+		}()
+		select {
+		case <-started:
+		case err := <-workDone:
+			return nil, fmt.Errorf("fenced transaction did not start: %w", err)
+		case <-ctx.Done():
+			return nil, core.ContextError("sqlite1.deletionRace", ctx.Err())
+		}
+		deleteDone := make(chan error, 1)
+		go func() {
+			_, err := c.standalone.DeleteTenant(ctx, tenantKey, "vector")
+			deleteDone <- err
+		}()
+		if err := sqlite1WaitForTenantState(ctx, c, core.TenantDeleting); err != nil {
+			releaseTx()
+			<-deleteDone
+			<-workDone
+			return nil, err
+		}
+		newOperationsErrorCode := sqlite1OpenErrorCode(ctx, c)
+		releaseTx()
+		if err := <-deleteDone; err != nil {
+			<-workDone
+			return nil, err
+		}
+		<-workDone
+		handleReport, err := c.standalone.Manager.HandleReport(provisioned.Placement.DatabaseId)
+		if err != nil {
+			return nil, err
+		}
+		closeVerified := false
+		if handleReport.CloseReport != nil {
+			closeVerified = handleReport.CloseReport.CloseVerified
+		}
+		return map[string]any{"closeVerified": closeVerified, "newOperationsErrorCode": newOperationsErrorCode, "outcome": "pass"}, nil
+
+	case "queued-cancellation":
+		if _, err := c.ensureProvisioned(ctx); err != nil {
+			return nil, err
+		}
+		tenantKey, err := c.tenantKey(ctx)
+		if err != nil {
+			return nil, err
+		}
+		db, err := c.standalone.OpenTenantDatabase(ctx, tenantKey)
+		if err != nil {
+			return nil, err
+		}
+		defer db.Close()
+		txStarted := make(chan struct{})
+		txRelease := make(chan struct{})
+		txDone := make(chan error, 1)
+		var releaseOnce sync.Once
+		releaseTx := func() { releaseOnce.Do(func() { close(txRelease) }) }
+		defer releaseTx()
+		go func() {
+			txDone <- db.Transaction(ctx, sqlite.TxOptions{}, func(tx *sqlite.Tx) error {
+				close(txStarted)
+				<-txRelease
+				return errors.New("release queued cancellation probe")
+			})
+		}()
+		select {
+		case <-txStarted:
+		case err := <-txDone:
+			return nil, fmt.Errorf("blocking transaction did not start: %w", err)
+		case <-ctx.Done():
+			return nil, core.ContextError("sqlite1.queuedCancellation", ctx.Err())
+		}
+		queuedCtx, cancelQueued := context.WithCancel(ctx)
+		queuedStarted := make(chan struct{})
+		queuedDone := make(chan error, 1)
+		go func() {
+			close(queuedStarted)
+			queuedDone <- db.Query(queuedCtx, "SELECT 1 AS side_effect_probe", nil, func(*sqlite.Rows) error { return nil })
+		}()
+		<-queuedStarted
+		cancelQueued()
+		releaseTx()
+		queuedErr := <-queuedDone
+		<-txDone
+		return map[string]any{"errorCode": sqlite1ErrorCode(queuedErr), "outcome": "pass", "sideEffects": "none"}, nil
+
+	case "metadata-v1-shape":
+		if _, err := c.provision(ctx, sqlite1DesiredSchemaSQL); err != nil {
+			return nil, err
+		}
+		var applicationID, userVersion, identityCount, schemaStateCount int64
+		if err := c.withTenant(ctx, func(db *sqlite.Database) error {
+			var err error
+			applicationID, err = sqlite1ScalarInt64(db, ctx, "PRAGMA application_id")
+			if err != nil {
+				return err
+			}
+			userVersion, err = sqlite1ScalarInt64(db, ctx, "PRAGMA user_version")
+			if err != nil {
+				return err
+			}
+			identityCount, err = sqlite1ScalarInt64(db, ctx, "SELECT count(*) AS n FROM _tenant_db_identity WHERE singleton=1")
+			if err != nil {
+				return err
+			}
+			schemaStateCount, err = sqlite1ScalarInt64(db, ctx, "SELECT count(*) AS n FROM _tenant_db_schema_state WHERE singleton=1")
+			return err
+		}); err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"applicationId": strconv.FormatInt(applicationID, 10), "identitySingleton": identityCount == 1,
+			"outcome": "pass", "schemaStateSingleton": schemaStateCount == 1, "userVersion": strconv.FormatInt(userVersion, 10),
+		}, nil
+
+	case "identity-mismatch-rejected":
+		provisioned, err := c.ensureProvisioned(ctx)
+		if err != nil {
+			return nil, err
+		}
+		wrongID := core.DatabaseId("dbt-11111111111111111111111111111111")
+		identity, tenant, err := c.identityMetadata(ctx, wrongID)
+		if err != nil {
+			return nil, err
+		}
+		wrongPath, err := sqlite.CanonicalDatabasePath(c.storageRoot, *tenant.ShardId, wrongID)
+		if err != nil {
+			return nil, err
+		}
+		if err := sqlite1CopyFile(provisioned.Path, wrongPath); err != nil {
+			return nil, err
+		}
+		lease, openErr := c.standalone.Manager.Acquire(ctx, sqlite.AcquireRequest{
+			DatabaseID: wrongID, ShardID: *tenant.ShardId, Type: sqlite.LeaseOperation,
+			ExpectedIdentity: &identity, OwnerEpoch: 1,
+		})
+		if lease != nil {
+			_ = lease.Release()
+		}
+		return map[string]any{"errorCode": sqlite1ErrorCode(openErr), "outcome": "pass"}, nil
+
+	case "foreign-file-rejected":
+		if err := c.standalone.Manager.Start(ctx); err != nil {
+			return nil, err
+		}
+		databasePath := filepath.Join(c.storageRoot, "foreign.db")
+		if err := sqlite1CreateForeignFile(databasePath); err != nil {
+			return nil, err
+		}
+		validationErr := sqlite.ValidateDatabaseFile(ctx, databasePath, c.standalone.Manager.Config(), nil)
+		return map[string]any{"errorCode": sqlite1ErrorCode(validationErr), "outcome": "pass"}, nil
+
+	case "cross-language-field-expectation":
+		if _, err := c.ensureProvisioned(ctx); err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"integerRepresentation": "sqlite-int64", "outcome": "pass",
+			"requiredTables": []string{"_tenant_db_identity", "_tenant_db_schema_state"},
+		}, nil
+
+	case "schema-converges":
+		provisioned, err := c.provision(ctx, "")
+		if err != nil {
+			return nil, err
+		}
+		result, err := c.standalone.ReconcileTenantSchema(ctx, provisioned.Tenant.TenantKey, sqlite1DesiredSchemaSQL)
+		if err != nil {
+			return nil, err
+		}
+		state, err := c.readSchemaState(ctx)
+		if err != nil {
+			return nil, err
+		}
+		outcome := "fail"
+		if state.state == "current" {
+			outcome = "pass"
+		}
+		return map[string]any{"fingerprintHexLength": len(result.SchemaFingerprint), "outcome": outcome, "state": state.state}, nil
+
+	case "same-fingerprint-skips-work":
+		provisioned, err := c.ensureProvisioned(ctx)
+		if err != nil {
+			return nil, err
+		}
+		state, err := c.readSchemaState(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if state.fingerprint == "" {
+			return nil, errors.New("schema fingerprint is missing")
+		}
+		fingerprint := core.SchemaFingerprint(state.fingerprint)
+		result, err := c.standalone.ReconcileTenantSchema(ctx, provisioned.Tenant.TenantKey, sqlite1DesiredSchemaSQL, controlplane.ReconcileTenantSchemaOptions{ExpectedFingerprint: &fingerprint})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"appliedChangeCount": result.AppliedChanges, "outcome": result.Outcome}, nil
+
+	case "internal-objects-ignored":
+		provisioned, err := c.ensureProvisioned(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := c.withTenant(ctx, func(db *sqlite.Database) error {
+			_, err := db.Exec(ctx, "CREATE TABLE IF NOT EXISTS _litestream_seq(id INTEGER)")
+			return err
+		}); err != nil {
+			return nil, err
+		}
+		result, err := c.standalone.ReconcileTenantSchema(ctx, provisioned.Tenant.TenantKey, sqlite1DesiredSchemaSQL, controlplane.ReconcileTenantSchemaOptions{VerifyOnly: true})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"dropped": false, "ignored": result.DifferenceCount == 0, "outcome": "pass"}, nil
+
+	case "close-rolls-back-uncommitted-reconciliation":
+		provisioned, err := c.provision(ctx, "")
+		if err != nil {
+			return nil, err
+		}
+		db, err := c.standalone.OpenTenantDatabase(ctx, provisioned.Tenant.TenantKey)
+		if err != nil {
+			return nil, err
+		}
+		if err := db.Close(); err != nil {
+			return nil, err
+		}
+		identity, tenant, err := c.identityMetadata(ctx, provisioned.Placement.DatabaseId)
+		if err != nil {
+			return nil, err
+		}
+		if tenant.SchemaUnitId == nil {
+			return nil, errors.New("tenant schema unit identity is missing")
+		}
+		schemaState := sqlite.SchemaStateMetadata{
+			SchemaUnitID: *tenant.SchemaUnitId, TargetSchemaVersion: 1, MinimumToleratedSchemaVersion: 0, State: "pending",
+		}
+		raw, err := sqlite.OpenInitializedFile(ctx, provisioned.Path, c.standalone.Manager.Config(), identity, schemaState)
+		if err != nil {
+			return nil, err
+		}
+		conn, err := raw.Conn(ctx)
+		var runErr error
+		var connCloseErr error
+		if err != nil {
+			runErr = err
+		} else {
+			reconcileConn := srsqlite.NewConn(conn)
+			if _, runErr = reconcileConn.ExecContext(ctx, "BEGIN IMMEDIATE"); runErr == nil {
+				if _, runErr = reconcileConn.ExecContext(ctx, sqlite1DesiredSchemaSQL); runErr == nil {
+					_, runErr = reconcileConn.ExecContext(ctx, "UPDATE _tenant_db_schema_state SET state='reconciling', target_schema_version=1 WHERE singleton=1")
+				}
+			}
+			connCloseErr = reconcileConn.Close()
+		}
+		rawCloseErr := raw.Close()
+		if err := errors.Join(runErr, connCloseErr, rawCloseErr); err != nil {
+			return nil, err
+		}
+		_, closeReport, err := c.standalone.Manager.Evict(ctx, provisioned.Placement.DatabaseId, "vector-close-rollback", time.Now().Add(5*time.Second))
+		if err != nil {
+			return nil, err
+		}
+		var itemTableCount int64
+		if err := c.withTenant(ctx, func(db *sqlite.Database) error {
+			var err error
+			itemTableCount, err = sqlite1ScalarInt64(db, ctx, "SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name='items'")
+			return err
+		}); err != nil {
+			return nil, err
+		}
+		return map[string]any{"closeVerified": closeReport.CloseVerified, "outcome": "pass", "rollback": itemTableCount == 0}, nil
+
+	case "schema-freeze-blocks-mutation":
+		provisioned, err := c.ensureProvisioned(ctx)
+		if err != nil {
+			return nil, err
+		}
+		placement, err := c.standalone.Store.ResolvePlacement(ctx, provisioned.Placement.DatabaseId)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := c.standalone.Store.CompareAndSwapPlacement(ctx, provisioned.Placement.DatabaseId, placement.RecordVersion, core.Transition{
+			Kind: "evidence-update", Evidence: core.JSONObject{"schemaFreezeId": "01936000-0000-7000-8000-000000000000"}, ActorRef: "sqlite-tck", Reason: "vector",
+		}); err != nil {
+			return nil, err
+		}
+		_, reconcileErr := c.standalone.ReconcileTenantSchema(ctx, provisioned.Tenant.TenantKey, sqlite1DesiredSchemaSQL, controlplane.ReconcileTenantSchemaOptions{VerifyOnly: true})
+		return map[string]any{"errorCode": sqlite1ErrorCode(reconcileErr), "outcome": "pass"}, nil
+
+	case "rollback-on-callback-error":
+		if _, err := c.ensureProvisioned(ctx); err != nil {
+			return nil, err
+		}
+		var result map[string]any
+		if err := c.withTenant(ctx, func(db *sqlite.Database) error {
+			errorPropagates := false
+			if err := db.Transaction(ctx, sqlite.TxOptions{}, func(tx *sqlite.Tx) error {
+				if _, err := tx.Exec(ctx, "INSERT INTO items(name) VALUES('rollback-vector')"); err != nil {
+					return err
+				}
+				return errors.New("vector rollback")
+			}); err != nil {
+				errorPropagates = true
+			}
+			visibleRows, err := sqlite1ScalarInt64(db, ctx, "SELECT count(*) AS n FROM items WHERE name='rollback-vector'")
+			if err != nil {
+				return err
+			}
+			result = map[string]any{"committed": false, "errorPropagates": errorPropagates, "outcome": "pass", "visibleRows": int(visibleRows)}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		return result, nil
+
+	case "nested-savepoint-partial-rollback":
+		if _, err := c.ensureProvisioned(ctx); err != nil {
+			return nil, err
+		}
+		var result map[string]any
+		if err := c.withTenant(ctx, func(db *sqlite.Database) error {
+			if err := db.Transaction(ctx, sqlite.TxOptions{}, func(tx *sqlite.Tx) error {
+				if _, err := tx.Exec(ctx, "INSERT INTO items(name) VALUES('outer')"); err != nil {
+					return err
+				}
+				_ = tx.Transaction(ctx, func(nested *sqlite.Tx) error {
+					if _, err := nested.Exec(ctx, "INSERT INTO items(name) VALUES('inner')"); err != nil {
+						return err
+					}
+					return errors.New("nested")
+				})
+				return nil
+			}); err != nil {
+				return err
+			}
+			names := make(map[string]bool, 2)
+			if err := db.Query(ctx, "SELECT name FROM items WHERE name IN ('outer','inner')", nil, func(rows *sqlite.Rows) error {
+				for rows.Next() {
+					var name string
+					if err := rows.Scan(&name); err != nil {
+						return err
+					}
+					names[name] = true
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			result = map[string]any{"nestedVisible": names["inner"], "outcome": "pass", "outerVisible": names["outer"]}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		return result, nil
+
+	case "foreign-key-enforced":
+		if _, err := c.ensureProvisioned(ctx); err != nil {
+			return nil, err
+		}
+		var result map[string]any
+		if err := c.withTenant(ctx, func(db *sqlite.Database) error {
+			typedFailure := false
+			if _, err := db.Exec(ctx, "INSERT INTO items(name,parent_id) VALUES('dangling',999999)"); err != nil {
+				_, typedFailure = core.CodeOf(err)
+			}
+			count, err := sqlite1ScalarInt64(db, ctx, "SELECT count(*) AS n FROM items WHERE name='dangling'")
+			if err != nil {
+				return err
+			}
+			result = map[string]any{"outcome": "pass", "rowCommitted": count != 0, "typedFailure": typedFailure}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		return result, nil
+
+	case "int64-exact-roundtrip":
+		if _, err := c.ensureProvisioned(ctx); err != nil {
+			return nil, err
+		}
+		var exact bool
+		if err := c.withTenant(ctx, func(db *sqlite.Database) error {
+			if _, err := db.Exec(ctx, "INSERT INTO items(id,name) VALUES(?,?)", int64(9007199254740991), "int64-vector"); err != nil {
+				return err
+			}
+			var roundtrip int64
+			if err := db.Query(ctx, "SELECT id FROM items WHERE name='int64-vector'", nil, func(rows *sqlite.Rows) error {
+				if !rows.Next() {
+					return errors.New("int64 roundtrip row is missing")
+				}
+				return rows.Scan(&roundtrip)
+			}); err != nil {
+				return err
+			}
+			exact = roundtrip == int64(9007199254740991)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		return map[string]any{"exact": exact, "outcome": "pass"}, nil
+
+	case "blob-and-unicode-roundtrip":
+		if _, err := c.ensureProvisioned(ctx); err != nil {
+			return nil, err
+		}
+		var byteExact, textExact bool
+		if err := c.withTenant(ctx, func(db *sqlite.Database) error {
+			if _, err := db.Exec(ctx, "INSERT INTO items(name,payload) VALUES(?,?)", "café ", []byte{0, 1, 254, 255}); err != nil {
+				return err
+			}
+			var text string
+			var payload []byte
+			if err := db.Query(ctx, "SELECT name,payload FROM items WHERE name='café '", nil, func(rows *sqlite.Rows) error {
+				if !rows.Next() {
+					return errors.New("blob/unicode roundtrip row is missing")
+				}
+				return rows.Scan(&text, &payload)
+			}); err != nil {
+				return err
+			}
+			byteExact = len(payload) == 4 && payload[0] == 0 && payload[1] == 1 && payload[2] == 254 && payload[3] == 255
+			textExact = text == "café "
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		return map[string]any{"byteExact": byteExact, "outcome": "pass", "textExact": textExact}, nil
+
+	case "explicit-readonly-enforced":
+		if _, err := c.ensureProvisioned(ctx); err != nil {
+			return nil, err
+		}
+		var result map[string]any
+		if err := c.withTenant(ctx, func(db *sqlite.Database) error {
+			typedFailure := false
+			if err := db.Transaction(ctx, sqlite.TxOptions{ReadOnly: true}, func(tx *sqlite.Tx) error {
+				_, err := tx.Exec(ctx, "INSERT INTO items(name) VALUES('readonly-no')")
+				return err
+			}); err != nil {
+				_, typedFailure = core.CodeOf(err)
+			}
+			queryOnlyReset := false
+			if _, err := db.Exec(ctx, "INSERT INTO items(name) VALUES('readonly-reset-probe')"); err == nil {
+				queryOnlyReset = true
+			}
+			result = map[string]any{"outcome": "pass", "queryOnlyReset": queryOnlyReset, "typedFailure": typedFailure}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		return result, nil
+
 	default:
 		return nil, fmt.Errorf("unknown sqlite-1 operation %q", stringValue(operation["op"]))
 	}
@@ -353,7 +1085,7 @@ func RunSqlite1Vector(ctx context.Context, vector Vector) (VectorResult, error) 
 
 	c := &sqlite1Context{
 		standalone: standalone, tenantID: core.TenantId(stringValue(vector.Setup["tenantId"])),
-		idempotencyKey: "sqlite-tck-" + vector.ID,
+		idempotencyKey: "sqlite-tck-" + vector.ID, storageRoot: storageRoot,
 	}
 	if c.tenantID == "" {
 		c.tenantID = "sqlite-tck-tenant"

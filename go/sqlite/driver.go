@@ -175,6 +175,10 @@ func classifyDriverError(op string, err error) error {
 			return core.WrapError(core.ErrorCodeCancelled, op, "sqlite operation interrupted", false, err).WithBackend(backend)
 		case 11, 26: // SQLITE_CORRUPT, SQLITE_NOTADB
 			return core.WrapError(core.ErrorCodeDatabaseCorrupt, op, "sqlite database image is corrupt or foreign", false, err).WithBackend(backend)
+		case 13, 7: // SQLITE_FULL, SQLITE_NOMEM
+			return core.WrapError(core.ErrorCodeResourceExhausted, op, "sqlite storage or memory resource is exhausted", false, err).WithBackend(backend)
+		default:
+			return core.WrapError(core.ErrorCodeMigrationFailed, op, "sqlite operation failed", false, err).WithBackend(backend)
 		}
 	}
 	return err

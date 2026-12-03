@@ -133,7 +133,7 @@ func InitializeOrValidateMetadata(ctx context.Context, conn *sql.Conn, identity 
 	existing, existingErr := ReadIdentityMetadata(ctx, conn)
 	if existingErr == nil {
 		if !identityMetadataEqual(existing, identity) {
-			return metadataIdentityMismatchError("sqlite.metadata.initialize")
+			return metadataIdentityMismatchError("sqlite.metadata.initialize", existing, identity)
 		}
 		state, err := ReadSchemaStateMetadata(ctx, conn)
 		if err != nil {
@@ -206,7 +206,10 @@ func InitializeOrValidateMetadata(ctx context.Context, conn *sql.Conn, identity 
 	return ValidateMetadata(ctx, conn, &identity)
 }
 
-func metadataIdentityMismatchError(op string) *core.Error {
+func metadataIdentityMismatchError(op string, embedded, expected IdentityMetadata) *core.Error {
+	if embedded.TenantKey != nil && expected.TenantKey != nil && *embedded.TenantKey == *expected.TenantKey {
+		return core.NewError(core.ErrorCodeDatabaseCorrupt, op, "tenant-db metadata identity mismatch", false)
+	}
 	return core.NewError(core.ErrorCodeOwnerMoved, op, "tenant-db metadata identity mismatch", false)
 }
 
@@ -246,7 +249,7 @@ func ValidateMetadata(ctx context.Context, conn *sql.Conn, expected *IdentityMet
 		return err
 	}
 	if expected != nil && !identityMetadataEqual(identity, *expected) {
-		return metadataIdentityMismatchError("sqlite.metadata.validate")
+		return metadataIdentityMismatchError("sqlite.metadata.validate", identity, *expected)
 	}
 	return nil
 }

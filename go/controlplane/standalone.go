@@ -685,7 +685,8 @@ func (s *Standalone) DeleteTenant(ctx context.Context, tenantKey core.TenantKey,
 
 // ReconcileTenantSchemaOptions controls one tenant schema reconciliation run.
 type ReconcileTenantSchemaOptions struct {
-	VerifyOnly bool
+	VerifyOnly          bool
+	ExpectedFingerprint *core.SchemaFingerprint
 }
 
 // ReconcileTenantSchema serializes one schema-reconciler run for one SQLite
@@ -695,8 +696,10 @@ type ReconcileTenantSchemaOptions struct {
 func (s *Standalone) ReconcileTenantSchema(ctx context.Context, tenantKey core.TenantKey, desiredSQL string, options ...ReconcileTenantSchemaOptions) (*sqlite.SchemaReconcileResult, error) {
 	op := "controlplane.schema.reconcile"
 	verifyOnly := false
+	var expectedFingerprint *core.SchemaFingerprint
 	if len(options) != 0 {
 		verifyOnly = options[0].VerifyOnly
+		expectedFingerprint = options[0].ExpectedFingerprint
 	}
 	tenant, err := s.Store.GetTenantByKey(ctx, tenantKey)
 	if err != nil {
@@ -723,7 +726,8 @@ func (s *Standalone) ReconcileTenantSchema(ctx context.Context, tenantKey core.T
 	result, runErr := db.ReconcileSchema(ctx, sqlite.SchemaReconcileRequest{
 		SchemaUnitID: *tenant.SchemaUnitId, DesiredSQL: desiredSQL,
 		TargetSchemaVersion: unit.TargetSchemaVersion, MinimumToleratedSchemaVersion: unit.MinimumToleratedSchemaVersion,
-		VerifyOnly: verifyOnly, ReplicationAdapter: s.cfg.ReplicationAdapter, ReplicaTechnologyVersion: s.cfg.ReplicaTechnologyVersion,
+		ExpectedSchemaFingerprint: expectedFingerprint,
+		VerifyOnly:                verifyOnly, ReplicationAdapter: s.cfg.ReplicationAdapter, ReplicaTechnologyVersion: s.cfg.ReplicaTechnologyVersion,
 	})
 	if validationErr := s.accessValidator().ValidateSchemaMutation(ctx, *tenant.DatabaseId); validationErr != nil {
 		runErr = errors.Join(runErr, validationErr)
