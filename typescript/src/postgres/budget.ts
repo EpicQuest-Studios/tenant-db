@@ -40,8 +40,8 @@ export function assertPostgresConnectionBudget(declaration: PostgresConnectionBu
 
 export async function observePostgresConnectionUtilization(connection: PostgresLowLevelConnection): Promise<PostgresObservedConnectionUtilization> {
   const rows = await connection.query<Record<string, unknown>>(
-    `SELECT coalesce(usename,'') AS user_name, coalesce(application_name,'') AS application_name, coalesce(state,'') AS state, count(*)::bigint AS count
-     FROM pg_stat_activity WHERE backend_type = 'client backend' GROUP BY 1,2,3`,
+    `SELECT user_name, application_name, state, connection_count AS count
+     FROM tenantdb_control.observed_connection_utilization()`,
   );
   const byUser: Record<string, number> = {};
   const byApplication: Record<string, number> = {};

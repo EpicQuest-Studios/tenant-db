@@ -315,6 +315,9 @@
     "operations": [
       {
         "op": "pooler-matrix"
+      },
+      {
+        "op": "connection-budget"
       }
     ],
     "expected": {
@@ -324,7 +327,22 @@
           "value": {
             "migratorTransactionSupported": false,
             "rawTransactionSupported": false,
-            "closedControlledSupported": true
+            "closedControlledSupported": true,
+            "sessionSetPersisted": true,
+            "localSetVisibleInTransaction": true,
+            "localSetReset": true,
+            "xactAdvisoryReleased": true,
+            "transactionBoundaryEvidence": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "valid": true,
+            "required": 32,
+            "remainingHeadroom": 55,
+            "runtimeObservedRejected": true,
+            "schedulerObservedRejected": true
           }
         }
       ]
@@ -356,7 +374,7 @@
           "status": "ok",
           "value": {
             "schemaMatches": true,
-            "tableRows": "1",
+            "tableRows": "2",
             "directRows": "1"
           }
         }
@@ -465,7 +483,8 @@
           "status": "ok",
           "value": {
             "completions": 1,
-            "bounded": true
+            "bounded": true,
+            "independentProcesses": true
           }
         }
       ]
@@ -534,7 +553,8 @@
             "encrypted": true,
             "manifestTables": 1,
             "restoredTables": 1,
-            "rowsInserted": "1"
+            "rowsInserted": "1",
+            "deterministicArtifactDigest": true
           }
         }
       ]
@@ -568,7 +588,11 @@
             "artifactBytesPositive": true,
             "dependencyManifest": true,
             "tablesRestored": 1,
-            "schemaRestored": true
+            "schemaRestored": true,
+            "nonEmptyTableEvidence": true,
+            "rowsRestored": "1",
+            "enumLabelsExported": "registered,closed",
+            "enumLabelsRestored": "registered,closed"
           }
         }
       ]
@@ -1085,6 +1109,9 @@
             },
             "dependencyMismatch": {
               "code": "ARTIFACT_CORRUPT"
+            },
+            "unsafeDefinition": {
+              "code": "ARTIFACT_CORRUPT"
             }
           }
         }
@@ -1190,7 +1217,12 @@
           "value": {
             "publicationState": "suspended",
             "lifecycleState": "suspended",
-            "restoreKind": "same-owner-repair"
+            "restoreKind": "same-owner-repair",
+            "restoreTestPublicationState": "archived",
+            "restoreTestLifecycleState": "archived",
+            "restoreTestNeverActivated": true,
+            "sameOwnerArchivedRejected": true,
+            "restoreTestActiveRejected": true
           }
         },
         {
@@ -1199,7 +1231,12 @@
             "lifecycleState": "erasing",
             "exportArtifactState": "pending",
             "controlPlaneState": "completed",
-            "tombstoneRegistered": true
+            "tombstoneRegistered": true,
+            "propagationPassTransitioned": true,
+            "finalLifecycleState": "erased",
+            "controlPlaneBackupState": "retention-exception",
+            "logTraceState": "retention-exception",
+            "configuredRetentionExceptions": true
           }
         }
       ]

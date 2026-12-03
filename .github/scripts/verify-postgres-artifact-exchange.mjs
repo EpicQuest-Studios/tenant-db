@@ -13,6 +13,8 @@ const tsHelper = path.join(repoRoot, '.github', 'scripts', 'postgres-artifact-ex
 const defaultOut = path.join(tmpdir(), 'postgres-tdba1-artifact-exchange-report.json');
 const encryptionKeyId = 'artifact-exchange-key';
 const expectedProof = 'cross,"language\n-row|<null>|NULL|-9223372036854775808|9223372036854775807|1.5|4|000102ff';
+const expectedSchemaRows = ['alpha|draft|000102ff', 'beta|published|fffefdfc'];
+const expectedSchemaEnumLabels = ['draft', 'published'];
 
 function usage() { return 'usage: verify-postgres-artifact-exchange.mjs [--out report.json] [--keep]'; }
 function parseArgs(argv) {
@@ -116,6 +118,11 @@ async function assertPortableSchemaArtifact(file, producer, name) {
   assertCondition(dependencies.format === 'postgres-shared-dependencies/v1', `${name}: shared dependency format mismatch`);
   assertCondition(dependencies.schemaName === producer.schemaName, `${name}: shared dependency schemaName mismatch`);
   assertCondition(Array.isArray(dependencies.dependencies), `${name}: shared dependencies are not an array`);
+  const tableEvidence = Array.isArray(dependencies.tables) ? dependencies.tables.find((entry) => entry.table === 'schema_exchange_items') : undefined;
+  assertCondition(tableEvidence !== undefined && Number(tableEvidence.rowCount ?? tableEvidence.artifactRowCount ?? 0) > 0, `${name}: schema artifact lacks non-empty table row evidence`);
+  const enumEvidence = Array.isArray(dependencies.types) ? dependencies.types.find((entry) => entry.name === 'schema_exchange_status') : undefined;
+  assertCondition(Array.isArray(enumEvidence?.enumLabels) && JSON.stringify(enumEvidence.enumLabels) === JSON.stringify(expectedSchemaEnumLabels), `${name}: schema artifact lacks camelCase enumLabels evidence`);
+  assertCondition(enumEvidence?.enum_labels === undefined, `${name}: schema artifact uses forbidden snake_case enum_labels`);
 }
 
 function assertSchemaProducer(producer, language, name, encrypted) {
@@ -156,8 +163,11 @@ async function assertSchemaDirection(name, paths, producerLanguage, consumerLang
   assertCondition(consumer.schemaName === producer.schemaName, `${name}: consumer schemaName mismatch`);
   assertCondition(consumer.tablesRestored === 1 || consumer.tablesRestored === '1', `${name}: tablesRestored ${consumer.tablesRestored}`);
   assertCondition(consumer.schemaRestored === true, `${name}: schemaRestored ${consumer.schemaRestored}`);
+  assertCondition(consumer.rowsRestored === 2 || consumer.rowsRestored === '2', `${name}: schema rowsRestored ${consumer.rowsRestored}`);
+  assertCondition(Array.isArray(consumer.rows) && JSON.stringify(consumer.rows) === JSON.stringify(expectedSchemaRows), `${name}: schema rows ${JSON.stringify(consumer.rows)}`);
+  assertCondition(Array.isArray(consumer.enumLabels) && JSON.stringify(consumer.enumLabels) === JSON.stringify(expectedSchemaEnumLabels), `${name}: schema enumLabels ${JSON.stringify(consumer.enumLabels)}`);
   await assertPortableSchemaArtifact(paths.artifact, producer, name);
-  return { name, artifactKind: 'postgres-schema-dump', producerLanguage, consumerLanguage, encrypted, artifactId: producer.artifactId, tablesRestored: 1, portableSchemaArtifact: true };
+  return { name, artifactKind: 'postgres-schema-dump', producerLanguage, consumerLanguage, encrypted, artifactId: producer.artifactId, tablesRestored: 1, rowsRestored: 2, enumLabels: expectedSchemaEnumLabels, portableSchemaArtifact: true };
 }
 
 function assertProducer(producer, language, name, encrypted) {

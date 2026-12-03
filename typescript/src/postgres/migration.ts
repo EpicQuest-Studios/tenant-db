@@ -3,6 +3,8 @@ import { postgresError, quotePostgresIdentifier } from "./keys.js";
 import type { TenantDataInventory } from "../core/records.js";
 import type { PostgresLowLevelConnection } from "./driver.js";
 import { validatePostgresConnectionConfig, type PostgresPool } from "./pool.js";
+import { assertPostgresConnectionBudget, observePostgresConnectionUtilization } from "./budget.js";
+import type { PostgresConnectionBudgetDeclaration } from "./types.js";
 import { SchemaReconciler, DesiredState, Duration, type SqlConnection, type SqlDataSource, type DatabaseMetadata } from "@epicquest-studios/schema-reconciler-core";
 import { PostgreSqlDialect } from "@epicquest-studios/schema-reconciler-postgresql";
 
@@ -381,11 +383,13 @@ export class PostgresSchemaFleetScheduler {
     private readonly workerId: string,
     private readonly leaseMs = 30000,
     private readonly maxAttempts = 5,
+    private readonly connectionBudget?: PostgresConnectionBudgetDeclaration,
   ) {}
 
   async runOnce(input: { limit?: number; scope?: "postgres-query-shared" | "postgres-schema"; desiredSchemaByUnit: Readonly<Record<string, string>>; inventory?: TenantDataInventory }): Promise<readonly PostgresReconcileResult[]> {
     const results: PostgresReconcileResult[] = [];
     await this.pool.withConnection(async (control) => {
+      if (this.connectionBudget !== undefined) assertPostgresConnectionBudget(this.connectionBudget, await observePostgresConnectionUtilization(control));
       await seedPostgresSchemaWorkerPermits(control);
       const permit = await acquirePostgresSchemaWorkerPermit(control, this.workerId, this.leaseMs);
       if (permit === undefined) return;

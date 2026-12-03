@@ -293,6 +293,7 @@ export class PostgresTenantRuntime {
     assertOperationCanStart(callOptions, op);
     if (this.closed) throw postgresError("DATABASE_CLOSED", op, "PostgreSQL tenant runtime is closed");
     const context = this.validateContext(contextInput, op);
+    if (this.options.connectionBudget !== undefined) await this.assertObservedConnectionBudget();
     const connection = await this.pool.acquire(op);
     let transaction: PostgresTenantTransaction | undefined;
     try {

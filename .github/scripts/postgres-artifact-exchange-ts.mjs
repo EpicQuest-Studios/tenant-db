@@ -98,9 +98,18 @@ async function produceSchema(options) {
     try {
       const schemaUnitId = postgresSchemaSchemaUnitId(schemaName);
       const scheduler = new PostgresSchemaFleetScheduler(context.control, new PostgresReconciliationExecutor(migrator), 'postgres-schema-artifact-exchange-worker', 5000);
-      const completions = await scheduler.runOnce({ scope: 'postgres-schema', desiredSchemaByUnit: { [schemaUnitId]: 'CREATE TABLE schema_exchange_items(id integer NOT NULL, tenant_id uuid, subject text, payload bytea);' } });
+      const completions = await scheduler.runOnce({ scope: 'postgres-schema', desiredSchemaByUnit: { [schemaUnitId]: 'CREATE TABLE schema_exchange_items(id integer NOT NULL, tenant_id uuid, subject text NOT NULL, payload bytea NOT NULL);' } });
       if (completions.length !== 1) throw new Error('schema provisioning reconciliation did not complete');
     } finally { await migrator.end(); }
+    await context.operator.withConnection(async (connection) => {
+      await connection.execute(`CREATE TYPE "${schemaName}"."schema_exchange_status" AS ENUM ('draft','published')`);
+      await connection.execute(`ALTER TYPE "${schemaName}"."schema_exchange_status" OWNER TO tenantdb_owner`);
+      await connection.execute(`ALTER TABLE "${schemaName}"."schema_exchange_items" ADD COLUMN status "${schemaName}"."schema_exchange_status" NOT NULL`);
+      await connection.execute(`ALTER TABLE "${schemaName}"."schema_exchange_items" OWNER TO tenantdb_owner`);
+      await connection.execute(`INSERT INTO "${schemaName}"."schema_exchange_items"(id,tenant_id,subject,payload,status) VALUES(1,$1::uuid,'alpha',decode('000102ff','hex'),'draft'),(2,$1::uuid,'beta',decode('fffefdfc','hex'),'published')`, [provisioned.tenantKey]);
+      await applyPostgresTenantTableGrants(connection, schemaName, 'schema_exchange_items');
+      await applyPostgresRlsPolicy(connection, schemaName, 'schema_exchange_items');
+    });
     await context.control.withConnection(async (connection) => activatePostgresTenant(connection, { tenantKey: provisioned.tenantKey, inventory: schemaInventory(schemaName) }));
     const keyProvider = new DeterministicKeyProvider();
     const encryption = encrypted(options) ? await preparePostgresTdba1Encryption(keyProvider, options.keyId) : undefined;
@@ -125,10 +134,16 @@ async function restoreSchema(options) {
   try {
     const artifact = new Uint8Array(readFileSync(options.artifact));
     const restored = await context.operator.withConnection(async (connection) => restorePostgresSchemaDump(connection, { artifact, config: { url: options.databaseUrl, applicationName: 'postgres-schema-artifact-exchange-restore' }, targetTenantKey: producer.tenantKey, targetSchemaName: producer.schemaName, keyProvider: new DeterministicKeyProvider() }));
+    const rows = await context.operator.withConnection(async (connection) => connection.query(`SELECT subject || '|' || status::text || '|' || encode(payload,'hex') AS proof FROM "${producer.schemaName}"."schema_exchange_items" ORDER BY id`));
+    const enumLabels = await context.operator.withConnection(async (connection) => connection.query(`SELECT e.enumlabel AS label FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace JOIN pg_enum e ON e.enumtypid=t.oid WHERE n.nspname=$1 AND t.typname='schema_exchange_status' ORDER BY e.enumsortorder`, [producer.schemaName]));
+    const rowProofs = rows.map((row) => String(row.proof));
+    const labels = enumLabels.map((row) => String(row.label));
     return {
       schemaVersion: 1, language: 'typescript', mode: 'restore', artifactKind: 'postgres-schema-dump', producerLanguage: producer.language, tenantId: producer.tenantId,
-      tenantKey: producer.tenantKey, schemaName: producer.schemaName, artifactId: producer.artifactId, operation: 'completed',
+      tenantKey: producer.tenantKey, schemaName: producer.schemaName, artifactId: producer.artifactId, operation: 'completed', tenantState: '',
       tablesRestored: restored.tablesRestored, schemaRestored: restored.schemaName === producer.schemaName,
+      rowsRestored: String(rowProofs.length), rows: rowProofs,
+      enumLabels: labels, enumLabelsRestored: labels.join(','),
     };
   } finally { await context.close(); }
 }

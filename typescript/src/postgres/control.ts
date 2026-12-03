@@ -32,6 +32,20 @@ export const POSTGRES_CONTROL_SCHEMA_SQL = [
   `ALTER TABLE IF EXISTS tenantdb_control.artifact_catalog OWNER TO tenantdb_admin`,
   `ALTER TABLE IF EXISTS tenantdb_control.download_grants OWNER TO tenantdb_admin`,
   `ALTER TABLE IF EXISTS tenantdb_control.lifecycle_operations OWNER TO tenantdb_admin`,
+  `CREATE OR REPLACE FUNCTION tenantdb_control.observed_connection_utilization()
+   RETURNS TABLE(user_name text, application_name text, state text, connection_count bigint)
+   LANGUAGE sql
+   SECURITY DEFINER
+   STABLE
+   SET search_path = pg_catalog
+   AS $$
+     SELECT coalesce(usename,'')::text, coalesce(application_name,'')::text, coalesce(state,'')::text, count(*)::bigint
+     FROM pg_catalog.pg_stat_activity
+     WHERE backend_type = 'client backend'
+     GROUP BY 1,2,3
+   $$`,
+  `REVOKE ALL ON FUNCTION tenantdb_control.observed_connection_utilization() FROM PUBLIC`,
+  `GRANT EXECUTE ON FUNCTION tenantdb_control.observed_connection_utilization() TO tenantdb_runtime, tenantdb_control, tenantdb_migrator`,
   `SET ROLE tenantdb_admin`,
   `CREATE TABLE IF NOT EXISTS tenantdb_control.tenant_identity (
     tenant_key uuid PRIMARY KEY, tenant_id text NOT NULL UNIQUE,

@@ -157,7 +157,7 @@ export async function exportPostgresTenantBundle(
   input: {
     readonly tenantKey: TenantKey; readonly isolation: PostgresIsolationMode; readonly schemaName?: string; readonly inventory: TenantDataInventory;
     readonly artifactId?: string; readonly purpose?: TenantArtifactManifestHeader["purpose"]; readonly compression?: "none" | "zstd";
-    readonly encryptionMaterial?: Tdba1EncryptionMaterial; readonly encryption?: TenantArtifactManifestHeader["encryption"]; readonly artifactOutPath?: string; readonly tempDir?: string;
+    readonly encryptionMaterial?: Tdba1EncryptionMaterial; readonly encryption?: TenantArtifactManifestHeader["encryption"]; readonly artifactOutPath?: string; readonly tempDir?: string; readonly retentionClass?: string; readonly retainUntil?: Date;
   },
 ): Promise<{ readonly artifact: Uint8Array; readonly manifest: TenantArtifactManifestHeader }> {
   const tenantKey = parseTenantKey(input.tenantKey);
@@ -217,11 +217,14 @@ export async function exportPostgresTenantBundle(
     // Catalog the authenticated artifact immediately after the read-only snapshot
     // transaction commits. The catalog row is control-plane metadata, not snapshot
     // data; writing it inside BEGIN READ ONLY would correctly be rejected by PG.
+    const retentionClass = input.retentionClass ?? "tenant-data";
+    if (retentionClass.length === 0 || retentionClass.length > 128 || /[\u0000-\u001f\u007f]/.test(retentionClass)) throw postgresError("TENANT_UNAUTHORIZED", "postgres.export.retention", "artifact retention class is malformed");
+    if (input.retainUntil !== undefined && Number.isNaN(input.retainUntil.getTime())) throw postgresError("TENANT_UNAUTHORIZED", "postgres.export.retention", "artifact retainUntil must be a finite timestamp");
     await connection.execute(
-      `INSERT INTO tenantdb_control.artifact_catalog(artifact_id,tenant_key,purpose,state,locator_uri,manifest_sha256,retention_class,validated_at)
-       VALUES($1,$2::uuid,$3,'available',$4,$5,'tenant-data',now())
+      `INSERT INTO tenantdb_control.artifact_catalog(artifact_id,tenant_key,purpose,state,locator_uri,manifest_sha256,retention_class,retain_until,validated_at)
+       VALUES($1,$2::uuid,$3,'available',$4,$5,$6,$7,now())
        ON CONFLICT(artifact_id) DO NOTHING`,
-      [artifactId, tenantKey, manifest.purpose ?? "export", input.artifactOutPath === undefined ? `tenantdb-artifact://${artifactId}` : `file://${input.artifactOutPath}`, sha256(new TextEncoder().encode(canonicalTdba1HeaderJson(manifest)))],
+      [artifactId, tenantKey, manifest.purpose ?? "export", input.artifactOutPath === undefined ? `tenantdb-artifact://${artifactId}` : `file://${input.artifactOutPath}`, sha256(new TextEncoder().encode(canonicalTdba1HeaderJson(manifest))), retentionClass, input.retainUntil ?? null],
     );
     await emitPostgresControlAuditEvent(connection, { eventType: "postgres.export.copy-bundle", actorRef: "postgres-control-plane", outcome: "success", tenantKey, artifactId });
     return { artifact: new Uint8Array(await readFile(artifactPath)), manifest };

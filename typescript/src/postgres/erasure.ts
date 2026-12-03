@@ -3,7 +3,7 @@ import { unlink } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { createUuidV7, parseTenantKey, type TenantKey } from "../core/ids.js";
 import { canonicalJson } from "../core/canonical-json.js";
-import { COPY_CLASSES, type CopyClass, type CopyPropagation, type CopyPropagationEntry, type TenantDataInventory } from "../core/records.js";
+import { COPY_CLASSES, type CopyClass, type CopyPropagation, type CopyPropagationEntry, type RetentionPolicy, type TenantDataInventory } from "../core/records.js";
 import type { PostgresLowLevelConnection } from "./driver.js";
 import { emitPostgresControlAuditEvent, quiescePostgresTenant, registerPostgresErasureTombstone } from "./control.js";
 import { resolvePostgresInventoryTables } from "./artifacts.js";
@@ -74,8 +74,9 @@ async function readReceipts(connection: PostgresLowLevelConnection, erasureId: s
  * for an external receipt rather than being forged complete. */
 export async function runPostgresErasurePropagationScheduler(connection: PostgresLowLevelConnection, input: { readonly tenantKey: TenantKey; readonly erasureId: string }): Promise<{ purgedArtifacts: bigint; purgedDownloadGrants: bigint }> {
   let purgedArtifacts = 0n;
-  const artifacts = await connection.query<Record<string, unknown>>(`SELECT artifact_id,purpose,locator_uri FROM tenantdb_control.artifact_catalog WHERE tenant_key=$1::uuid AND state='purge-pending' ORDER BY artifact_id`, [input.tenantKey]);
+  const artifacts = await connection.query<Record<string, unknown>>(`SELECT artifact_id,purpose,locator_uri,retain_until FROM tenantdb_control.artifact_catalog WHERE tenant_key=$1::uuid AND state='purge-pending' ORDER BY artifact_id`, [input.tenantKey]);
   for (const artifact of artifacts) {
+    if (artifact.retain_until instanceof Date && artifact.retain_until.getTime() > Date.now()) continue;
     const locator = String(artifact.locator_uri);
     let purged = false;
     if (locator.startsWith("file://")) {
@@ -116,39 +117,142 @@ function propagationAcceptable(propagation: CopyPropagation): boolean {
   return true;
 }
 
-async function buildPropagation(connection: PostgresLowLevelConnection, input: { tenantKey: TenantKey; erasureId: string; inventory: TenantDataInventory; catalogedArtifacts: bigint }): Promise<CopyPropagation> {
+function nanosecondRetentionDeadline(duration: bigint, field: string, baseTimeMs = Date.now()): Date | undefined {
+  if (duration <= 0n) return undefined;
+  const milliseconds = duration / 1_000_000n;
+  if (milliseconds > BigInt(Number.MAX_SAFE_INTEGER - baseTimeMs)) throw postgresError("TENANT_STATE_CONFLICT", "postgres.erasure.retention", `configured ${field} retention duration is not representable as a finite JavaScript timestamp`);
+  return new Date(baseTimeMs + Number(milliseconds));
+}
+
+function configuredControlCopyFallback(copyClass: "control-plane-backup" | "log-trace", retentionPolicy: RetentionPolicy | undefined, now: string, retentionBaseTimeMs: number, explicitRetention?: bigint): CopyPropagationEntry {
+  const duration = explicitRetention ?? (copyClass === "control-plane-backup" ? retentionPolicy?.backupRetention : undefined);
+  if (duration !== undefined) {
+    const field = copyClass === "control-plane-backup" ? "backupRetention" : "logTraceRetention";
+    const expiresAt = nanosecondRetentionDeadline(duration, field, retentionBaseTimeMs);
+    if (expiresAt !== undefined) {
+      return entry("retention-exception", now, {
+        evidenceRef: `configured-${copyClass}-retention${retentionPolicy === undefined ? "" : `:${retentionPolicy.retentionClass}`}`,
+        retentionExceptionExpiresAt: expiresAt.toISOString() as never,
+      });
+    }
+  }
+  return copyClass === "control-plane-backup"
+    ? entry("not-applicable", now, { evidenceRef: "no-configured-control-plane-backup-copy" })
+    : entry("not-applicable", now, { evidenceRef: "privacy-minimized-no-configured-log-retention" });
+}
+
+function resolveSuppressionUntil(input: { suppressionUntil?: Date; retentionPolicy?: RetentionPolicy }): Date {
+  if (input.suppressionUntil !== undefined) {
+    if (Number.isNaN(input.suppressionUntil.getTime()) || input.suppressionUntil.getTime() <= Date.now()) throw postgresError("TENANT_STATE_CONFLICT", "postgres.erasure.tombstone", "suppressionRequiredUntil must be an explicit future timestamp");
+    return input.suppressionUntil;
+  }
+  if (input.retentionPolicy !== undefined) {
+    const derived = nanosecondRetentionDeadline(input.retentionPolicy.privacyTombstoneRetention, "privacyTombstoneRetention");
+    if (derived !== undefined) return derived;
+  }
+  throw postgresError("PRIVACY_INVENTORY_MISSING", "postgres.erasure.tombstone", "tenant erasure requires an explicit suppressionUntil or a configured retentionPolicy privacyTombstoneRetention");
+}
+
+async function buildPropagation(connection: PostgresLowLevelConnection, input: { tenantKey: TenantKey; erasureId: string; inventory: TenantDataInventory; catalogedArtifacts: bigint; retentionPolicy?: RetentionPolicy; controlPlaneBackupRetention?: bigint; logTraceRetention?: bigint }): Promise<CopyPropagation> {
   const now = new Date().toISOString();
-  const retentionUntil = new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
   const receipts = await readReceipts(connection, input.erasureId, input.tenantKey);
-  const artifactRows = await connection.query<Record<string, unknown>>(`SELECT purpose,state,count(*)::bigint AS n FROM tenantdb_control.artifact_catalog WHERE tenant_key=$1::uuid GROUP BY purpose,state`, [input.tenantKey]);
+  const artifactRows = await connection.query<Record<string, unknown>>(`SELECT purpose,state,retain_until,count(*)::bigint AS n FROM tenantdb_control.artifact_catalog WHERE tenant_key=$1::uuid GROUP BY purpose,state,retain_until`, [input.tenantKey]);
   const artifactApplicable: Record<CopyClass, boolean> = Object.fromEntries(COPY_CLASSES.map((copyClass) => [copyClass, false])) as never;
   const artifactIncomplete: Record<CopyClass, boolean> = Object.fromEntries(COPY_CLASSES.map((copyClass) => [copyClass, false])) as never;
+  const artifactRetentionRejected: Record<CopyClass, boolean> = Object.fromEntries(COPY_CLASSES.map((copyClass) => [copyClass, false])) as never;
+  const artifactRetentionExpiry: Partial<Record<CopyClass, Date>> = {};
   for (const row of artifactRows) {
     const copyClass = ARTIFACT_CLASS_BY_PURPOSE[String(row.purpose)];
     if (copyClass === undefined) continue;
     artifactApplicable[copyClass] = true;
-    if (row.state !== "purged") artifactIncomplete[copyClass] = true;
+    if (row.state === "purged") continue;
+    artifactIncomplete[copyClass] = true;
+    const retainUntil = row.retain_until instanceof Date ? row.retain_until : undefined;
+    if (retainUntil === undefined || retainUntil.getTime() <= Date.now()) {
+      artifactRetentionRejected[copyClass] = true;
+    } else if (artifactRetentionExpiry[copyClass] === undefined || retainUntil.getTime() > artifactRetentionExpiry[copyClass]!.getTime()) {
+      artifactRetentionExpiry[copyClass] = retainUntil;
+    }
   }
   const grantRows = await connection.query<{ n: bigint }>(`SELECT count(*)::bigint AS n FROM tenantdb_control.download_grants WHERE tenant_key=$1::uuid AND state<>'purged'`, [input.tenantKey]);
   const downloadedRows = await connection.query<{ n: bigint }>(`SELECT count(*)::bigint AS n FROM tenantdb_control.download_grants WHERE tenant_key=$1::uuid AND download_count>0`, [input.tenantKey]);
   const replicaRows = await connection.query<{ n: bigint; replayed: boolean }>(`SELECT count(*)::bigint AS n,bool_and(replay_lsn IS NOT NULL AND replay_lsn >= pg_current_wal_lsn()) AS replayed FROM pg_stat_replication`, []);
   const externalRefs = input.inventory.externalObjectRefs?.length ?? 0;
+  const tombstoneRows = await connection.query<{ completed_at: Date | null }>(`SELECT completed_at FROM tenantdb_control.privacy_tombstone WHERE erasure_id=$1::uuid AND tenant_key=$2::uuid`, [input.erasureId, input.tenantKey]);
+  const retentionBaseTimeMs = tombstoneRows[0]?.completed_at instanceof Date ? tombstoneRows[0].completed_at.getTime() : Date.now();
   const out: CopyPropagation = {};
-  const put = (copyClass: CopyClass, fallback: CopyPropagationEntry) => { out[copyClass] = receipts[copyClass] ?? fallback; };
+  const terminal = (state: CopyPropagationEntry["state"]) => state === "completed" || state === "not-applicable" || state === "retention-exception";
+  const put = (copyClass: CopyClass, fallback: CopyPropagationEntry) => {
+    const receipt = receipts[copyClass];
+    if (receipt === undefined || fallback.state === "completed") out[copyClass] = fallback;
+    else if (terminal(receipt.state)) out[copyClass] = receipt;
+    else if (terminal(fallback.state)) out[copyClass] = fallback;
+    else out[copyClass] = receipt;
+  };
   put("primary", entry("completed", now, { evidenceRef: "online-delete-residual-zero" }));
   put("quarantine", entry(externalRefs === 0 ? "not-applicable" : "pending", now, { evidenceRef: externalRefs === 0 ? "no-quarantine-inventory" : "external-object-propagation-required" }));
   for (const copyClass of ["transfer-artifact", "export-artifact", "backup-artifact", "archive-artifact"] as const) {
-    put(copyClass, entry(!artifactApplicable[copyClass] ? "not-applicable" : artifactIncomplete[copyClass] ? "pending" : "completed", now, { evidenceRef: !artifactApplicable[copyClass] ? "no-cataloged-artifact" : artifactIncomplete[copyClass] ? "artifact-payload-purge-unverified" : "cataloged-artifact-purged" }));
+    const applicable = artifactApplicable[copyClass];
+    const incomplete = artifactIncomplete[copyClass];
+    const retentionExpiry = artifactRetentionExpiry[copyClass];
+    const retentionValid = incomplete && artifactRetentionRejected[copyClass] !== true && retentionExpiry !== undefined;
+    put(copyClass, entry(
+      !applicable ? "not-applicable" : !incomplete ? "completed" : retentionValid ? "retention-exception" : "pending",
+      now,
+      {
+        evidenceRef: !applicable ? "no-cataloged-artifact" : !incomplete ? "cataloged-artifact-purged" : retentionValid ? `configured-artifact-retention:${copyClass}` : "artifact-payload-purge-unverified",
+        ...(retentionValid ? { retentionExceptionExpiresAt: retentionExpiry.toISOString() as never } : {}),
+      },
+    ));
   }
   put("control-plane", entry("completed", now, { evidenceRef: "control-catalog-grant-minimization-executed" }));
-  put("control-plane-backup", entry("retention-exception", now, { evidenceRef: "shared-cluster-backup-retention-window", retentionExceptionExpiresAt: retentionUntil as never }));
+  put("control-plane-backup", configuredControlCopyFallback("control-plane-backup", input.retentionPolicy, now, retentionBaseTimeMs, input.controlPlaneBackupRetention));
   put("download-cache", entry((grantRows[0]?.n ?? 0n) === 0n ? "not-applicable" : "pending", now, { evidenceRef: (grantRows[0]?.n ?? 0n) === 0n ? "no-active-download-cache-grants" : "download-grant-purge-incomplete" }));
   put("replica", entry((replicaRows[0]?.n ?? 0n) === 0n ? "not-applicable" : replicaRows[0]?.replayed === true ? "completed" : "pending", now, { evidenceRef: (replicaRows[0]?.n ?? 0n) === 0n ? "no-physical-replicas" : replicaRows[0]?.replayed === true ? "replica-replay-lsn-verified" : "replica-replay-lsn-not-verified" }));
   put("object-version", entry(externalRefs === 0 ? "not-applicable" : "pending", now, { evidenceRef: externalRefs === 0 ? "no-external-object-inventory" : "external-object-version-propagation-required" }));
-  put("log-trace", entry("retention-exception", now, { evidenceRef: "prospective-minimization-historical-log-retention-window", retentionExceptionExpiresAt: retentionUntil as never }));
+  put("log-trace", configuredControlCopyFallback("log-trace", input.retentionPolicy, now, retentionBaseTimeMs, input.logTraceRetention));
   put("delivered-copy", entry((downloadedRows[0]?.n ?? 0n) === 0n && externalRefs === 0 ? "not-applicable" : "pending", now, { evidenceRef: (downloadedRows[0]?.n ?? 0n) === 0n && externalRefs === 0 ? "no-delivered-copy-evidence" : "delivered-copy-propagation-required" }));
   void COPY_CLASS_SQL;
   return out;
+}
+
+/** Run one durable propagation pass after the initial erasure operation. Local
+ * file artifacts/download grants are purged by the scheduler, externally verified
+ * receipts are re-read, and only a fully acceptable propagation matrix may publish
+ * the tenant lifecycle transition erasing -> erased. */
+export async function runPostgresErasurePropagationPass(
+  connection: PostgresLowLevelConnection,
+  input: {
+    readonly tenantKey: TenantKey;
+    readonly erasureId: string;
+    readonly inventory: TenantDataInventory;
+    readonly retentionPolicy?: RetentionPolicy;
+    readonly controlPlaneBackupRetention?: bigint;
+    readonly logTraceRetention?: bigint;
+  },
+): Promise<{ readonly copyPropagation: CopyPropagation; readonly lifecycleState: string; readonly transitioned: boolean; readonly purgedArtifacts: bigint; readonly purgedDownloadGrants: bigint }> {
+  const tenantKey = parseTenantKey(input.tenantKey);
+  await connection.execute("BEGIN");
+  try {
+    const lifecycleRows = await connection.query<{ state: string }>(`SELECT state FROM tenantdb_control.tenant_lifecycle WHERE tenant_key=$1::uuid FOR UPDATE`, [tenantKey]);
+    const lifecycleState = lifecycleRows[0]?.state;
+    if (lifecycleState !== "erasing" && lifecycleState !== "erased") throw postgresError("TENANT_STATE_CONFLICT", "postgres.erasure.propagation-pass", `tenant lifecycle state ${lifecycleState ?? "<missing>"} does not admit erasure propagation completion`);
+    const tombstone = await connection.query<{ scope: string }>(`SELECT scope FROM tenantdb_control.privacy_tombstone WHERE erasure_id=$1::uuid AND tenant_key=$2::uuid`, [input.erasureId, tenantKey]);
+    if (tombstone.length === 0) throw postgresError("TENANT_STATE_CONFLICT", "postgres.erasure.propagation-pass", "no durable erasure tombstone matches the propagation erasure id");
+    const scheduler = await runPostgresErasurePropagationScheduler(connection, { tenantKey, erasureId: input.erasureId });
+    const copyPropagation = await buildPropagation(connection, { tenantKey, erasureId: input.erasureId, inventory: input.inventory, catalogedArtifacts: scheduler.purgedArtifacts, ...(input.retentionPolicy === undefined ? {} : { retentionPolicy: input.retentionPolicy }), ...(input.controlPlaneBackupRetention === undefined ? {} : { controlPlaneBackupRetention: input.controlPlaneBackupRetention }), ...(input.logTraceRetention === undefined ? {} : { logTraceRetention: input.logTraceRetention }) });
+    const acceptable = propagationAcceptable(copyPropagation);
+    let transitioned = false;
+    if (tombstone[0]?.scope === "tenant" && acceptable && lifecycleState === "erasing") {
+      transitioned = await connection.execute(`UPDATE tenantdb_control.tenant_lifecycle SET state='erased',record_version=record_version+1,updated_at=now() WHERE tenant_key=$1::uuid AND state='erasing'`, [tenantKey]) !== 0n;
+    }
+    await emitPostgresControlAuditEvent(connection, { eventType: acceptable ? "postgres.erasure.propagation-complete" : "postgres.erasure.propagation-pending", actorRef: "postgres-control-plane", outcome: acceptable ? "success" : "propagation-pending", tenantKey, operationId: input.erasureId });
+    await connection.execute("COMMIT");
+    return { copyPropagation, lifecycleState: transitioned ? "erased" : lifecycleState, transitioned, purgedArtifacts: scheduler.purgedArtifacts, purgedDownloadGrants: scheduler.purgedDownloadGrants };
+  } catch (error) {
+    await connection.execute("ROLLBACK").catch(() => 0n);
+    throw error;
+  }
 }
 
 /** Inventory-driven, resumable erasure. Online deletion checkpoints are
@@ -165,6 +269,9 @@ export async function erasePostgresTenantData(
     dataSubjectColumn?: string;
     dataSubjectRef?: string;
     suppressionUntil?: Date;
+    retentionPolicy?: RetentionPolicy;
+    controlPlaneBackupRetention?: bigint;
+    logTraceRetention?: bigint;
     erasureId?: string;
   },
 ): Promise<PostgresErasureResult> {
@@ -239,6 +346,7 @@ export async function erasePostgresTenantData(
     throw postgresError("TENANT_STATE_CONFLICT", op, `erasure residual verification failed with ${residualRows.toString()} scoped rows remaining`);
   }
   const evidence = createHash("sha256").update(canonicalJson({ erasureId, tenantKey, scope, residualRows: residualRows.toString(), results: results.map((row) => [row.logical, row.rowsAffected.toString()]) } as never)).digest("hex");
+  const suppressionRequiredUntil = resolveSuppressionUntil(input);
   let catalogedArtifacts = 0n;
   let copyPropagation: CopyPropagation = {};
   await connection.execute("BEGIN");
@@ -247,14 +355,14 @@ export async function erasePostgresTenantData(
       tenantKey,
       scope,
       ...(input.dataSubjectRef === undefined ? {} : { dataSubjectRef: input.dataSubjectRef }),
-      suppressionRequiredUntil: input.suppressionUntil ?? new Date(Date.now() + 30 * 24 * 3600 * 1000),
+      suppressionRequiredUntil,
       evidenceHash: evidence,
       erasureId,
     });
     catalogedArtifacts = await propagatePostgresErasureToArtifactCatalog(connection, tenantKey, erasureId);
     await connection.execute(`UPDATE tenantdb_control.download_grants SET state='revoked',revoked_at=now(),record_version=record_version+1 WHERE tenant_key=$1::uuid AND state='active'`, [tenantKey]);
     await runPostgresErasurePropagationScheduler(connection, { tenantKey, erasureId });
-    copyPropagation = await buildPropagation(connection, { tenantKey, erasureId, inventory: input.inventory, catalogedArtifacts });
+    copyPropagation = await buildPropagation(connection, { tenantKey, erasureId, inventory: input.inventory, catalogedArtifacts, ...(input.retentionPolicy === undefined ? {} : { retentionPolicy: input.retentionPolicy }), ...(input.controlPlaneBackupRetention === undefined ? {} : { controlPlaneBackupRetention: input.controlPlaneBackupRetention }), ...(input.logTraceRetention === undefined ? {} : { logTraceRetention: input.logTraceRetention }) });
     if (scope === "tenant" && propagationAcceptable(copyPropagation)) {
       await connection.execute(`UPDATE tenantdb_control.tenant_lifecycle SET state='erased',record_version=record_version+1,updated_at=now() WHERE tenant_key=$1::uuid AND state='erasing'`, [tenantKey]);
     }
