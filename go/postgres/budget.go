@@ -161,7 +161,7 @@ func (c *Cluster) ConnectionBudgetTelemetry(ctx context.Context) (*ConnectionBud
 	out := &ConnectionBudgetTelemetry{
 		MaxConnections: maxConnections, SuperuserReserved: reserved, ObservedServerConnections: observed,
 		RuntimePoolMax: stat.MaxConns(), RuntimePoolInUse: stat.AcquiredConns(), RuntimePoolIdle: stat.IdleConns(),
-		MigrationWorkerMeasuredMax: 2,
+		MigrationWorkerMeasuredMax: int(c.migrationWorkerMeasured.Load()),
 	}
 	if c.config.Budget != nil {
 		required, err := c.config.Budget.RequiredServerConnections()

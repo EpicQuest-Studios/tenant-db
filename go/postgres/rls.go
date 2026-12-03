@@ -19,9 +19,11 @@ type QueryTableSecurityReport struct {
 	RowSecurityForced  bool     `json:"rowSecurityForced"`
 	PolicyPresent      bool     `json:"policyPresent"`
 	PolicyForRuntime   bool     `json:"policyForRuntime"`
+	RuntimePolicyCount int      `json:"runtimePolicyCount"`
 	UsingExpression    string   `json:"usingExpression,omitempty"`
 	CheckExpression    string   `json:"checkExpression,omitempty"`
 	TenantIndexPresent bool     `json:"tenantIndexPresent"`
+	Owner              string   `json:"owner,omitempty"`
 	Findings           []string `json:"findings,omitempty"`
 }
 
@@ -105,6 +107,8 @@ func (cp *ControlPlane) enforceQueryTableSecurity(ctx context.Context, inventory
 			"CREATE POLICY tenant_isolation ON " + qualified + " FOR ALL TO tenantdb_runtime USING (" + tenantColumn + " = nullif(current_setting('tenantdb.tenant_key', true), '')::uuid) WITH CHECK (" + tenantColumn + " = nullif(current_setting('tenantdb.tenant_key', true), '')::uuid)",
 			"GRANT SELECT, INSERT, UPDATE, DELETE ON " + qualified + " TO tenantdb_runtime",
 			"GRANT SELECT, INSERT, UPDATE, DELETE ON " + qualified + " TO tenantdb_control",
+			"REVOKE TRUNCATE, REFERENCES, TRIGGER ON " + qualified + " FROM tenantdb_runtime",
+			"REVOKE TRUNCATE ON " + qualified + " FROM tenantdb_control",
 		}
 		for _, statement := range statements {
 			if _, err := tx.Exec(ctx, statement); err != nil {
@@ -170,7 +174,58 @@ func (cp *ControlPlane) enforceQueryTableSecurity(ctx context.Context, inventory
 var whitespacePattern = regexp.MustCompile(`\s+`)
 
 func normalizePolicyExpression(expression string) string {
-	return strings.ToLower(whitespacePattern.ReplaceAllString(strings.TrimSpace(expression), " "))
+	// pg_get_expr already deparse-normalizes the expression tree. Canonical
+	// comparison then removes only insignificant whitespace outside string
+	// literals and quoted identifiers; it does not perform substring matching.
+	var out strings.Builder
+	inSingle, inDouble := false, false
+	for i := 0; i < len(expression); i++ {
+		c := expression[i]
+		if inSingle {
+			out.WriteByte(c)
+			if c == '\'' {
+				if i+1 < len(expression) && expression[i+1] == '\'' {
+					i++
+					out.WriteByte(expression[i])
+				} else {
+					inSingle = false
+				}
+			}
+			continue
+		}
+		if inDouble {
+			out.WriteByte(c)
+			if c == '"' {
+				if i+1 < len(expression) && expression[i+1] == '"' {
+					i++
+					out.WriteByte(expression[i])
+				} else {
+					inDouble = false
+				}
+			}
+			continue
+		}
+		switch c {
+		case '\'':
+			inSingle = true
+			out.WriteByte(c)
+		case '"':
+			inDouble = true
+			out.WriteByte(c)
+		case ' ', '\t', '\r', '\n':
+			// insignificant SQL whitespace
+		default:
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			out.WriteByte(c)
+		}
+	}
+	return out.String()
+}
+
+func canonicalTenantPolicyExpression(columnRef string) string {
+	return normalizePolicyExpression("(" + columnRef + " = (NULLIF(current_setting('tenantdb.tenant_key'::text, true), ''::text))::uuid)")
 }
 
 // VerifyRLS independently inspects pg_class/pg_policy/pg_index after migration.
@@ -212,35 +267,88 @@ func (cp *ControlPlane) VerifyRLS(ctx context.Context, inventory core.TenantData
 		if !relforce {
 			entry.Findings = append(entry.Findings, "FORCE ROW LEVEL SECURITY is not enabled")
 		}
-		var using, check *string
-		var polroles bool
-		var cmd string
-		err = cp.cluster.control.pool.QueryRow(ctx, `SELECT pg_get_expr(p.polqual, p.polrelid), pg_get_expr(p.polwithcheck, p.polrelid),
-			'tenantdb_runtime'::regrole = ANY(p.polroles), p.polcmd
-			FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-			WHERE n.nspname = $1 AND c.relname = $2 AND p.polname = 'tenant_isolation'`, schema, table).Scan(&using, &check, &polroles, &cmd)
-		if err == nil {
-			entry.PolicyPresent = true
-			entry.PolicyForRuntime = polroles
-			if using != nil {
-				entry.UsingExpression = normalizePolicyExpression(*using)
+		var owner string
+		if err := cp.cluster.control.pool.QueryRow(ctx, `SELECT pg_get_userbyid(c.relowner) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2`, schema, table).Scan(&owner); err == nil {
+			entry.Owner = owner
+			if owner != "tenantdb_owner" {
+				entry.Findings = append(entry.Findings, "tenant table is not owned by tenantdb_owner")
 			}
-			if check != nil {
-				entry.CheckExpression = normalizePolicyExpression(*check)
+		}
+		var columnRef string
+		if err := cp.cluster.control.pool.QueryRow(ctx, `SELECT format('%I', $1::text)`, inventoryTable.TenantKeyColumn).Scan(&columnRef); err != nil {
+			return nil, classifyPGError(op, err)
+		}
+		expectedExpression := canonicalTenantPolicyExpression(columnRef)
+		policyRows, err := cp.cluster.control.pool.Query(ctx, `SELECT policyname, permissive, roles, cmd, coalesce(qual,''), with_check
+			FROM pg_policies WHERE schemaname=$1 AND tablename=$2 ORDER BY policyname`, schema, table)
+		if err != nil {
+			return nil, classifyPGError(op, err)
+		}
+		type policyFact struct {
+			name, permissive, cmd, qual string
+			check                       *string
+			roles                       []string
+		}
+		policies := []policyFact{}
+		for policyRows.Next() {
+			var fact policyFact
+			if err := policyRows.Scan(&fact.name, &fact.permissive, &fact.roles, &fact.cmd, &fact.qual, &fact.check); err != nil {
+				policyRows.Close()
+				return nil, classifyPGError(op, err)
 			}
-			if !polroles || cmd != "*" {
-				entry.Findings = append(entry.Findings, "tenant_isolation policy is not FOR ALL TO tenantdb_runtime")
-			}
-			for name, expression := range map[string]string{"using": entry.UsingExpression, "check": entry.CheckExpression} {
-				if expression == "" || !strings.Contains(expression, "current_setting") || !strings.Contains(expression, "tenantdb.tenant_key") || !strings.Contains(expression, "nullif") || !strings.Contains(expression, inventoryTable.TenantKeyColumn) {
-					entry.Findings = append(entry.Findings, "tenant_isolation policy "+name+" expression does not enforce transaction-local tenant context")
+			policies = append(policies, fact)
+		}
+		policyRows.Close()
+		if err := policyRows.Err(); err != nil {
+			return nil, classifyPGError(op, err)
+		}
+		canonical := (*policyFact)(nil)
+		runtimeApplicable := 0
+		for i := range policies {
+			fact := &policies[i]
+			applies := false
+			for _, role := range fact.roles {
+				if role == "tenantdb_runtime" || role == "public" {
+					applies = true
 				}
-				if strings.Contains(expression, " or true") || strings.Contains(expression, "= true") {
-					entry.Findings = append(entry.Findings, "tenant_isolation policy "+name+" contains a permissive fallback")
-				}
 			}
-		} else {
+			if !applies {
+				continue
+			}
+			runtimeApplicable++
+			if fact.name == "tenant_isolation" {
+				copyFact := *fact
+				canonical = &copyFact
+				continue
+			}
+			entry.Findings = append(entry.Findings, "additional runtime/PUBLIC policy "+fact.name+" is forbidden")
+		}
+		entry.RuntimePolicyCount = runtimeApplicable
+		if canonical == nil {
 			entry.Findings = append(entry.Findings, "tenant_isolation policy is missing")
+		} else {
+			entry.PolicyPresent = true
+			entry.UsingExpression = normalizePolicyExpression(canonical.qual)
+			if canonical.check != nil {
+				entry.CheckExpression = normalizePolicyExpression(*canonical.check)
+			}
+			roleOK := len(canonical.roles) == 1 && canonical.roles[0] == "tenantdb_runtime"
+			entry.PolicyForRuntime = roleOK
+			if !roleOK || canonical.cmd != "ALL" {
+				entry.Findings = append(entry.Findings, "tenant_isolation policy is not exactly FOR ALL TO tenantdb_runtime")
+			}
+			if canonical.permissive != "PERMISSIVE" {
+				entry.Findings = append(entry.Findings, "tenant_isolation policy has an unrecognized permissive/restrictive shape")
+			}
+			if canonical.check == nil || entry.CheckExpression == "" {
+				entry.Findings = append(entry.Findings, "tenant_isolation policy is missing WITH CHECK")
+			}
+			if entry.UsingExpression != expectedExpression || entry.CheckExpression != expectedExpression {
+				entry.Findings = append(entry.Findings, "tenant_isolation policy expression differs from the canonical tenant predicate")
+			}
+			if runtimeApplicable != 1 {
+				entry.Findings = append(entry.Findings, "runtime-effective policy set must contain exactly the canonical tenant isolation policy")
+			}
 		}
 		var indexExists bool
 		if err := cp.cluster.control.pool.QueryRow(ctx, `SELECT EXISTS(

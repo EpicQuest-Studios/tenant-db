@@ -67,6 +67,7 @@ type Config struct {
 	Isolation                       core.IsolationMode
 	ReleaseMode                     ReleaseMode
 	PoolerMode                      PoolerMode
+	MigratorPoolerMode              PoolerMode
 	RawSQL                          bool
 	ClosedProfileProof              bool
 	Production                      bool
@@ -90,6 +91,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.PoolerMode == "" {
 		c.PoolerMode = PoolerDirect
+	}
+	if c.MigratorPoolerMode == "" {
+		c.MigratorPoolerMode = c.PoolerMode
 	}
 	if c.ApplicationName == "" {
 		c.ApplicationName = "tenantdb-go"
@@ -186,7 +190,13 @@ func (c Config) Validate() error {
 	// schema-reconciler holds a session-level advisory lock across a run. A
 	// transaction pooler may move the next statement to another backend, so this
 	// combination is invalid independent of workload closure.
+	if err := ValidateMigratorPooler(c.MigratorPoolerMode); err != nil {
+		return err
+	}
 	if c.PoolerMode == PoolerTransaction {
+		if c.MigratorPoolerMode == "" {
+			return fmt.Errorf("transaction pooling requires an explicit non-transaction migrator pooler mode")
+		}
 		if c.RawSQL {
 			return fmt.Errorf("PgBouncer transaction pooling is unsupported for arbitrary raw SQL")
 		}

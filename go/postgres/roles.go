@@ -212,6 +212,14 @@ func (c *Cluster) VerifyRolesAndGrants(ctx context.Context) (*RoleVerificationRe
 			report.Findings = append(report.Findings, check.role+": privilege "+check.privileges+" mismatch on "+check.table)
 		}
 	}
+	var controlObjects int
+	if err := c.control.pool.QueryRow(ctx, `SELECT count(*) FROM pg_class cls JOIN pg_namespace nsp ON nsp.oid=cls.relnamespace
+		WHERE nsp.nspname='tenantdb_control' AND cls.relkind IN ('r','v') AND pg_get_userbyid(cls.relowner) <> 'tenantdb_admin'`).Scan(&controlObjects); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	if controlObjects != 0 {
+		report.Findings = append(report.Findings, "tenantdb_control contains objects not owned by tenantdb_admin")
+	}
 	if len(report.Findings) != 0 {
 		return report, core.NewError(core.ErrorCodeMigrationFailed, op, "PostgreSQL role/grant verification failed: "+strings.Join(report.Findings, "; "), false)
 	}

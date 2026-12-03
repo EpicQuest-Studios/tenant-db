@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -127,63 +126,68 @@ func createStagingAndLoad(ctx context.Context, cp *ControlPlane, bundle copyBund
 	}
 	var total int64
 	for _, table := range bundle.Tables {
-		tx, err := conn.Begin(ctx)
-		if err != nil {
-			return 0, classifyPGError(op, err)
-		}
-		committed := false
-		defer func() {
-			if !committed {
-				_ = tx.Rollback(context.Background())
+		if err := func() error {
+			tx, err := conn.Begin(ctx)
+			if err != nil {
+				return classifyPGError(op, err)
 			}
-		}()
-		sourceQ, err := QuoteQualifiedIdentifier(table.Schema, table.Table)
-		if err != nil {
+			committed := false
+			defer func() {
+				if !committed {
+					_ = tx.Rollback(context.Background())
+				}
+			}()
+			sourceQ, err := QuoteQualifiedIdentifier(table.Schema, table.Table)
+			if err != nil {
+				return err
+			}
+			stageQ, err := QuoteQualifiedIdentifier(staging, table.Table)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, "CREATE TABLE "+stageQ+" (LIKE "+sourceQ+" INCLUDING ALL)"); err != nil {
+				return classifyPGError(op, err)
+			}
+			quoted := make([]string, len(table.Columns))
+			for i, c := range table.Columns {
+				quoted[i] = mustQuote(c)
+			}
+			path := files[table.Member]
+			if path == "" {
+				return core.NewError(core.ErrorCodeArtifactCorrupt, op, "artifact table member is missing", false)
+			}
+			n, digest, err := sha256File(path)
+			if err != nil {
+				return err
+			}
+			if n != table.ByteLength || digest != table.Sha256 {
+				return core.NewError(core.ErrorCodeArtifactCorrupt, op, "artifact table member checksum mismatch", false)
+			}
+			f, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			copySQL := "COPY " + stageQ + " (" + strings.Join(quoted, ",") + ") FROM STDIN WITH (FORMAT csv, HEADER true, NULL '\\N')"
+			tag, copyErr := conn.Conn().PgConn().CopyFrom(ctx, f, copySQL)
+			closeErr := f.Close()
+			if copyErr != nil {
+				return classifyPGError(op, copyErr)
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			if tag.RowsAffected() != table.RowCount {
+				return core.NewError(core.ErrorCodeArtifactCorrupt, op, "restored row count does not match artifact manifest", false)
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return classifyPGError(op, err)
+			}
+			committed = true
+			total += tag.RowsAffected()
+			return nil
+		}(); err != nil {
 			return 0, err
 		}
-		stageQ, err := QuoteQualifiedIdentifier(staging, table.Table)
-		if err != nil {
-			return 0, err
-		}
-		if _, err := tx.Exec(ctx, "CREATE TABLE "+stageQ+" (LIKE "+sourceQ+" INCLUDING ALL)"); err != nil {
-			return 0, classifyPGError(op, err)
-		}
-		quoted := make([]string, len(table.Columns))
-		for i, c := range table.Columns {
-			quoted[i] = mustQuote(c)
-		}
-		path := files[table.Member]
-		if path == "" {
-			return 0, core.NewError(core.ErrorCodeArtifactCorrupt, op, "artifact table member is missing", false)
-		}
-		n, digest, err := sha256File(path)
-		if err != nil {
-			return 0, err
-		}
-		if n != table.ByteLength || digest != table.Sha256 {
-			return 0, core.NewError(core.ErrorCodeArtifactCorrupt, op, "artifact table member checksum mismatch", false)
-		}
-		f, err := os.Open(path)
-		if err != nil {
-			return 0, err
-		}
-		copySQL := "COPY " + stageQ + " (" + strings.Join(quoted, ",") + ") FROM STDIN WITH (FORMAT csv, HEADER true, NULL '\\N')"
-		tag, copyErr := conn.Conn().PgConn().CopyFrom(ctx, f, copySQL)
-		closeErr := f.Close()
-		if copyErr != nil {
-			return 0, classifyPGError(op, copyErr)
-		}
-		if closeErr != nil {
-			return 0, closeErr
-		}
-		if tag.RowsAffected() != table.RowCount {
-			return 0, core.NewError(core.ErrorCodeArtifactCorrupt, op, "restored row count does not match artifact manifest", false)
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return 0, classifyPGError(op, err)
-		}
-		committed = true
-		total += tag.RowsAffected()
 	}
 	return total, nil
 }
@@ -214,7 +218,7 @@ func (cp *ControlPlane) RestoreQueryTenant(ctx context.Context, src io.Reader, o
 	}
 	defer os.RemoveAll(work)
 	tarPath := filepath.Join(work, "payload.tar")
-	tarOut, err := os.Create(tarPath)
+	tarOut, err := os.OpenFile(tarPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -240,12 +244,27 @@ func (cp *ControlPlane) RestoreQueryTenant(ctx context.Context, src io.Reader, o
 	if len(manifestBytes) > 1024*1024 {
 		return nil, core.NewError(core.ErrorCodeArtifactFormatUnsupported, op, "bundle manifest exceeds bound", false)
 	}
-	var bundle copyBundleManifest
-	if err := json.Unmarshal(manifestBytes, &bundle); err != nil {
-		return nil, core.WrapError(core.ErrorCodeArtifactCorrupt, op, "bundle manifest is malformed", false, err)
+	bundle, decodeErr := decodeCopyBundleManifest(manifestBytes)
+	if decodeErr != nil {
+		return nil, core.WrapError(core.ErrorCodeArtifactCorrupt, op, "bundle manifest is malformed or unsupported", false, decodeErr)
 	}
-	if bundle.Format != "postgres-copy-bundle/v1" || bundle.TenantKey.Validate() != nil {
+	if bundle.TenantKey.Validate() != nil || bundle.SnapshotID == "" {
 		return nil, core.NewError(core.ErrorCodeArtifactFormatUnsupported, op, "unsupported copy bundle manifest", false)
+	}
+	if readResult.Manifest.TenantKey == nil || *readResult.Manifest.TenantKey != bundle.TenantKey || readResult.Manifest.Engine != core.EnginePostgres || readResult.Manifest.Isolation != core.IsolationPostgresQuery {
+		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, op, "artifact envelope tenant or engine scope does not match the authenticated bundle manifest", false)
+	}
+	if len(files) != len(bundle.Tables)+1 {
+		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, op, "copy bundle contains unexpected members", false)
+	}
+	for i, table := range bundle.Tables {
+		expectedMember := fmt.Sprintf("tables/%06d.csv", i+1)
+		if table.Member != expectedMember || files[expectedMember] == "" || files["manifest.json"] == "" {
+			return nil, core.NewError(core.ErrorCodeArtifactCorrupt, op, "copy bundle ordinal table members are malformed", false)
+		}
+		if core.ValidateSchemaFingerprint(table.Sha256) != nil || len(table.Columns) == 0 {
+			return nil, core.NewError(core.ErrorCodeArtifactFormatUnsupported, op, "copy bundle table evidence is malformed", false)
+		}
 	}
 	if bundle.InventoryVersion != options.Inventory.InventoryVersion {
 		return nil, core.NewError(core.ErrorCodeMigrationFailed, op, "artifact inventory version is incompatible", false)
@@ -257,18 +276,22 @@ func (cp *ControlPlane) RestoreQueryTenant(ctx context.Context, src io.Reader, o
 			}
 		}
 	}
-	if options.Policy != RestoreImportAsNewTenant {
-		var tombstones int
-		if err := cp.cluster.control.pool.QueryRow(ctx, `SELECT count(*) FROM tenantdb_control.privacy_tombstone WHERE tenant_key=$1::uuid AND suppression_required_until > now()`, string(bundle.TenantKey)).Scan(&tombstones); err != nil {
-			return nil, classifyPGError(op, err)
-		}
-		if tombstones != 0 {
-			return nil, core.NewError(core.ErrorCodeRestoreAfterErasure, op, "restore of an erased tenant incarnation is forbidden", false)
-		}
+	var tombstones int
+	if err := cp.cluster.control.pool.QueryRow(ctx, `SELECT count(*) FROM tenantdb_control.privacy_tombstone WHERE tenant_key=$1::uuid AND suppression_required_until > now()`, string(bundle.TenantKey)).Scan(&tombstones); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	if tombstones != 0 {
+		return nil, core.NewError(core.ErrorCodeRestoreAfterErasure, op, "restore of an erased tenant incarnation is forbidden", false)
 	}
 	staging := randomStagingSchema()
 	rows, err := createStagingAndLoad(ctx, cp, bundle, files, staging)
 	if err != nil {
+		// Remove a partially created staging schema even when failure occurred before
+		// normal cleanup registration; ignore conflicts because creation may not
+		// have reached the CREATE SCHEMA statement.
+		ctx2, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = cp.cluster.control.pool.Exec(ctx2, "DROP SCHEMA IF EXISTS "+mustQuote(staging)+" CASCADE")
+		cancel()
 		return nil, err
 	}
 	defer func() {
@@ -358,7 +381,7 @@ func (cp *ControlPlane) RestoreQueryTenant(ctx context.Context, src io.Reader, o
 		if err := tx.QueryRow(ctx, "SELECT count(*) FROM "+targetQ+" WHERE "+mustQuote(tableTenantColumn(options.Inventory, table.Table))+"=$1::uuid", string(targetKey)).Scan(&residual); err != nil {
 			return nil, classifyPGError(op, err)
 		}
-		if residual < table.RowCount {
+		if residual != table.RowCount {
 			return nil, core.NewError(core.ErrorCodeRestoreFailed, op, "post-restore row count validation failed", false)
 		}
 	}

@@ -189,8 +189,10 @@ func TestLifecycleAdmissionMatrixAndAdvisoryQuiescence(t *testing.T) {
 	txErr := make(chan error, 1)
 	go func() {
 		txErr <- cluster.Runtime().Transaction(context.Background(), TenantReference{TenantKey: tenant.TenantKey}, TenantTxOptions{}, func(tx *Tx) error {
-			if _, err := tx.Exec(ctx, "SELECT pg_advisory_unlock_all()"); err != nil {
-				return err
+			// Advisory-lock manipulation is now forbidden by the strong tenant SQL
+			// guard. The rejected statement cannot release the admission lock.
+			if _, err := tx.Exec(ctx, "SELECT pg_advisory_unlock_all()"); err == nil {
+				t.Error("advisory unlock unexpectedly passed the tenant SQL guard")
 			}
 			close(admitted)
 			<-release
