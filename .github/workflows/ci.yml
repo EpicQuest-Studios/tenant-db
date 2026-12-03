@@ -38,7 +38,16 @@ jobs:
         run: npm test
       - name: Benchmarks
         working-directory: typescript
-        run: npm run bench
+        run: |
+          TENANTDB_BENCHMARK_JSON_OUT=../benchmark-artifacts/typescript-sqlite-phase1-benchmark.json npm run bench
+          node --input-type=module -e "import { readFileSync } from 'node:fs'; JSON.parse(readFileSync('../benchmark-artifacts/typescript-sqlite-phase1-benchmark.json', 'utf8'));"
+      - name: Upload benchmark artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: typescript-benchmarks-node-${{ matrix.node }}
+          path: benchmark-artifacts/typescript-sqlite-phase1-benchmark.json
+          if-no-files-found: error
       - name: TypeScript module boundaries
         working-directory: typescript
         run: npm run check:boundaries
@@ -58,6 +67,9 @@ jobs:
         with:
           go-version: ${{ matrix.go }}
           cache-dependency-path: go/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.15.0'
       - name: Build
         working-directory: go
         run: go build ./...
@@ -69,7 +81,22 @@ jobs:
         run: go test -race -count=1 ./...
       - name: Benchmarks (20 samples per measurement)
         working-directory: go
-        run: go test ./benchmarks -run '^$' -bench . -benchtime=20x
+        shell: bash
+        run: |
+          mkdir -p ../benchmark-artifacts
+          set +e
+          go test ./benchmarks -run '^$' -bench . -benchtime=20x 2>&1 | tee /tmp/go-benchmark-output.txt
+          benchmark_status="${PIPESTATUS[0]}"
+          set -e
+          node ../.github/scripts/extract-go-benchmark-report.mjs /tmp/go-benchmark-output.txt ../benchmark-artifacts/go-sqlite-phase1-benchmarks.json
+          exit "${benchmark_status}"
+      - name: Upload benchmark artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-benchmarks-go-${{ matrix.go }}
+          path: benchmark-artifacts/go-sqlite-phase1-benchmarks.json
+          if-no-files-found: error
 
   core0-cross-language-tck:
     name: Cross-language core-0 TCK report diff

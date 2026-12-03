@@ -121,14 +121,17 @@ export class SqliteEmbeddedRegistryPersistence implements EmbeddedRegistryPersis
   transaction<T>(callback: (transaction: EmbeddedRegistryTransaction) => T): T {
     if (this.activeTransaction !== undefined) return callback(this.activeTransaction);
     const transaction = new SqliteRegistryTransaction(this.db);
-    this.activeTransaction = transaction;
-    this.db.exec("BEGIN IMMEDIATE");
     try {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      this.db.exec("BEGIN IMMEDIATE");
+      this.activeTransaction = transaction;
       const result = callback(transaction);
       this.db.exec("COMMIT");
       return result;
     } catch (error) {
-      try { this.db.exec("ROLLBACK"); } catch { /* preserve transaction failure */ }
+      if (this.db.isTransaction) {
+        try { this.db.exec("ROLLBACK"); } catch { /* preserve transaction failure */ }
+      }
       throw error;
     } finally {
       this.activeTransaction = undefined;

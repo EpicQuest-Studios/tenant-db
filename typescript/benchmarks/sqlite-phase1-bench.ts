@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { performance, PerformanceObserver } from "node:perf_hooks";
@@ -105,4 +105,10 @@ const report = {
   ],
   durationMs: performance.now() - started,
 };
-console.log(JSON.stringify(report, null, 2));
+const encodedReport = JSON.stringify(report, null, 2);
+const benchmarkJsonOut = process.env.TENANTDB_BENCHMARK_JSON_OUT;
+if (benchmarkJsonOut !== undefined && benchmarkJsonOut !== "") {
+  mkdirSync(path.dirname(benchmarkJsonOut), { recursive: true });
+  writeFileSync(benchmarkJsonOut, `${encodedReport}\n`);
+}
+console.log(encodedReport);

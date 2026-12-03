@@ -145,6 +145,69 @@ func sqlite1TableNames(db *sqlite.Database, ctx context.Context) ([]string, erro
 	return names, err
 }
 
+type sqlite1TableColumn struct {
+	name     string
+	typeName string
+}
+
+func sqlite1TableInfo(db *sqlite.Database, ctx context.Context, table string) ([]sqlite1TableColumn, error) {
+	columns := make([]sqlite1TableColumn, 0, 8)
+	err := db.Query(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table), nil, func(rows *sqlite.Rows) error {
+		for rows.Next() {
+			var cid int64
+			var name, typeName string
+			var notNull int64
+			var defaultValue any
+			var primaryKey int64
+			if err := rows.Scan(&cid, &name, &typeName, &notNull, &defaultValue, &primaryKey); err != nil {
+				return err
+			}
+			columns = append(columns, sqlite1TableColumn{name: name, typeName: typeName})
+		}
+		return nil
+	})
+	return columns, err
+}
+
+func sqlite1RowValues(db *sqlite.Database, ctx context.Context, query string, columnCount int) ([]any, error) {
+	values := make([]any, 0, columnCount)
+	err := db.Query(ctx, query, nil, func(rows *sqlite.Rows) error {
+		if !rows.Next() {
+			return nil
+		}
+		row := make([]any, columnCount)
+		destinations := make([]any, columnCount)
+		for index := range row {
+			destinations[index] = &row[index]
+		}
+		if err := rows.Scan(destinations...); err != nil {
+			return err
+		}
+		values = row
+		if rows.Next() {
+			return fmt.Errorf("metadata singleton query returned multiple rows")
+		}
+		return nil
+	})
+	return values, err
+}
+
+func sqlite1IntegerColumnsPresent(columns []sqlite1TableColumn, names ...string) bool {
+	for _, expected := range names {
+		found := false
+		for _, column := range columns {
+			if column.name == expected && strings.EqualFold(column.typeName, "INTEGER") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
 func sqlite1OpenErrorCode(ctx context.Context, c *sqlite1Context) string {
 	tenantKey, err := c.tenantKey(ctx)
 	if err == nil {
@@ -761,9 +824,61 @@ func executeSqlite1Operation(ctx context.Context, operation map[string]any, c *s
 		if _, err := c.ensureProvisioned(ctx); err != nil {
 			return nil, err
 		}
+		var requiredTables []string
+		var integerMetadataPresent, integerValuesExact bool
+		if err := c.withTenant(ctx, func(db *sqlite.Database) error {
+			var err error
+			requiredTables, err = sqlite1TableNames(db, ctx)
+			if err != nil {
+				return err
+			}
+			identityColumns, err := sqlite1TableInfo(db, ctx, "_tenant_db_identity")
+			if err != nil {
+				return err
+			}
+			schemaColumns, err := sqlite1TableInfo(db, ctx, "_tenant_db_schema_state")
+			if err != nil {
+				return err
+			}
+			identityValues, err := sqlite1RowValues(db, ctx, "SELECT shard_id,lifecycle_generation,metadata_version,created_at_unix_ms FROM _tenant_db_identity WHERE singleton=1", 4)
+			if err != nil {
+				return err
+			}
+			schemaValues, err := sqlite1RowValues(db, ctx, "SELECT target_schema_version,applied_schema_version,minimum_tolerated_schema_version,updated_at_unix_ms FROM _tenant_db_schema_state WHERE singleton=1", 4)
+			if err != nil {
+				return err
+			}
+			integerMetadataPresent = sqlite1IntegerColumnsPresent(identityColumns, "shard_id", "lifecycle_generation", "metadata_version", "created_at_unix_ms") &&
+				sqlite1IntegerColumnsPresent(schemaColumns, "target_schema_version", "applied_schema_version", "minimum_tolerated_schema_version", "updated_at_unix_ms")
+			runtimeIntegerValues := make([]any, 0, 8)
+			for _, value := range append(identityValues, schemaValues...) {
+				if value != nil {
+					runtimeIntegerValues = append(runtimeIntegerValues, value)
+				}
+			}
+			integerValuesExact = len(runtimeIntegerValues) == 8
+			for _, value := range runtimeIntegerValues {
+				if _, ok := value.(int64); !ok {
+					integerValuesExact = false
+					break
+				}
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		valid := integerMetadataPresent && integerValuesExact && len(requiredTables) == 2
+		integerRepresentation := "unexpected"
+		if integerMetadataPresent && integerValuesExact {
+			integerRepresentation = "sqlite-int64"
+		}
+		outcome := "fail"
+		if valid {
+			outcome = "pass"
+		}
 		return map[string]any{
-			"integerRepresentation": "sqlite-int64", "outcome": "pass",
-			"requiredTables": []string{"_tenant_db_identity", "_tenant_db_schema_state"},
+			"integerRepresentation": integerRepresentation, "outcome": outcome,
+			"requiredTables": requiredTables,
 		}, nil
 
 	case "schema-converges":
