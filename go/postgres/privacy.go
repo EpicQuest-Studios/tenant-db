@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -46,29 +47,177 @@ func erasureTables(inventory core.TenantDataInventory) ([]core.TenantDataInvento
 	return tables, nil
 }
 
-func erasureCopyPropagation(until time.Time) core.JSONObject {
+type artifactPropagationSummary struct {
+	Total        int
+	Purged       int
+	PurgePending int
+	Retention    int
+	ByPurpose    map[string]string
+}
+
+func artifactPurposeState(purposes map[string]string, purpose string) string {
+	state, ok := purposes[purpose]
+	if !ok {
+		return string(core.CopyPropagationNotApplicable)
+	}
+	return state
+}
+
+func copyEntry(state, evidence string) map[string]any {
+	return map[string]any{"state": state, "evidenceRef": evidence}
+}
+
+func erasureCopyPropagation(until time.Time, artifacts artifactPropagationSummary) core.JSONObject {
 	expires, err := core.FormatCanonicalTimestamp(until.UTC())
 	if err != nil {
 		expires = "9999-12-31T23:59:59.999Z"
 	}
 	pending := func() map[string]any {
-		return map[string]any{"state": string(core.CopyPropagationPending), "evidenceRef": "external-copy-propagation-required"}
+		return copyEntry(string(core.CopyPropagationPending), "external-copy-propagation-required")
+	}
+	artifactEntry := func(purpose string) map[string]any {
+		state := artifactPurposeState(artifacts.ByPurpose, purpose)
+		if state == string(core.CopyPropagationNotApplicable) {
+			return copyEntry(state, "no-cataloged-postgres-artifact")
+		}
+		return copyEntry(state, "postgres-artifact-catalog")
+	}
+	backup := artifactEntry("backup")
+	if artifacts.Retention > 0 {
+		backup = map[string]any{"state": string(core.CopyPropagationRetentionException), "evidenceRef": "backup-retention-policy", "retentionExceptionExpiresAt": expires}
 	}
 	return core.JSONObject{
-		"primary":              map[string]any{"state": string(core.CopyPropagationCompleted), "evidenceRef": "postgres-online-erasure"},
+		"primary":              copyEntry(string(core.CopyPropagationCompleted), "postgres-online-erasure"),
 		"quarantine":           pending(),
-		"transfer-artifact":    pending(),
-		"backup-artifact":      map[string]any{"state": string(core.CopyPropagationRetentionException), "evidenceRef": "backup-retention-policy", "retentionExceptionExpiresAt": expires},
-		"archive-artifact":     pending(),
-		"export-artifact":      pending(),
+		"transfer-artifact":    artifactEntry("transfer"),
+		"backup-artifact":      backup,
+		"archive-artifact":     artifactEntry("archive"),
+		"export-artifact":      artifactEntry("export"),
 		"download-cache":       pending(),
 		"replica":              pending(),
 		"object-version":       pending(),
-		"control-plane":        map[string]any{"state": string(core.CopyPropagationCompleted), "evidenceRef": "postgres-privacy-tombstone"},
+		"control-plane":        copyEntry(string(core.CopyPropagationCompleted), "postgres-privacy-tombstone"),
 		"control-plane-backup": pending(),
-		"log-trace":            map[string]any{"state": string(core.CopyPropagationNotApplicable), "evidenceRef": "privacy-minimized-postgres-audit"},
+		"log-trace":            copyEntry(string(core.CopyPropagationNotApplicable), "privacy-minimized-postgres-audit"),
 		"delivered-copy":       pending(),
 	}
+}
+
+// propagateErasureToCatalogedArtifacts synchronously applies the local part of
+// artifact propagation before the tenant may be marked erased. file:// artifacts
+// that can be removed become purged; remote/external locators are durably marked
+// purge-pending so receipt copy classes remain honestly in-progress rather than
+// completed.
+func propagateErasureToCatalogedArtifacts(ctx context.Context, cp *ControlPlane, tenantKey core.TenantKey, erasureID string) (artifactPropagationSummary, error) {
+	op := "postgres.privacy.erase-artifacts"
+	summary := artifactPropagationSummary{ByPurpose: map[string]string{}}
+	type artifactRow struct {
+		id, purpose, state, locator string
+		retainUntil                 *time.Time
+		remove                      bool
+	}
+	rows, err := cp.cluster.control.pool.Query(ctx, `SELECT artifact_id,purpose,state,locator_uri,retain_until FROM tenantdb_control.artifact_catalog WHERE tenant_key=$1::uuid AND state<>'purged' FOR UPDATE`, string(tenantKey))
+	if err != nil {
+		return summary, classifyPGError(op, err)
+	}
+	artifacts := []artifactRow{}
+	for rows.Next() {
+		var row artifactRow
+		if err := rows.Scan(&row.id, &row.purpose, &row.state, &row.locator, &row.retainUntil); err != nil {
+			rows.Close()
+			return summary, err
+		}
+		artifacts = append(artifacts, row)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return summary, err
+	}
+	// Deleting bytes is intentionally done before the durable catalog transition;
+	// if local deletion fails, EraseTenant returns before the erased state commit.
+	for i := range artifacts {
+		if strings.HasPrefix(artifacts[i].locator, "file://") {
+			path := strings.TrimPrefix(artifacts[i].locator, "file://")
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				return summary, core.WrapError(core.ErrorCodeRestoreFailed, op, "local artifact purge failed; tenant will not be marked erased", false, err)
+			}
+			artifacts[i].remove = true
+		}
+	}
+	if len(artifacts) != 0 {
+		tx, err := cp.cluster.control.pool.Begin(ctx)
+		if err != nil {
+			return summary, classifyPGError(op, err)
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				_ = tx.Rollback(context.Background())
+			}
+		}()
+		for _, artifact := range artifacts {
+			state := "purge-pending"
+			purged := false
+			if artifact.remove {
+				state = "purged"
+				purged = true
+			}
+			if artifact.retainUntil != nil && artifact.retainUntil.After(time.Now().UTC()) {
+				state = "purge-pending"
+				purged = false
+			}
+			if _, err := tx.Exec(ctx, `UPDATE tenantdb_control.artifact_catalog SET state=$3,purged_at=CASE WHEN $4 THEN now() ELSE purged_at END,record_version=record_version+1 WHERE artifact_id=$1 AND state<>$3`, artifact.id, state, purged); err != nil {
+				return summary, classifyPGError(op, err)
+			}
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO tenantdb_control.control_audit_event(event_id,event_type,actor_ref,tenant_key,operation_id,outcome,created_at,privacy_class) VALUES($1,'postgres.erasure.artifact-propagation','tenantdb_control',$2::uuid,$3,'success',now(),'pseudonymous') ON CONFLICT(event_id) DO NOTHING`, erasureID+":artifacts", string(tenantKey), erasureID); err != nil {
+			return summary, classifyPGError(op, err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return summary, classifyPGError(op, err)
+		}
+		committed = true
+	}
+	// Re-read the post-update truth and derive honest per-purpose copy states.
+	stateRows, err := cp.cluster.control.pool.Query(ctx, `SELECT purpose,state,retain_until FROM tenantdb_control.artifact_catalog WHERE tenant_key=$1::uuid`, string(tenantKey))
+	if err != nil {
+		return summary, classifyPGError(op, err)
+	}
+	defer stateRows.Close()
+	purposeWorst := map[string]int{}
+	rank := map[string]int{"purged": 0, "expired": 1, "purge-pending": 2, "published": 2, "available": 2, "staging": 2, "failed": 2}
+	for stateRows.Next() {
+		var purpose, state string
+		var retainUntil *time.Time
+		if err := stateRows.Scan(&purpose, &state, &retainUntil); err != nil {
+			return summary, err
+		}
+		summary.Total++
+		switch state {
+		case "purged":
+			summary.Purged++
+		case "purge-pending":
+			summary.PurgePending++
+		}
+		if retainUntil != nil && retainUntil.After(time.Now().UTC()) && strings.Contains(strings.ToLower(purpose), "backup") {
+			summary.Retention++
+		}
+		if rank[state] > purposeWorst[purpose] {
+			purposeWorst[purpose] = rank[state]
+		}
+		summary.ByPurpose[purpose] = state
+	}
+	for purpose := range summary.ByPurpose {
+		switch purposeWorst[purpose] {
+		case 0:
+			summary.ByPurpose[purpose] = string(core.CopyPropagationCompleted)
+		case 1:
+			summary.ByPurpose[purpose] = string(core.CopyPropagationInProgress)
+		default:
+			summary.ByPurpose[purpose] = string(core.CopyPropagationInProgress)
+		}
+	}
+	return summary, nil
 }
 
 func durableErasureID(existing string) (string, error) {
@@ -209,6 +358,10 @@ func (cp *ControlPlane) EraseTenant(ctx context.Context, options ErasureOptions)
 	if result.ResidualRows != 0 {
 		return nil, core.NewError(core.ErrorCodeRestoreFailed, op, "post-erasure residual row validation failed", false)
 	}
+	artifactSummary, err := propagateErasureToCatalogedArtifacts(ctx, cp, options.TenantKey, erasureID)
+	if err != nil {
+		return nil, err
+	}
 	evidence := map[string]any{"erasureId": erasureID, "tenantKey": string(options.TenantKey), "scope": "tenant", "tables": result.TablesCompleted, "rowsDeleted": fmt.Sprint(result.RowsDeleted)}
 	evidenceBytes, _ := json.Marshal(evidence)
 	sum := sha256.Sum256(evidenceBytes)
@@ -238,7 +391,7 @@ func (cp *ControlPlane) EraseTenant(ctx context.Context, options ErasureOptions)
 		return nil, classifyPGError(op, err)
 	}
 	committed = true
-	result.Receipt = core.ErasureReceipt{ErasureId: core.ErasureId(erasureID), TenantKey: &options.TenantKey, Scope: core.ErasureScopeTenant, State: core.ErasureCompleted, CopyPropagation: erasureCopyPropagation(options.SuppressionRequiredUntil), EvidenceHash: hash, SuppressionRequiredUntil: options.SuppressionRequiredUntil, BestEffortPhysical: true, CompletedAt: now}
+	result.Receipt = core.ErasureReceipt{ErasureId: core.ErasureId(erasureID), TenantKey: &options.TenantKey, Scope: core.ErasureScopeTenant, State: core.ErasureCompleted, CopyPropagation: erasureCopyPropagation(options.SuppressionRequiredUntil, artifactSummary), EvidenceHash: hash, SuppressionRequiredUntil: options.SuppressionRequiredUntil, BestEffortPhysical: true, CompletedAt: now}
 	return result, nil
 }
 
@@ -364,7 +517,7 @@ func (cp *ControlPlane) EraseDataSubject(ctx context.Context, options DataSubjec
 	if _, err := cp.cluster.control.pool.Exec(ctx, `INSERT INTO tenantdb_control.privacy_tombstone(erasure_id,tenant_key,data_subject_ref_hash,scope,suppression_required_until,evidence_hash,completed_at,record_version) VALUES($1::uuid,$2::uuid,$3,'data-subject',$4,$5,$6,1) ON CONFLICT(erasure_id) DO NOTHING`, erasureID, string(options.TenantKey), subjectHash, options.SuppressionRequiredUntil, hash, now); err != nil {
 		return nil, classifyPGError(op, err)
 	}
-	result.Receipt = core.ErasureReceipt{ErasureId: core.ErasureId(erasureID), TenantKey: &options.TenantKey, Scope: core.ErasureScopeDataSubject, State: core.ErasureCompleted, CopyPropagation: erasureCopyPropagation(options.SuppressionRequiredUntil), EvidenceHash: hash, SuppressionRequiredUntil: options.SuppressionRequiredUntil, BestEffortPhysical: true, CompletedAt: now}
+	result.Receipt = core.ErasureReceipt{ErasureId: core.ErasureId(erasureID), TenantKey: &options.TenantKey, Scope: core.ErasureScopeDataSubject, State: core.ErasureCompleted, CopyPropagation: erasureCopyPropagation(options.SuppressionRequiredUntil, artifactPropagationSummary{ByPurpose: map[string]string{}}), EvidenceHash: hash, SuppressionRequiredUntil: options.SuppressionRequiredUntil, BestEffortPhysical: true, CompletedAt: now}
 	return result, nil
 }
 

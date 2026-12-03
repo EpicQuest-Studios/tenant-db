@@ -205,6 +205,22 @@ func (s *SchemaScheduler) RenewClaim(ctx context.Context, unit core.SchemaUnitId
 	return tag.RowsAffected() == 1, nil
 }
 
+func (s *SchemaScheduler) transitionClaimStatus(ctx context.Context, unit core.SchemaUnitId, token, status string) error {
+	op := "postgres.scheduler.transition"
+	tag, err := s.control.cluster.control.pool.Exec(ctx, `UPDATE tenantdb_control.tenant_schema_state SET status=$3,updated_at=now() WHERE schema_unit_id=$1 AND claim_token=$2::uuid AND claimed_by=$4`, string(unit), token, status, s.cfg.WorkerID)
+	if err != nil {
+		return classifyPGError(op, err)
+	}
+	if tag.RowsAffected() != 1 {
+		return core.NewError(core.ErrorCodeLifecycleOperationConflict, op, "schema scheduler claim CAS was lost before durable phase transition", true)
+	}
+	eventID := token + ":" + status
+	if _, err := s.control.cluster.control.pool.Exec(ctx, `INSERT INTO tenantdb_control.control_audit_event(event_id,event_type,actor_ref,operation_id,outcome,created_at,privacy_class) VALUES($1,$2,$3,$4,'success',now(),'operational') ON CONFLICT(event_id) DO NOTHING`, eventID, "postgres.scheduler."+status, s.cfg.WorkerID, string(unit)); err != nil {
+		return classifyPGError(op, err)
+	}
+	return nil
+}
+
 func (s *SchemaScheduler) finishClaim(ctx context.Context, unit core.SchemaUnitId, token string, success bool, appliedVersion int64, fingerprint core.SchemaFingerprint, runErr error) error {
 	status := "failed-retryable"
 	lastError := any(nil)
@@ -326,11 +342,21 @@ func (s *SchemaScheduler) RunOnce(ctx context.Context) (bool, error) {
 	var result *postgresReconcilerExecution
 	skipped := claimed.Row.AppliedVersion != nil && *claimed.Row.AppliedVersion >= claimed.Row.TargetVersion
 	fingerprint := desiredSQLFingerprint(desired)
-	if !skipped {
+	if err == nil {
+		err = s.transitionClaimStatus(runCtx, unit, claimed.Token, "reconciling")
+	}
+	if err == nil && !skipped {
 		s.control.cluster.observeMigrationWorkerConnections()
 		result, err = executePostgresReconciler(runCtx, s.control.cluster, claimed.Row.SchemaName, desired, s.control.cluster.config.LockTimeout, s.control.cluster.config.StatementTimeout)
 		if err == nil {
 			fingerprint = result.SchemaFingerprint
+		}
+	}
+	if err == nil {
+		err = s.transitionClaimStatus(runCtx, unit, claimed.Token, "verifying")
+	}
+	if err == nil && !skipped {
+		if result != nil {
 			if claimed.Row.Scope == string(core.SchemaUnitScopePostgresQueryShared) {
 				inventory, ok := s.cfg.InventoryBySchemaUnit[unit]
 				if !ok {

@@ -220,6 +220,45 @@ func (c *Cluster) VerifyRolesAndGrants(ctx context.Context) (*RoleVerificationRe
 	if controlObjects != 0 {
 		report.Findings = append(report.Findings, "tenantdb_control contains objects not owned by tenantdb_admin")
 	}
+	approved := map[string]bool{"plpgsql": true}
+	for _, extension := range c.config.ApprovedExtensions {
+		approved[extension] = true
+	}
+	extensionRows, err := c.control.pool.Query(ctx, `SELECT e.extname,pg_get_userbyid(e.extowner),e.extversion FROM pg_extension e ORDER BY e.extname`)
+	if err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	for extensionRows.Next() {
+		var name, owner, version string
+		if err := extensionRows.Scan(&name, &owner, &version); err != nil {
+			extensionRows.Close()
+			return nil, err
+		}
+		if !approved[name] {
+			report.Findings = append(report.Findings, "extension "+name+": not in the centrally approved extension policy")
+		}
+		if owner == "tenantdb_runtime" || owner == "tenantdb_control" {
+			report.Findings = append(report.Findings, "extension "+name+": forbidden mutable-role ownership")
+		}
+		if version == "" {
+			report.Findings = append(report.Findings, "extension "+name+": missing immutable version evidence")
+		}
+	}
+	extensionRows.Close()
+	var unsafeShared int
+	if err := c.control.pool.QueryRow(ctx, `SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.prosecdef AND pg_get_userbyid(p.proowner)<>'tenantdb_owner'`).Scan(&unsafeShared); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	if unsafeShared != 0 {
+		report.Findings = append(report.Findings, "public schema contains unaudited SECURITY DEFINER functions not owned by tenantdb_owner")
+	}
+	var unsafeSharedObjects int
+	if err := c.control.pool.QueryRow(ctx, `SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('S','v','m') AND pg_get_userbyid(c.relowner) IN ('tenantdb_runtime','tenantdb_control')`).Scan(&unsafeSharedObjects); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	if unsafeSharedObjects != 0 {
+		report.Findings = append(report.Findings, "public schema contains shared objects owned by mutable runtime/control roles")
+	}
 	if len(report.Findings) != 0 {
 		return report, core.NewError(core.ErrorCodeMigrationFailed, op, "PostgreSQL role/grant verification failed: "+strings.Join(report.Findings, "; "), false)
 	}

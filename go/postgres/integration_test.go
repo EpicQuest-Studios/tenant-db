@@ -42,6 +42,21 @@ func TestMain(m *testing.M) {
 	// Another package's PostgreSQL suite can legitimately hold the lock for
 	// minutes. Do not use the short connect timeout here; otherwise whichever
 	// package starts second would be flaky under `go test ./...` concurrency.
+	ctx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
+	var dbComment string
+	commentErr := conn.QueryRow(ctx, `SELECT coalesce(shobj_description(oid,'pg_database'),'') FROM pg_database WHERE datname=current_database()`).Scan(&dbComment)
+	cancel()
+	destructiveOK := os.Getenv("TENANTDB_PG_DESTRUCTIVE") == "1" || strings.Contains(dbComment, "tenantdb-isolated-destructive-test")
+	if commentErr != nil || !destructiveOK {
+		_ = conn.Close(context.Background())
+		fmt.Fprintf(os.Stderr, "postgres integration tests require an explicit tenantdb-isolated-destructive-test database marker or TENANTDB_PG_DESTRUCTIVE=1\n")
+		os.Exit(1)
+	}
+	if os.Getenv("TENANTDB_PG_SCHED_CHILD") == "1" {
+		code := m.Run()
+		_ = conn.Close(context.Background())
+		os.Exit(code)
+	}
 	ctx, cancel = context.WithTimeout(context.Background(), 5*time.Minute)
 	_, err = conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, postgresPackageTestLockKey)
 	cancel()
@@ -104,7 +119,7 @@ func bootstrapPostgresTestCluster(t *testing.T) {
 			`CREATE SCHEMA public`,
 			`GRANT USAGE ON SCHEMA public TO PUBLIC`,
 		}
-		rows, err := conn.Query(ctx, `SELECT nspname FROM pg_namespace WHERE nspname ~ '^t_[0-9a-f]{32}$' OR nspname LIKE 'tdb_restore_%'`)
+		rows, err := conn.Query(ctx, `SELECT nspname FROM pg_namespace WHERE nspname ~ '^t_[0-9a-f]{32}$' OR nspname LIKE 'tdb_restore_%' OR nspname LIKE 'tdb_stage_%'`)
 		if err != nil {
 			panic(err)
 		}
@@ -149,8 +164,15 @@ func bootstrapPostgresTestCluster(t *testing.T) {
 
 func openTestCluster(t *testing.T, isolation core.IsolationMode) *Cluster {
 	t.Helper()
+	return openTestClusterWithBootstrap(t, isolation, true)
+}
+
+func openTestClusterWithBootstrap(t *testing.T, isolation core.IsolationMode, bootstrap bool) *Cluster {
+	t.Helper()
 	base := testPGURL(t)
-	bootstrapPostgresTestCluster(t)
+	if bootstrap {
+		bootstrapPostgresTestCluster(t)
+	}
 	cfg := Config{
 		RuntimeURL:                      roleURL(t, base, "tenantdb_runtime", "runtimepass"),
 		ControlURL:                      roleURL(t, base, "tenantdb_control", "controlpass"),
@@ -183,6 +205,7 @@ func queryTestInventory() core.TenantDataInventory {
 
 func provisionQueryTenant(t *testing.T, cluster *Cluster, tenantID core.TenantId) *Tenant {
 	t.Helper()
+	inventory := queryTestInventory()
 	tenant, err := cluster.ControlPlane().ProvisionTenant(context.Background(), ProvisionRequest{
 		TenantID: tenantID, Isolation: core.IsolationPostgresQuery,
 		DesiredSchemaSQL: `CREATE TABLE tenant_entries (
@@ -192,7 +215,7 @@ func provisionQueryTenant(t *testing.T, cluster *Cluster, tenantID core.TenantId
 			subject_ref text,
 			PRIMARY KEY (tenant_id, id)
 		)`,
-		TargetSchemaVersion: 1, ClusterDatabaseRef: "tenantdb",
+		TargetSchemaVersion: 1, ClusterDatabaseRef: "tenantdb", Inventory: &inventory,
 	})
 	if err != nil {
 		for current := err; current != nil; current = errors.Unwrap(current) {

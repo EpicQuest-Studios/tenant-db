@@ -80,6 +80,7 @@ type Config struct {
 	ConnectTimeout                  time.Duration
 	Budget                          *ConnectionBudget
 	AllowUnsupportedServerVersion   bool
+	ApprovedExtensions              []string
 }
 
 func (c Config) withDefaults() Config {

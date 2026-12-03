@@ -303,6 +303,7 @@ type ProvisionRequest struct {
 	TargetSchemaVersion           int64
 	MinimumToleratedSchemaVersion int64
 	ClusterDatabaseRef            string
+	Inventory                     *core.TenantDataInventory
 }
 
 // ControlPlane is the privileged lifecycle/control facade. It never exposes
@@ -465,13 +466,101 @@ func (cp *ControlPlane) ProvisionTenant(ctx context.Context, req ProvisionReques
 		_, err = cp.ReconcileSchemaUnit(ctx, SchemaReconcileRequest{
 			SchemaUnitID: core.SchemaUnitId("postgres-query/" + ref), Scope: core.SchemaUnitScopePostgresQueryShared,
 			SchemaName: "public", DesiredSQL: req.DesiredSchemaSQL,
-			TargetSchemaVersion: maxInt64(1, req.TargetSchemaVersion), MinimumToleratedSchemaVersion: req.MinimumToleratedSchemaVersion,
+			TargetSchemaVersion: maxInt64(1, req.TargetSchemaVersion), MinimumToleratedSchemaVersion: req.MinimumToleratedSchemaVersion, Inventory: req.Inventory,
 		})
 		if err != nil {
 			return nil, err
 		}
 	}
-	return cp.transitionWithoutDrain(ctx, key, core.TenantActive)
+	return cp.activateProvisionedTenant(ctx, key, req)
+}
+
+// activateProvisionedTenant is the validated provisioning boundary: it takes the
+// tenant lifecycle advisory lock, proves the expected schema/reconciliation and
+// ownership evidence, then performs the provisioning -> active CAS inside one
+// control transaction. Provisioning never ends through an unvalidated bare UPDATE.
+func (cp *ControlPlane) activateProvisionedTenant(ctx context.Context, key core.TenantKey, req ProvisionRequest) (*Tenant, error) {
+	op := "postgres.control.tenant.activate"
+	if req.Isolation == core.IsolationPostgresQuery && strings.TrimSpace(req.DesiredSchemaSQL) != "" && req.Inventory == nil {
+		return nil, core.NewError(core.ErrorCodePrivacyInventoryMissing, op, "QUERY provisioning cannot activate before inventory-backed RLS validation", false)
+	}
+	if req.Isolation == core.IsolationPostgresQuery && req.Inventory != nil {
+		if err := cp.enforceQueryTableSecurity(ctx, *req.Inventory); err != nil {
+			return nil, err
+		}
+		if _, err := cp.VerifyRLS(ctx, *req.Inventory); err != nil {
+			return nil, err
+		}
+	}
+	lockKey, err := LifecycleAdvisoryLockKey(key)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := cp.cluster.control.pool.Begin(ctx)
+	if err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(context.Background())
+		}
+	}()
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1::bigint)", lockKey); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	var state string
+	var version int64
+	if err := tx.QueryRow(ctx, `SELECT state,record_version FROM tenantdb_control.tenant_lifecycle WHERE tenant_key=$1::uuid FOR UPDATE`, string(key)).Scan(&state, &version); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	if state != string(core.TenantProvisioning) {
+		return nil, lifecycleStateError(op, core.TenantLifecycleState(state))
+	}
+	if req.Isolation == core.IsolationPostgresSchema {
+		schemaName, _ := SchemaNameForTenantKey(key)
+		var unsafe int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM pg_namespace n WHERE n.nspname=$1 AND pg_get_userbyid(n.nspowner)<>'tenantdb_owner'`, schemaName).Scan(&unsafe); err != nil {
+			return nil, classifyPGError(op, err)
+		}
+		if unsafe != 0 {
+			return nil, core.NewError(core.ErrorCodeProvisioningBlocked, op, "tenant schema ownership validation failed before activation", false)
+		}
+	}
+	if strings.TrimSpace(req.DesiredSchemaSQL) != "" {
+		unit := core.SchemaUnitId("postgres-query/" + req.ClusterDatabaseRef)
+		if req.ClusterDatabaseRef == "" {
+			unit = "postgres-query/tenantdb"
+		}
+		if req.Isolation == core.IsolationPostgresSchema {
+			schemaName, _ := SchemaNameForTenantKey(key)
+			unit, _ = schemaUnitForTenant(key, schemaName)
+		}
+		var status string
+		var applied *int64
+		if err := tx.QueryRow(ctx, `SELECT status,applied_version FROM tenantdb_control.tenant_schema_state WHERE schema_unit_id=$1`, string(unit)).Scan(&status, &applied); err != nil {
+			return nil, classifyPGError(op, err)
+		}
+		if status != "current" || applied == nil || *applied < maxInt64(1, req.TargetSchemaVersion) {
+			return nil, core.NewError(core.ErrorCodeProvisioningBlocked, op, "schema reconciliation is not validated current before tenant activation", false)
+		}
+	}
+	tag, err := tx.Exec(ctx, `UPDATE tenantdb_control.tenant_lifecycle SET state='active',record_version=record_version+1,updated_at=now() WHERE tenant_key=$1::uuid AND record_version=$2 AND state='provisioning'`, string(key), version)
+	if err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	if tag.RowsAffected() != 1 {
+		return nil, core.NewError(core.ErrorCodeLifecycleOperationConflict, op, "tenant provisioning activation CAS conflict", true)
+	}
+	eventID, _ := core.NewUUIDv7()
+	if _, err := tx.Exec(ctx, `INSERT INTO tenantdb_control.control_audit_event(event_id,event_type,actor_ref,tenant_key,operation_id,outcome,created_at,privacy_class) VALUES($1,'postgres.provisioning.activated','tenantdb_control',$2::uuid,$1,'success',now(),'operational')`, eventID, string(key)); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	committed = true
+	return cp.GetTenantByKey(ctx, key)
 }
 
 func nullableString(value string) any {
