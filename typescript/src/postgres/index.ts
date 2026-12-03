@@ -1,5 +1,14 @@
-/**
- * PostgreSQL backend adapter surface. Phase 0 intentionally contains no engine implementation;
- * Phase 3 adds the PostgreSQL runtime behind this stable subpath.
- */
 export const POSTGRES_BACKEND = "postgres" as const;
+export * from "./types.js";
+export * from "./keys.js";
+export * from "./errors.js";
+export * from "./driver.js";
+export * from "./pool.js";
+export * from "./control.js";
+export * from "./runtime.js";
+export * from "./rls.js";
+export * from "./roles.js";
+export * from "./budget.js";
+export * from "./migration.js";
+export * from "./artifacts.js";
+export * from "./erasure.js";

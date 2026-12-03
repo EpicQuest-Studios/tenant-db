@@ -76,6 +76,8 @@
   },
   "dependencies": {
     "@epicquest-studios/schema-reconciler-core": "file:./vendor/schema-reconciler-core-0.11.0.tgz",
-    "@epicquest-studios/schema-reconciler-sqlite": "file:./vendor/schema-reconciler-sqlite-0.11.0.tgz"
+    "@epicquest-studios/schema-reconciler-sqlite": "file:./vendor/schema-reconciler-sqlite-0.11.0.tgz",
+    "@epicquest-studios/schema-reconciler-postgresql": "file:./vendor/schema-reconciler-postgresql-0.11.0.tgz",
+    "postgres": "4.1.1"
   }
 }

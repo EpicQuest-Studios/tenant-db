@@ -1,0 +1,574 @@
+[
+  {
+    "id": "TDB-PG3-CTX-001",
+    "specRef": "SPEC-PG.md \u00a7\u00a72-11",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "mode": "postgres-query",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "tdb-pg3-ctx-001"
+    },
+    "operations": [
+      {
+        "op": "missing-context"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "error",
+          "error": {
+            "code": "TENANT_CONTEXT_MISSING"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-PG3-ADM-001",
+    "specRef": "SPEC-PG.md \u00a7\u00a72-11",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "mode": "postgres-query",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "tdb-pg3-adm-001"
+    },
+    "operations": [
+      {
+        "op": "strict-admission"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "writeRows": "1",
+            "readRows": 1,
+            "payload": "payload"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-PG3-RO-001",
+    "specRef": "SPEC-PG.md \u00a7\u00a72-11",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "mode": "postgres-query",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "tdb-pg3-ro-001"
+    },
+    "operations": [
+      {
+        "op": "readonly-rejects-write"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "error",
+          "error": {
+            "code": "MIGRATION_FAILED"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-PG3-TX-001",
+    "specRef": "SPEC-PG.md \u00a7\u00a72-11",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "mode": "postgres-query",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "tdb-pg3-tx-001"
+    },
+    "operations": [
+      {
+        "op": "rollback-clears-context"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "propagated": true,
+            "visibleRows": "0"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-PG3-RLS-001",
+    "specRef": "SPEC-PG.md \u00a7\u00a72-11",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "mode": "postgres-query",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "tdb-pg3-rls-001"
+    },
+    "operations": [
+      {
+        "op": "force-rls-verification"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "valid": true,
+            "enabled": true,
+            "forced": true,
+            "using": true,
+            "check": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-PG3-RLS-002",
+    "specRef": "SPEC-PG.md \u00a7\u00a72-11",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "mode": "postgres-query",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "tdb-pg3-rls-002"
+    },
+    "operations": [
+      {
+        "op": "rls-contamination"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "rowCount": 0,
+            "contaminated": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-PG3-RLS-003",
+    "specRef": "SPEC-PG.md \u00a7\u00a72-11",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "mode": "postgres-query",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "tdb-pg3-rls-003"
+    },
+    "operations": [
+      {
+        "op": "rls-insert-wrong-tenant"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "error",
+          "error": {
+            "code": "TENANT_UNAUTHORIZED"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-PG3-SCHEMA-001",
+    "specRef": "SPEC-PG.md \u00a7\u00a72-11",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "mode": "postgres-schema",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "tdb-pg3-schema-001"
+    },
+    "operations": [
+      {
+        "op": "schema-search-path"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "schemaMatches": true,
+            "tableRows": "1",
+            "directRows": "1"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-PG3-POOL-001",
+    "specRef": "SPEC-PG.md \u00a7\u00a72-11",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "mode": "postgres-query",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "tdb-pg3-pool-001"
+    },
+    "operations": [
+      {
+        "op": "pooler-matrix"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "migratorTransactionSupported": false,
+            "rawTransactionSupported": false,
+            "closedControlledSupported": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-PG3-LIFE-001",
+    "specRef": "SPEC-PG.md \u00a7\u00a72-11",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "mode": "postgres-query",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "tdb-pg3-life-001"
+    },
+    "operations": [
+      {
+        "op": "lifecycle-guard"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "error",
+          "error": {
+            "code": "TENANT_SUSPENDED"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-PG3-CLAIM-001",
+    "specRef": "SPEC-PG.md \u00a7\u00a72-11",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "mode": "postgres-query",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "tdb-pg3-claim-001"
+    },
+    "operations": [
+      {
+        "op": "claim-lease"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "claimed": true,
+            "renewed": true,
+            "wrongCompleteRejected": true,
+            "completed": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-PG3-BUDGET-001",
+    "specRef": "SPEC-PG.md \u00a7\u00a72-11",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "mode": "postgres-query",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "tdb-pg3-budget-001"
+    },
+    "operations": [
+      {
+        "op": "connection-budget"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "valid": true,
+            "required": 32,
+            "remainingHeadroom": 55
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-PG3-EXPORT-001",
+    "specRef": "SPEC-PG.md \u00a7\u00a72-11",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "mode": "postgres-query",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "tdb-pg3-export-001"
+    },
+    "operations": [
+      {
+        "op": "export-restore"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "artifactBytesPositive": true,
+            "manifestTables": 1,
+            "restoredTables": 1,
+            "rowsInserted": "1"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-PG3-ERASE-001",
+    "specRef": "SPEC-PG.md \u00a7\u00a72-11",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "mode": "postgres-query",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "tdb-pg3-erase-001"
+    },
+    "operations": [
+      {
+        "op": "erasure-suppression"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "rowsAffected": "0",
+            "tombstoneRegistered": true,
+            "checkpointed": true,
+            "restoreSuppressed": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-PG3-MIG-001",
+    "specRef": "SPEC-PG.md \u00a7\u00a72-11",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "mode": "postgres-query",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "tdb-pg3-mig-001"
+    },
+    "operations": [
+      {
+        "op": "schema-reconcile"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "reconciled": 1,
+            "outcome": "RECONCILED",
+            "changed": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-PG3-ROLE-001",
+    "specRef": "SPEC-PG.md \u00a7\u00a72-11",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "mode": "postgres-query",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "tdb-pg3-role-001"
+    },
+    "operations": [
+      {
+        "op": "role-matrix"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "valid": true,
+            "findings": [],
+            "migratorInheritsOwner": true,
+            "runtimeLifecycleSelect": true,
+            "runtimeLifecycleUpdate": false
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-PG3-RLS-004",
+    "specRef": "SPEC-PG.md \u00a7\u00a72-11",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "mode": "postgres-query",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "tdb-pg3-rls-004"
+    },
+    "operations": [
+      {
+        "op": "interleaved-contexts"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "visibleIds": [
+              40
+            ],
+            "isolated": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "TDB-PG3-XACT-001",
+    "specRef": "SPEC-PG.md \u00a7\u00a72-11",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "mode": "postgres-query",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript"
+    ],
+    "setup": {
+      "tenantId": "tdb-pg3-xact-001"
+    },
+    "operations": [
+      {
+        "op": "xact-lock-rollback"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "advisoryLocksAfterRollback": "0"
+          }
+        }
+      ]
+    }
+  }
+]
