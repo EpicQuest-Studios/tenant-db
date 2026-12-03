@@ -19,14 +19,15 @@ import (
 )
 
 type copyBundleTable struct {
-	Schema          string   `json:"schema"`
-	Table           string   `json:"table"`
-	Member          string   `json:"member"`
-	Columns         []string `json:"columns"`
-	TenantKeyColumn string   `json:"tenantKeyColumn"`
-	RowCount        int64    `json:"rowCount"`
-	ByteLength      int64    `json:"byteLength"`
-	Sha256          string   `json:"sha256"`
+	Schema          string            `json:"schema"`
+	Table           string            `json:"table"`
+	Member          string            `json:"member"`
+	Columns         []string          `json:"columns"`
+	TenantKeyColumn string            `json:"tenantKeyColumn"`
+	RowCount        int64             `json:"rowCount"`
+	ByteLength      int64             `json:"byteLength"`
+	Sha256          string            `json:"sha256"`
+	ForeignKeys     []core.JSONObject `json:"foreignKeys"`
 }
 
 type copyBundleExclusion struct {
@@ -45,7 +46,7 @@ type copyBundleManifest struct {
 	SnapshotID           string                  `json:"snapshotId"`
 	CreatedAt            time.Time               `json:"createdAt"`
 	Tables               []copyBundleTable       `json:"tables"`
-	Exclusions           []copyBundleExclusion   `json:"exclusions,omitempty"`
+	Exclusions           []copyBundleExclusion   `json:"exclusions"`
 }
 
 type copyBundleCSVProfile struct {
@@ -56,14 +57,15 @@ type copyBundleCSVProfile struct {
 }
 
 type copyBundleWireTable struct {
-	Schema          string      `json:"schema"`
-	Table           string      `json:"table"`
-	Member          string      `json:"member"`
-	Columns         []string    `json:"columns"`
-	TenantKeyColumn string      `json:"tenantKeyColumn"`
-	RowCount        json.Number `json:"rowCount"`
-	ByteLength      json.Number `json:"byteLength"`
-	Sha256          string      `json:"sha256"`
+	Schema          string            `json:"schema"`
+	Table           string            `json:"table"`
+	Member          string            `json:"member"`
+	Columns         []string          `json:"columns"`
+	TenantKeyColumn string            `json:"tenantKeyColumn"`
+	RowCount        json.Number       `json:"rowCount"`
+	ByteLength      json.Number       `json:"byteLength"`
+	Sha256          string            `json:"sha256"`
+	ForeignKeys     []core.JSONObject `json:"foreignKeys"`
 }
 
 type copyBundleWireManifest struct {
@@ -81,7 +83,7 @@ type copyBundleWireManifest struct {
 	CreatedAt            time.Time               `json:"createdAt"`
 	CSV                  copyBundleCSVProfile    `json:"csv"`
 	Tables               []copyBundleWireTable   `json:"tables"`
-	Exclusions           []copyBundleExclusion   `json:"exclusions,omitempty"`
+	Exclusions           []copyBundleExclusion   `json:"exclusions"`
 }
 
 func manifestJSONNumber(value int64) json.Number { return json.Number(fmt.Sprintf("%d", value)) }
@@ -99,10 +101,14 @@ func canonicalCopyBundleManifestBytes(bundle copyBundleManifest) ([]byte, error)
 		wire.AppliedSchemaVersion = manifestJSONNumber(*bundle.AppliedSchemaVersion)
 	}
 	for _, table := range bundle.Tables {
+		foreignKeys := table.ForeignKeys
+		if foreignKeys == nil {
+			foreignKeys = []core.JSONObject{}
+		}
 		wire.Tables = append(wire.Tables, copyBundleWireTable{
 			Schema: table.Schema, Table: table.Table, Member: table.Member, Columns: table.Columns,
 			TenantKeyColumn: table.TenantKeyColumn, RowCount: manifestJSONNumber(table.RowCount),
-			ByteLength: manifestJSONNumber(table.ByteLength), Sha256: table.Sha256,
+			ByteLength: manifestJSONNumber(table.ByteLength), Sha256: table.Sha256, ForeignKeys: foreignKeys,
 		})
 	}
 	return core.MarshalCanonical(wire)
@@ -140,9 +146,13 @@ func decodeCopyBundleManifest(data []byte) (copyBundleManifest, error) {
 		if err != nil || length < 0 {
 			return copyBundleManifest{}, fmt.Errorf("copy bundle byteLength is invalid")
 		}
+		foreignKeys := table.ForeignKeys
+		if foreignKeys == nil {
+			foreignKeys = []core.JSONObject{}
+		}
 		out.Tables = append(out.Tables, copyBundleTable{
 			Schema: table.Schema, Table: table.Table, Member: table.Member, Columns: table.Columns,
-			TenantKeyColumn: table.TenantKeyColumn, RowCount: rows, ByteLength: length, Sha256: table.Sha256,
+			TenantKeyColumn: table.TenantKeyColumn, RowCount: rows, ByteLength: length, Sha256: table.Sha256, ForeignKeys: foreignKeys,
 		})
 	}
 	return out, nil
@@ -182,44 +192,148 @@ func (w *countingHashWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func exportInventoryTables(inventory core.TenantDataInventory) ([]core.TenantDataInventoryTable, []copyBundleExclusion, error) {
+type resolvedExportInventoryTable struct {
+	core.TenantDataInventoryTable
+	Schema  string
+	Name    string
+	Logical string
+}
+
+func inventorySystemSchema(schema string) bool {
+	return schema == "pg_catalog" || schema == "information_schema" || schema == "tenantdb_control" || strings.HasPrefix(schema, "pg_toast")
+}
+
+func resolveExportInventoryTables(inventory core.TenantDataInventory) ([]resolvedExportInventoryTable, error) {
+	op := "postgres.inventory.validate"
 	if err := inventory.Validate(); err != nil {
-		return nil, nil, err
+		return nil, err
+	}
+	resolved := make([]resolvedExportInventoryTable, 0, len(inventory.Tables))
+	seen := map[string]bool{}
+	for _, table := range inventory.Tables {
+		schema, name, err := splitInventoryTable("public", table.Table)
+		if err != nil {
+			return nil, core.WrapError(core.ErrorCodeTenantUnauthorized, op, "inventory table name is malformed", false, err)
+		}
+		if inventorySystemSchema(schema) {
+			return nil, core.NewError(core.ErrorCodeTenantUnauthorized, op, "inventory table is outside the tenant data boundary", false)
+		}
+		logical := logicalTableName(schema, name)
+		if seen[logical] {
+			return nil, core.NewError(core.ErrorCodeTenantUnauthorized, op, "duplicate inventory table", false)
+		}
+		seen[logical] = true
+		if table.IncludeInTenantExport && table.Ownership != core.InventoryOwnershipTenant {
+			return nil, core.NewError(core.ErrorCodeTenantUnauthorized, op, "included inventory table is not tenant-owned", false)
+		}
+		if table.IncludeInTenantExport && table.TenantKeyColumn == "" {
+			return nil, core.NewError(core.ErrorCodeTenantUnauthorized, op, "included inventory table has no tenant-key filter", false)
+		}
+		if !table.IncludeInTenantExport && (table.ExclusionReason == nil || *table.ExclusionReason == "") {
+			return nil, core.NewError(core.ErrorCodePrivacyInventoryMissing, op, "excluded inventory table lacks a documented reason", false)
+		}
+		if err := table.Validate(); err != nil && table.TenantKeyColumn != "" {
+			return nil, err
+		}
+		resolved = append(resolved, resolvedExportInventoryTable{TenantDataInventoryTable: table, Schema: schema, Name: name, Logical: logical})
+	}
+	sort.Slice(resolved, func(i, j int) bool {
+		if resolved[i].ExportOrder != resolved[j].ExportOrder {
+			return resolved[i].ExportOrder < resolved[j].ExportOrder
+		}
+		return resolved[i].Logical < resolved[j].Logical
+	})
+	byLogical := map[string]resolvedExportInventoryTable{}
+	for _, table := range resolved {
+		byLogical[table.Logical] = table
+	}
+	for _, table := range resolved {
+		if !table.IncludeInTenantExport {
+			continue
+		}
+		for _, foreignKey := range table.ForeignKeys {
+			referencedRaw, ok := foreignKey["table"].(string)
+			if !ok || referencedRaw == "" {
+				return nil, core.NewError(core.ErrorCodePrivacyInventoryMissing, op, "foreign-key metadata lacks a referenced table", false)
+			}
+			parentSchema, parentName, err := splitInventoryTable(table.Schema, referencedRaw)
+			if err != nil {
+				return nil, core.WrapError(core.ErrorCodePrivacyInventoryMissing, op, "foreign-key referenced table is malformed", false, err)
+			}
+			parent, ok := byLogical[logicalTableName(parentSchema, parentName)]
+			if !ok || !parent.IncludeInTenantExport || parent.Ownership != core.InventoryOwnershipTenant {
+				return nil, core.NewError(core.ErrorCodePrivacyInventoryMissing, op, "foreign-key completion references an excluded or undeclared table", false)
+			}
+			if parent.Logical != table.Logical && parent.ExportOrder >= table.ExportOrder {
+				return nil, core.NewError(core.ErrorCodePrivacyInventoryMissing, op, "foreign-key dependency order is violated", false)
+			}
+		}
+	}
+	return resolved, nil
+}
+
+func inventoryExportParts(inventory core.TenantDataInventory) ([]resolvedExportInventoryTable, []core.TenantDataInventoryTable, []copyBundleExclusion, error) {
+	resolved, err := resolveExportInventoryTables(inventory)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	tables := []core.TenantDataInventoryTable{}
 	exclusions := []copyBundleExclusion{}
-	for _, table := range inventory.Tables {
-		if err := table.Validate(); err != nil {
-			return nil, nil, err
-		}
-		if table.Ownership != core.InventoryOwnershipTenant {
-			reason := "non-tenant inventory table excluded"
-			if table.IncludeInTenantExport {
-				return nil, nil, core.NewError(core.ErrorCodePrivacyInventoryMissing, "postgres.export.query", "refusing to export an unfiltered shared/internal table", false)
-			}
-			exclusions = append(exclusions, copyBundleExclusion{Table: table.Table, Reason: reason})
+	for _, table := range resolved {
+		if table.IncludeInTenantExport {
+			tables = append(tables, table.TenantDataInventoryTable)
 			continue
 		}
-		if table.IncludeInTenantExport {
-			tables = append(tables, table)
-		} else {
-			reason := "excluded by tenant data inventory"
-			if table.ExclusionReason != nil && *table.ExclusionReason != "" {
-				reason = *table.ExclusionReason
-			}
-			exclusions = append(exclusions, copyBundleExclusion{Table: table.Table, Reason: reason})
+		reason := "excluded by tenant data inventory"
+		if table.ExclusionReason != nil && *table.ExclusionReason != "" {
+			reason = *table.ExclusionReason
 		}
+		exclusions = append(exclusions, copyBundleExclusion{Table: table.Logical, Reason: reason})
 	}
 	if len(tables) == 0 {
-		return nil, nil, core.NewError(core.ErrorCodePrivacyInventoryMissing, "postgres.export.query", "tenant data inventory contains no exportable tenant-owned tables", false)
+		return nil, nil, nil, core.NewError(core.ErrorCodePrivacyInventoryMissing, "postgres.export.query", "tenant data inventory contains no exportable tenant-owned tables", false)
 	}
-	sort.Slice(tables, func(i, j int) bool {
-		if tables[i].ExportOrder != tables[j].ExportOrder {
-			return tables[i].ExportOrder < tables[j].ExportOrder
-		}
-		return tables[i].Table < tables[j].Table
-	})
-	return tables, exclusions, nil
+	return resolved, tables, exclusions, nil
+}
+
+func exportInventoryTables(inventory core.TenantDataInventory) ([]core.TenantDataInventoryTable, []copyBundleExclusion, error) {
+	_, tables, exclusions, err := inventoryExportParts(inventory)
+	return tables, exclusions, err
+}
+
+func tableArtifactEntry(table resolvedExportInventoryTable, include bool, rowCount, byteLength int64, checksum string) core.TableArtifactEntry {
+	foreignKeys := table.ForeignKeys
+	if foreignKeys == nil {
+		foreignKeys = []core.JSONObject{}
+	}
+	entry := core.TableArtifactEntry{
+		"table":             table.Logical,
+		"exportOrder":       table.ExportOrder,
+		"eraseOrder":        table.EraseOrder,
+		"rowCount":          fmt.Sprintf("%d", rowCount),
+		"byteLength":        fmt.Sprintf("%d", byteLength),
+		"checksumSha256":    checksum,
+		"foreignKeys":       foreignKeys,
+		"includeInArtifact": include,
+	}
+	if table.TenantKeyColumn != "" {
+		entry["tenantKeyColumn"] = table.TenantKeyColumn
+	}
+	if table.ExclusionReason != nil {
+		entry["exclusionReason"] = *table.ExclusionReason
+	}
+	return entry
+}
+
+func initialTableArtifactManifest(resolved []resolvedExportInventoryTable) ([]core.TableArtifactEntry, map[string]int) {
+	entries := make([]core.TableArtifactEntry, 0, len(resolved))
+	indexes := make(map[string]int, len(resolved))
+	zeroChecksum := strings.Repeat("0", 64)
+	for _, table := range resolved {
+		indexes[table.Logical] = len(entries)
+		entries = append(entries, tableArtifactEntry(table, false, 0, 0, zeroChecksum))
+	}
+	return entries, indexes
 }
 
 func postgresTableColumns(ctx context.Context, tx pgx.Tx, schema, table string) ([]string, error) {
@@ -275,9 +389,14 @@ func (cp *ControlPlane) ExportQueryTenant(ctx context.Context, key core.TenantKe
 	if err := key.Validate(); err != nil {
 		return nil, err
 	}
-	tables, exclusions, err := exportInventoryTables(options.Inventory)
+	resolvedInventory, tables, exclusions, err := inventoryExportParts(options.Inventory)
 	if err != nil {
 		return nil, err
+	}
+	tableManifest, tableManifestIndex := initialTableArtifactManifest(resolvedInventory)
+	resolvedByLogical := make(map[string]resolvedExportInventoryTable, len(resolvedInventory))
+	for _, table := range resolvedInventory {
+		resolvedByLogical[table.Logical] = table
 	}
 	if options.ArtifactID == "" {
 		id, err := core.NewUUIDv7()
@@ -343,36 +462,9 @@ func (cp *ControlPlane) ExportQueryTenant(ctx context.Context, key core.TenantKe
 		if tenantIndex < 0 {
 			return nil, core.NewError(core.ErrorCodePrivacyInventoryMissing, op, "inventory tenant key column is absent", false)
 		}
-		pk, err := postgresPrimaryKeyColumns(ctx, tx, schema, table)
-		if err != nil {
-			return nil, classifyPGError(op, err)
-		}
-		order := make([]string, 0, len(cols))
-		seenOrder := map[string]bool{}
-		appendOrder := func(col string) {
-			if col != "" && !seenOrder[col] {
-				seenOrder[col] = true
-				order = append(order, col)
-			}
-		}
-		// The primary key (tenant key first when needed) gives a short stable
-		// prefix; every remaining physical column is a deterministic tie-breaker.
-		// Exact duplicate rows are byte-identical, so their relative order cannot
-		// affect the exported bytes.
-		appendOrder(inv.TenantKeyColumn)
-		for _, col := range pk {
-			appendOrder(col)
-		}
-		for _, col := range cols {
-			appendOrder(col)
-		}
-		quotedOrder := make([]string, 0, len(order))
-		for _, col := range order {
-			q, err := QuoteIdentifier(col)
-			if err != nil {
-				return nil, err
-			}
-			quotedOrder = append(quotedOrder, q)
+		order := make([]string, len(cols))
+		for index := range cols {
+			order[index] = fmt.Sprintf("%d", index+1)
 		}
 		qualified, err := QuoteQualifiedIdentifier(schema, table)
 		if err != nil {
@@ -386,7 +478,7 @@ func (cp *ControlPlane) ExportQueryTenant(ctx context.Context, key core.TenantKe
 		}
 		hash := sha256.New()
 		counter := &countingHashWriter{w: file, h: hash}
-		copySQL := "COPY (SELECT " + strings.Join(quotedCols, ",") + " FROM " + qualified + " WHERE " + mustQuote(inventoryKeyColumn(inv)) + " = '" + string(key) + "'::uuid ORDER BY " + strings.Join(quotedOrder, ",") + ") TO STDOUT WITH (FORMAT csv, HEADER true, NULL '\\N', FORCE_QUOTE *)"
+		copySQL := "COPY (SELECT " + strings.Join(quotedCols, ",") + " FROM " + qualified + " WHERE " + mustQuote(inventoryKeyColumn(inv)) + " = '" + string(key) + "'::uuid ORDER BY " + strings.Join(order, ",") + ") TO STDOUT WITH (FORMAT csv, HEADER true, NULL '\\N', QUOTE '\"', ESCAPE '\"', FORCE_QUOTE *)"
 		tag, err := conn.Conn().PgConn().CopyTo(ctx, counter, copySQL)
 		closeErr := file.Close()
 		if err != nil {
@@ -395,7 +487,15 @@ func (cp *ControlPlane) ExportQueryTenant(ctx context.Context, key core.TenantKe
 		if closeErr != nil {
 			return nil, closeErr
 		}
-		entry := copyBundleTable{Schema: schema, Table: table, Member: member, Columns: cols, TenantKeyColumn: inv.TenantKeyColumn, RowCount: tag.RowsAffected(), ByteLength: counter.n, Sha256: hex.EncodeToString(hash.Sum(nil))}
+		foreignKeys := inv.ForeignKeys
+		if foreignKeys == nil {
+			foreignKeys = []core.JSONObject{}
+		}
+		entry := copyBundleTable{Schema: schema, Table: table, Member: member, Columns: cols, TenantKeyColumn: inv.TenantKeyColumn, RowCount: tag.RowsAffected(), ByteLength: counter.n, Sha256: hex.EncodeToString(hash.Sum(nil)), ForeignKeys: foreignKeys}
+		logical := logicalTableName(schema, table)
+		if manifestIndex, ok := tableManifestIndex[logical]; ok {
+			tableManifest[manifestIndex] = tableArtifactEntry(resolvedByLogical[logical], true, entry.RowCount, entry.ByteLength, entry.Sha256)
+		}
 		bundle.Tables = append(bundle.Tables, entry)
 		totalRows += entry.RowCount
 		totalBytes += entry.ByteLength
@@ -451,7 +551,7 @@ func (cp *ControlPlane) ExportQueryTenant(ctx context.Context, key core.TenantKe
 		return nil, err
 	}
 	defer input.Close()
-	artifactManifest := core.TenantArtifactManifest{FormatVersion: 1, Envelope: core.ArtifactEnvelopeTDBA1, ArtifactId: options.ArtifactID, Purpose: core.ArtifactPurposeExport, ArtifactKind: core.ArtifactKindPostgresCopyBundle, Engine: core.EnginePostgres, Isolation: core.IsolationPostgresQuery, TenantKey: &key, Coverage: core.ArtifactCoverageExportSnapshot, PayloadMediaType: "application/vnd.tenantdb.tdbtar1", Compression: options.Compression, CreatedAt: time.Now().UTC().Truncate(time.Millisecond)}
+	artifactManifest := core.TenantArtifactManifest{FormatVersion: 1, Envelope: core.ArtifactEnvelopeTDBA1, ArtifactId: options.ArtifactID, Purpose: core.ArtifactPurposeExport, ArtifactKind: core.ArtifactKindPostgresCopyBundle, Engine: core.EnginePostgres, Isolation: core.IsolationPostgresQuery, TenantKey: &key, Coverage: core.ArtifactCoverageExportSnapshot, TableManifest: tableManifest, PayloadMediaType: "application/vnd.tenantdb.tdbtar1", Compression: options.Compression, CreatedAt: time.Now().UTC().Truncate(time.Millisecond)}
 	if options.SchemaUnitID != "" {
 		unit := options.SchemaUnitID
 		artifactManifest.SchemaUnitId = &unit

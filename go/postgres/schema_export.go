@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/url"
@@ -358,7 +359,123 @@ func captureSharedDependencies(ctx context.Context, tx pgx.Tx, schema string, te
 	return result, names, nil
 }
 
-func writeSchemaArtifact(ctx context.Context, dst io.Writer, work string, dumpPath string, deps *schemaDependencyFile, manifest core.TenantArtifactManifest, tempRoot string) (*core.EnvelopeWriteResult, error) {
+type portableSchemaDependencyFile struct {
+	Format       string                       `json:"format"`
+	SchemaName   string                       `json:"schemaName"`
+	Dependencies []core.SharedDependencyEntry `json:"dependencies"`
+}
+
+func portableSharedDependencyMetadata(raw []byte) (core.JSONObject, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return core.JSONObject{}, nil
+	}
+	var value any
+	if err := core.UnmarshalCanonical(raw, &value); err != nil {
+		// PostgreSQL jsonb output is ordinary JSON rather than a typed canonical
+		// record; decode it without imposing typed-record unknown-field rules.
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, err
+		}
+	}
+	object, ok := value.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("dependency metadata is not an object")
+	}
+	return core.JSONObject(object), nil
+}
+
+func capturePortableSharedDependencies(ctx context.Context, tx pgx.Tx, schema string) ([]core.SharedDependencyEntry, []string, error) {
+	rows, err := tx.Query(ctx, `SELECT 'sequence' AS kind, c.relname AS name, pg_get_userbyid(c.relowner) AS owner, NULL::text AS version, jsonb_build_object('owner',pg_get_userbyid(c.relowner),'grantees',coalesce((SELECT jsonb_agg(jsonb_build_object('grantee',pg_get_userbyid(a.grantee),'privileges',a.privilege_type)) FROM aclexplode(c.relacl) a),'[]'::jsonb)) AS metadata
+		FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind='S'
+		UNION ALL SELECT 'function', p.proname, pg_get_userbyid(p.proowner), NULL, jsonb_build_object('owner',pg_get_userbyid(p.proowner),'identityArguments',pg_get_function_identity_arguments(p.oid),'grantees',coalesce((SELECT jsonb_agg(jsonb_build_object('grantee',pg_get_userbyid(a.grantee),'privileges',a.privilege_type)) FROM aclexplode(p.proacl) a),'[]'::jsonb)) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1
+		UNION ALL SELECT 'type', t.typname, pg_get_userbyid(t.typowner), NULL, jsonb_build_object('owner',pg_get_userbyid(t.typowner)) FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname=$1 AND t.typtype IN ('e','c')
+		UNION ALL SELECT 'extension', e.extname, 'internal', e.extversion, jsonb_build_object('owner','internal','schema',(SELECT nspname FROM pg_namespace WHERE oid=e.extnamespace)) FROM pg_extension e WHERE e.extname <> 'plpgsql'
+		ORDER BY 1,2`, schema)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	dependencies := []core.SharedDependencyEntry{}
+	names := []string{}
+	for rows.Next() {
+		var kind, name, owner string
+		var version *string
+		var metadataRaw []byte
+		if err := rows.Scan(&kind, &name, &owner, &version, &metadataRaw); err != nil {
+			return nil, nil, err
+		}
+		metadata, err := portableSharedDependencyMetadata(metadataRaw)
+		if err != nil {
+			return nil, nil, err
+		}
+		ownership := "tenant"
+		if kind == "extension" {
+			ownership = "shared"
+		}
+		entry := core.SharedDependencyEntry{"kind": kind, "name": name, "ownership": ownership, "requiredForRestore": true, "metadata": metadata}
+		if version != nil && *version != "" {
+			(entry)["version"] = *version
+		}
+		dependencies = append(dependencies, entry)
+		if kind == "extension" {
+			names = append(names, "extension:"+name)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	sort.Strings(names)
+	return dependencies, names, nil
+}
+
+func replaceFixedLengthSchemaToken(dump []byte, source, staging string) ([]byte, error) {
+	sourceBytes := []byte(source)
+	stagingBytes := []byte(staging)
+	if len(sourceBytes) != len(stagingBytes) {
+		return nil, core.NewError(core.ErrorCodeArtifactFormatUnsupported, "postgres.schema-restore.transform", "staging schema token length does not match source schema token length", false)
+	}
+	if bytes.Count(dump, sourceBytes) == 0 {
+		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, "postgres.schema-restore.transform", "custom archive does not contain the authenticated source schema token", false)
+	}
+	return bytes.ReplaceAll(dump, sourceBytes, stagingBytes), nil
+}
+
+func validatePortableSchemaStaging(ctx context.Context, cp *ControlPlane, stagingSchema string) ([]string, error) {
+	op := "postgres.schema-restore.validate"
+	control := cp.cluster.control
+	var badOwners int64
+	if err := control.QueryRow(ctx, `SELECT count(*)::bigint FROM pg_class c JOIN pg_namespace ns ON ns.oid=c.relnamespace WHERE ns.nspname=$1 AND c.relkind IN ('r','p') AND pg_get_userbyid(c.relowner)<>'tenantdb_owner'`, stagingSchema).Scan(&badOwners); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	if badOwners != 0 {
+		return nil, core.NewError(core.ErrorCodeRestoreFailed, op, "staged schema contains objects not owned by tenantdb_owner", false)
+	}
+	rows, err := control.Query(ctx, `SELECT c.relname FROM pg_class c JOIN pg_namespace ns ON ns.oid=c.relnamespace WHERE ns.nspname=$1 AND c.relkind IN ('r','p') ORDER BY c.relname`, stagingSchema)
+	if err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	defer rows.Close()
+	objects := []string{}
+	for rows.Next() {
+		var table string
+		if err := rows.Scan(&table); err != nil {
+			return nil, err
+		}
+		objects = append(objects, table)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, table := range objects {
+		q, _ := QuoteQualifiedIdentifier(stagingSchema, table)
+		if _, err := control.Exec(ctx, "SELECT 1 FROM "+q+" WHERE false"); err != nil {
+			return nil, classifyPGError(op, err)
+		}
+	}
+	return objects, nil
+}
+
+func writeSchemaArtifact(ctx context.Context, dst io.Writer, work string, dumpPath string, deps *portableSchemaDependencyFile, manifest core.TenantArtifactManifest, tempRoot string) (*core.EnvelopeWriteResult, error) {
 	depBytes, err := core.MarshalCanonical(deps)
 	if err != nil {
 		return nil, err
@@ -448,11 +565,12 @@ func (cp *ControlPlane) ExportSchemaTenant(ctx context.Context, dst io.Writer, o
 	if err != nil {
 		return nil, err
 	}
-	pgRestorePath, pgRestoreVersion, err := resolvePostgres18Tool(ctx, "pg_restore", options.PgRestorePath)
+	pgRestorePath, _, err := resolvePostgres18Tool(ctx, "pg_restore", options.PgRestorePath)
 	if err != nil {
 		return nil, err
 	}
 	_ = pgRestorePath
+	_ = pgDumpVersion
 	lockKey, err := LifecycleAdvisoryLockKey(options.TenantKey)
 	if err != nil {
 		return nil, err
@@ -492,7 +610,7 @@ func (cp *ControlPlane) ExportSchemaTenant(ctx context.Context, dst io.Writer, o
 	if err := cp.AssertRestoreNotSuppressed(ctx, options.TenantKey); err != nil {
 		return nil, err
 	}
-	deps, names, err := captureSharedDependencies(ctx, tx, options.SchemaName, options.TenantKey, pgDumpVersion, pgRestoreVersion)
+	dependencies, names, err := capturePortableSharedDependencies(ctx, tx, options.SchemaName)
 	if err != nil {
 		return nil, err
 	}
@@ -505,7 +623,11 @@ func (cp *ControlPlane) ExportSchemaTenant(ctx context.Context, dst io.Writer, o
 	}
 	defer os.RemoveAll(work)
 	dumpPath := filepath.Join(work, "schema.dump")
-	if err := pgCommand(ctx, pgDumpPath, cp.cluster.config.ControlURL, "--format=custom", "--schema="+options.SchemaName, "--file="+dumpPath); err != nil {
+	dumpURL := cp.cluster.config.AdminURL
+	if dumpURL == "" {
+		dumpURL = cp.cluster.config.ControlURL
+	}
+	if err := pgCommand(ctx, pgDumpPath, dumpURL, "--format=custom", "--schema-only", "--schema="+options.SchemaName, "--file="+dumpPath); err != nil {
 		return nil, core.WrapError(core.ErrorCodeBackupFailed, op, "pg_dump schema export failed", false, err)
 	}
 	info, err := os.Stat(dumpPath)
@@ -516,7 +638,8 @@ func (cp *ControlPlane) ExportSchemaTenant(ctx context.Context, dst io.Writer, o
 		return nil, classifyPGError(op, err)
 	}
 	committed = true
-	manifest := core.TenantArtifactManifest{FormatVersion: 1, Envelope: core.ArtifactEnvelopeTDBA1, ArtifactId: options.ArtifactID, Purpose: core.ArtifactPurposeArchive, ArtifactKind: core.ArtifactKindPostgresSchemaDump, Engine: core.EnginePostgres, Isolation: core.IsolationPostgresSchema, TenantKey: &options.TenantKey, SchemaName: &options.SchemaName, Coverage: core.ArtifactCoverageArchivePoint, PayloadMediaType: "application/vnd.tenantdb.tdbtar1", Compression: core.ArtifactCompressionNone, CreatedAt: time.Now().UTC().Truncate(time.Millisecond)}
+	deps := &portableSchemaDependencyFile{Format: "postgres-shared-dependencies/v1", SchemaName: options.SchemaName, Dependencies: dependencies}
+	manifest := core.TenantArtifactManifest{FormatVersion: 1, Envelope: core.ArtifactEnvelopeTDBA1, ArtifactId: options.ArtifactID, Purpose: core.ArtifactPurposeArchive, ArtifactKind: core.ArtifactKindPostgresSchemaDump, Engine: core.EnginePostgres, Isolation: core.IsolationPostgresSchema, TenantKey: &options.TenantKey, SchemaName: &options.SchemaName, Coverage: core.ArtifactCoverageArchivePoint, SharedDependencyManifest: dependencies, PayloadMediaType: "application/vnd.tenantdb.tdbtar1", Compression: core.ArtifactCompressionNone, CreatedAt: time.Now().UTC().Truncate(time.Millisecond)}
 	wr, err := writeSchemaArtifact(ctx, dst, work, dumpPath, deps, manifest, options.TempDir)
 	if err != nil {
 		return nil, err
@@ -742,27 +865,10 @@ func (cp *ControlPlane) RestoreSchemaDumpToStaging(ctx context.Context, src io.R
 	if err := cp.cluster.validateOpen(op); err != nil {
 		return nil, err
 	}
-	if cp.cluster.admin == nil || cp.cluster.config.AdminURL == "" {
-		return nil, core.NewError(core.ErrorCodeArtifactAccessDenied, op, "schema archive staging requires the out-of-band operator connection", false)
+	if src == nil {
+		return nil, fmt.Errorf("schema restore source must not be nil")
 	}
-	if stagingSchema == "" {
-		stagingSchema = "tdb_stage_" + randomHexBytes(8)
-	}
-	if !regexp.MustCompile(`^tdb_stage_[0-9a-f]{16,32}$`).MatchString(stagingSchema) {
-		return nil, fmt.Errorf("staging schema must be a unique non-tenant tdb_stage_<hex> identifier")
-	}
-	var exists bool
-	if err := cp.cluster.control.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname=$1)`, stagingSchema).Scan(&exists); err != nil {
-		return nil, classifyPGError(op, err)
-	}
-	if exists {
-		return nil, core.NewError(core.ErrorCodeTenantStateConflict, op, "staging schema already exists", false)
-	}
-	pgDumpPath, _, err := resolvePostgres18Tool(ctx, "pg_dump", "pg_dump")
-	if err != nil {
-		return nil, err
-	}
-	pgRestorePath, pgRestoreVersion, err := resolvePostgres18Tool(ctx, "pg_restore", "pg_restore")
+	pgRestorePath, _, err := resolvePostgres18Tool(ctx, "pg_restore", "pg_restore")
 	if err != nil {
 		return nil, err
 	}
@@ -805,67 +911,53 @@ func (cp *ControlPlane) RestoreSchemaDumpToStaging(ctx context.Context, src io.R
 	if err != nil {
 		return nil, err
 	}
-	var deps schemaDependencyFile
-	if err := core.UnmarshalCanonical(depBytes, &deps); err != nil {
+	var deps portableSchemaDependencyFile
+	if err := json.Unmarshal(depBytes, &deps); err != nil {
 		return nil, core.WrapError(core.ErrorCodeArtifactCorrupt, op, "shared dependency manifest is malformed", false, err)
 	}
-	if deps.Format != "postgres-shared-dependencies/v1" || deps.FormatVersion != 1 || deps.Schema != *readResult.Manifest.SchemaName || deps.TenantKey != *readResult.Manifest.TenantKey || deps.PgRestoreVersion == "" || toolMajorVersion(deps.PgRestoreVersion) != 18 || toolMajorVersion(pgRestoreVersion) != 18 {
-		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, op, "shared dependency manifest does not match the authenticated artifact/tool contract", false)
+	sourceSchema := *readResult.Manifest.SchemaName
+	if deps.Format != "postgres-shared-dependencies/v1" || deps.SchemaName != sourceSchema || deps.Dependencies == nil {
+		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, op, "shared dependency manifest does not match the authenticated schema dump", false)
 	}
-	cmd := exec.CommandContext(ctx, pgRestorePath, "--list", files["schema.dump"])
-	listOutput, err := cmd.CombinedOutput()
-	if err != nil {
-		return nil, core.WrapError(core.ErrorCodeArtifactCorrupt, op, "pg_restore cannot inspect the custom schema archive", false, err)
-	}
-	if !strings.Contains(string(listOutput), deps.Schema) || !strings.Contains(string(listOutput), "Format: CUSTOM") {
-		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, op, "custom archive does not contain the authenticated tenant schema", false)
-	}
-	scratch := "tdb_scratch_" + randomHexBytes(8)
-	quotedScratch, _ := QuoteIdentifier(scratch)
-	if _, err := cp.cluster.admin.Exec(ctx, "CREATE DATABASE "+quotedScratch+" TEMPLATE template0"); err != nil {
-		return nil, classifyPGError(op, err)
-	}
-	scratchCreated := true
-	defer func() {
-		if scratchCreated {
-			ctx2, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_, _ = cp.cluster.admin.Exec(ctx2, "DROP DATABASE IF EXISTS "+quotedScratch)
-		}
-	}()
-	scratchURL, err := replaceDatabaseInURL(cp.cluster.config.AdminURL, scratch)
+	dump, err := os.ReadFile(files["schema.dump"])
 	if err != nil {
 		return nil, err
 	}
-	scratchConn, err := pgx.Connect(ctx, scratchURL)
+	if len(dump) < 5 || string(dump[:5]) != "PGDMP" {
+		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, op, "schema.dump is not a PostgreSQL custom-format archive", false)
+	}
+	const stagingPrefix = "tdb_stage_"
+	tokenLength := len(sourceSchema) - len(stagingPrefix)
+	if tokenLength < 16 || tokenLength > 32 || tokenLength%2 != 0 {
+		return nil, core.NewError(core.ErrorCodeArtifactFormatUnsupported, op, "source schema name cannot be staged under a same-length tdb_stage_<opHex> token", false)
+	}
+	if stagingSchema == "" {
+		stagingSchema = stagingPrefix + randomHexBytes(tokenLength/2)
+	}
+	if !regexp.MustCompile(`^tdb_stage_[0-9a-f]{16,32}$`).MatchString(stagingSchema) || len(stagingSchema) != len(sourceSchema) {
+		return nil, fmt.Errorf("staging schema must be a unique same-length non-tenant tdb_stage_<hex> identifier")
+	}
+	var exists bool
+	if err := cp.cluster.control.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname=$1)`, stagingSchema).Scan(&exists); err != nil {
+		return nil, classifyPGError(op, err)
+	}
+	if exists {
+		return nil, core.NewError(core.ErrorCodeTenantStateConflict, op, "staging schema already exists", false)
+	}
+	transformed, err := replaceFixedLengthSchemaToken(dump, sourceSchema, stagingSchema)
 	if err != nil {
-		return nil, classifyPGError(op, err)
+		return nil, err
 	}
-	if err := installSharedDependencyShells(ctx, scratchConn, &deps, deps.Schema); err != nil {
-		_ = scratchConn.Close(context.Background())
-		return nil, core.WrapError(core.ErrorCodeRestoreFailed, op, "shared dependency preparation failed", false, err)
+	transformedPath := filepath.Join(work, "transformed.dump")
+	if err := os.WriteFile(transformedPath, transformed, 0o600); err != nil {
+		return nil, err
 	}
-	_ = scratchConn.Close(context.Background())
-	if err := pgCommand(ctx, pgRestorePath, scratchURL, "--exit-on-error", "--single-transaction", files["schema.dump"]); err != nil {
-		return nil, core.WrapError(core.ErrorCodeRestoreFailed, op, "pg_restore scratch restoration failed", false, err)
+	targetURL := cp.cluster.config.AdminURL
+	if targetURL == "" {
+		targetURL = cp.cluster.config.MigratorURL
 	}
-	scratchConn, err = pgx.Connect(ctx, scratchURL)
-	if err != nil {
-		return nil, classifyPGError(op, err)
-	}
-	quotedSource, _ := QuoteIdentifier(deps.Schema)
-	quotedStaging, _ := QuoteIdentifier(stagingSchema)
-	if _, err := scratchConn.Exec(ctx, "ALTER SCHEMA "+quotedSource+" RENAME TO "+quotedStaging); err != nil {
-		_ = scratchConn.Close(context.Background())
-		return nil, classifyPGError(op, err)
-	}
-	_ = scratchConn.Close(context.Background())
-	stagedDump := filepath.Join(work, "staged.dump")
-	if err := pgCommand(ctx, pgDumpPath, scratchURL, "--format=custom", "--schema="+stagingSchema, "--file="+stagedDump); err != nil {
-		return nil, core.WrapError(core.ErrorCodeRestoreFailed, op, "staging-schema pg_dump transformation failed", false, err)
-	}
-	if err := pgCommand(ctx, pgRestorePath, cp.cluster.config.MigratorURL, "--exit-on-error", "--single-transaction", stagedDump); err != nil {
-		return nil, core.WrapError(core.ErrorCodeRestoreFailed, op, "pg_restore target staging restoration failed", false, err)
+	if targetURL == "" {
+		return nil, core.NewError(core.ErrorCodeArtifactAccessDenied, op, "schema archive staging requires an operator or migrator connection", false)
 	}
 	stagingComplete := false
 	defer func() {
@@ -875,7 +967,10 @@ func (cp *ControlPlane) RestoreSchemaDumpToStaging(ctx context.Context, src io.R
 			_, _ = cp.cluster.migrator.Exec(ctx2, "DROP SCHEMA IF EXISTS "+mustQuote(stagingSchema)+" CASCADE")
 		}
 	}()
-	objects, err := validateSchemaStaging(ctx, cp, &deps, stagingSchema)
+	if err := pgCommand(ctx, pgRestorePath, targetURL, "--exit-on-error", "--single-transaction", transformedPath); err != nil {
+		return nil, core.WrapError(core.ErrorCodeRestoreFailed, op, "pg_restore target staging restoration failed", false, err)
+	}
+	objects, err := validatePortableSchemaStaging(ctx, cp, stagingSchema)
 	if err != nil {
 		return nil, err
 	}

@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -40,6 +42,7 @@ type options struct {
 	out              string
 	encrypted        bool
 	keyID            string
+	artifactKind     string
 }
 
 type producerEvidence struct {
@@ -53,6 +56,8 @@ type producerEvidence struct {
 	RowProof       string          `json:"rowProof"`
 	ManifestSha256 string          `json:"manifestSha256"`
 	Manifest       json.RawMessage `json:"manifest"`
+	ArtifactKind   string          `json:"artifactKind,omitempty"`
+	SchemaName     string          `json:"schemaName,omitempty"`
 }
 
 type consumerEvidence struct {
@@ -66,7 +71,11 @@ type consumerEvidence struct {
 	Operation        string   `json:"operation"`
 	TenantState      string   `json:"tenantState"`
 	RowsRestored     string   `json:"rowsRestored"`
-	Rows             []string `json:"rows"`
+	Rows             []string `json:"rows,omitempty"`
+	ArtifactKind     string   `json:"artifactKind,omitempty"`
+	SchemaName       string   `json:"schemaName,omitempty"`
+	TablesRestored   int      `json:"tablesRestored,omitempty"`
+	SchemaRestored   bool     `json:"schemaRestored,omitempty"`
 }
 
 func main() {
@@ -85,10 +94,19 @@ func run(argv []string) error {
 		return err
 	}
 	ctx := context.Background()
+	if opts.artifactKind != "query" && opts.artifactKind != "schema" {
+		return fmt.Errorf("unsupported artifact kind %q", opts.artifactKind)
+	}
 	if opts.mode == "produce" {
+		if opts.artifactKind == "schema" {
+			return produceSchema(ctx, opts)
+		}
 		return produce(ctx, opts)
 	}
 	if opts.mode == "restore" {
+		if opts.artifactKind == "schema" {
+			return restoreSchema(ctx, opts)
+		}
 		return restore(ctx, opts)
 	}
 	return fmt.Errorf("unsupported mode %q", opts.mode)
@@ -104,6 +122,7 @@ func parseFlags(mode string, args []string) (options, error) {
 	fs.StringVar(&opts.producerEvidence, "producer-evidence", "", "producer evidence input path")
 	fs.StringVar(&opts.out, "out", "", "evidence output path; stdout when empty")
 	fs.BoolVar(&opts.encrypted, "encrypted", false, "encrypt artifact")
+	fs.StringVar(&opts.artifactKind, "artifact-kind", "query", "artifact exchange kind: query or schema")
 	fs.StringVar(&opts.keyID, "key-id", "artifact-exchange-key", "encryption key id")
 	if err := fs.Parse(args); err != nil {
 		return opts, err
@@ -183,6 +202,152 @@ func openCluster(ctx context.Context, databaseURL string) (*postgres.Cluster, er
 		return nil, err
 	}
 	return postgres.OpenCluster(ctx, postgres.Config{RuntimeURL: runtimeURL, ControlURL: controlURL, MigratorURL: migratorURL, AdminURL: databaseURL, Isolation: core.IsolationPostgresQuery, ReleaseMode: postgres.ReleaseStrict, PoolerMode: postgres.PoolerDirect, ApplicationName: "postgres-artifact-exchange", MaxConns: 2, StatementTimeout: 10 * time.Second, LockTimeout: time.Second, IdleInTransactionSessionTimeout: 5 * time.Second, PoolResetTimeout: time.Second, ConnectTimeout: 3 * time.Second})
+}
+
+func randomHex(length int) (string, error) {
+	buf := make([]byte, length/2)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func produceSchema(ctx context.Context, opts options) error {
+	if err := ensure(ctx, opts.databaseURL); err != nil {
+		return err
+	}
+	cluster, err := openCluster(ctx, opts.databaseURL)
+	if err != nil {
+		return err
+	}
+	defer cluster.Close()
+	control := cluster.ControlPlane()
+	tenant, err := control.ProvisionTenant(ctx, postgres.ProvisionRequest{TenantID: core.TenantId(opts.tenantID), Isolation: core.IsolationPostgresSchema, TargetSchemaVersion: 1})
+	if err != nil {
+		return err
+	}
+	if tenant.SchemaName == "" {
+		return fmt.Errorf("schema provisioning did not return a schema name")
+	}
+	admin, err := pgx.Connect(ctx, opts.databaseURL)
+	if err != nil {
+		return err
+	}
+	defer admin.Close(context.Background())
+	quotedSchema, _ := postgres.QuoteIdentifier(tenant.SchemaName)
+	if _, err := admin.Exec(ctx, `CREATE TABLE `+quotedSchema+`.schema_exchange_items(id integer NOT NULL, tenant_id uuid, subject text, payload bytea)`); err != nil {
+		return err
+	}
+	if _, err := admin.Exec(ctx, `ALTER TABLE `+quotedSchema+`.schema_exchange_items OWNER TO tenantdb_owner`); err != nil {
+		return err
+	}
+	qualifiedTable := quotedSchema + `.schema_exchange_items`
+	for _, statement := range []string{
+		`GRANT USAGE ON SCHEMA ` + quotedSchema + ` TO tenantdb_runtime, tenantdb_control`,
+		`GRANT SELECT, INSERT, UPDATE, DELETE ON ` + qualifiedTable + ` TO tenantdb_runtime`,
+		`GRANT SELECT, INSERT, UPDATE, DELETE ON ` + qualifiedTable + ` TO tenantdb_control`,
+		`REVOKE TRUNCATE, REFERENCES, TRIGGER ON ` + qualifiedTable + ` FROM tenantdb_runtime`,
+		`REVOKE TRUNCATE ON ` + qualifiedTable + ` FROM tenantdb_control`,
+		`ALTER TABLE ` + qualifiedTable + ` ENABLE ROW LEVEL SECURITY`,
+		`ALTER TABLE ` + qualifiedTable + ` FORCE ROW LEVEL SECURITY`,
+		`DROP POLICY IF EXISTS tenant_isolation ON ` + qualifiedTable,
+		`CREATE POLICY tenant_isolation ON ` + qualifiedTable + ` FOR ALL TO tenantdb_runtime USING (tenant_id = nullif(current_setting('tenantdb.tenant_key', true), '')::uuid) WITH CHECK (tenant_id = nullif(current_setting('tenantdb.tenant_key', true), '')::uuid)`,
+	} {
+		if _, err := admin.Exec(ctx, statement); err != nil {
+			return err
+		}
+	}
+	var artifact bytes.Buffer
+	exported, err := control.ExportSchemaTenant(ctx, &artifact, postgres.SchemaExportOptions{TenantKey: tenant.TenantKey, SchemaName: tenant.SchemaName})
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(opts.artifactOut), 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(opts.artifactOut, artifact.Bytes(), 0o600); err != nil {
+		return err
+	}
+	manifestJSON, err := core.MarshalCanonical(exported.Manifest)
+	if err != nil {
+		return err
+	}
+	manifestSha, err := core.ManifestHeaderSha256(exported.Manifest)
+	if err != nil {
+		return err
+	}
+	return emit(opts.out, producerEvidence{SchemaVersion: 1, Language: "go", Mode: "produce", ArtifactKind: "postgres-schema-dump", TenantID: opts.tenantID, TenantKey: string(tenant.TenantKey), SchemaName: tenant.SchemaName, ArtifactID: string(exported.Manifest.ArtifactId), ArtifactFile: filepath.Base(opts.artifactOut), ManifestSha256: manifestSha, Manifest: json.RawMessage(manifestJSON)})
+}
+
+func restoreSchema(ctx context.Context, opts options) error {
+	producerBytes, err := os.ReadFile(opts.producerEvidence)
+	if err != nil {
+		return err
+	}
+	var producer producerEvidence
+	if err := json.Unmarshal(producerBytes, &producer); err != nil {
+		return err
+	}
+	if err := ensure(ctx, opts.databaseURL); err != nil {
+		return err
+	}
+	cluster, err := openCluster(ctx, opts.databaseURL)
+	if err != nil {
+		return err
+	}
+	defer cluster.Close()
+	artifact, err := os.ReadFile(opts.artifact)
+	if err != nil {
+		return err
+	}
+	hexToken, err := randomHex(24)
+	if err != nil {
+		return err
+	}
+	staging := "tdb_stage_" + hexToken
+	objects, err := cluster.ControlPlane().RestoreSchemaDumpToStaging(ctx, bytes.NewReader(artifact), staging)
+	if err != nil {
+		return err
+	}
+	admin, err := pgx.Connect(ctx, opts.databaseURL)
+	if err != nil {
+		return err
+	}
+	defer admin.Close(context.Background())
+	lockKey, err := postgres.LifecycleAdvisoryLockKey(core.TenantKey(producer.TenantKey))
+	if err != nil {
+		return err
+	}
+	tx, err := admin.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(context.Background())
+		}
+	}()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1::bigint)`, lockKey); err != nil {
+		return err
+	}
+	quotedStaging, _ := postgres.QuoteIdentifier(staging)
+	quotedTarget, _ := postgres.QuoteIdentifier(producer.SchemaName)
+	if _, err := tx.Exec(ctx, `DROP SCHEMA IF EXISTS `+quotedTarget+` CASCADE`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `ALTER SCHEMA `+quotedStaging+` RENAME TO `+quotedTarget); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	committed = true
+	var schemaRestored bool
+	if err := admin.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname='schema_exchange_items' AND c.relkind IN ('r','p'))`, producer.SchemaName).Scan(&schemaRestored); err != nil {
+		return err
+	}
+	return emit(opts.out, consumerEvidence{SchemaVersion: 1, Language: "go", Mode: "restore", ArtifactKind: "postgres-schema-dump", ProducerLanguage: producer.Language, TenantID: producer.TenantID, TenantKey: producer.TenantKey, SchemaName: producer.SchemaName, ArtifactID: producer.ArtifactID, Operation: "completed", TablesRestored: len(objects), SchemaRestored: schemaRestored})
 }
 
 func produce(ctx context.Context, opts options) error {

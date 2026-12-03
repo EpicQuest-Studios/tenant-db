@@ -1,10 +1,12 @@
 package tck
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -719,6 +721,15 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 			_ = tx.Rollback(context.Background())
 			return nil, err
 		}
+		unlockAllResult := capturePostgresTCKAction(func() error {
+			_, err := tx.Exec(ctx, `SELECT pg_advisory_unlock_all()`)
+			return err
+		})
+		var during int64
+		if err := tx.QueryRow(ctx, `SELECT count(*)::bigint FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()`).Scan(&during); err != nil {
+			_ = tx.Rollback(context.Background())
+			return nil, err
+		}
 		if err := tx.Rollback(ctx); err != nil {
 			return nil, err
 		}
@@ -726,7 +737,7 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"advisoryLocksAfterRollback": count}, nil
+		return map[string]any{"advisoryLocksAfterRollback": count, "locksHeldBeforeRollback": during, "unlockAllResult": unlockAllResult}, nil
 
 	case "tenant-id-mapping":
 		resolved, err := control.ResolveTenantKey(ctx, c.tenantID)
@@ -748,6 +759,8 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 				sql  string
 			}{
 				{"setConfig", `SELECT set_config('tenantdb.tenant_key','00000000-0000-7000-8000-000000000099',true)`},
+				{"quotedSetConfigCte", `WITH x AS MATERIALIZED (SELECT "set_config"('tenantdb.tenant_key','00000000-0000-7000-8000-000000000099',false) AS sc) SELECT id,payload FROM tck_items WHERE EXISTS (SELECT 1 FROM x)`},
+				{"qualifiedSetConfig", `SELECT pg_catalog.set_config('tenantdb.tenant_key','00000000-0000-7000-8000-000000000099',false)`},
 				{"unlockAll", `SELECT pg_advisory_unlock_all()`},
 				{"truncate", `TRUNCATE tck_items`},
 				{"ddl", `CREATE TABLE evil(id integer)`},
@@ -964,7 +977,7 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 		if err != nil {
 			return nil, err
 		}
-		staging := "tdb_stage_" + strings.ReplaceAll(stagingID, "-", "")[:16]
+		staging := "tdb_stage_" + strings.ReplaceAll(stagingID, "-", "")[:24]
 		_, _ = c.admin.Exec(ctx, `DROP SCHEMA IF EXISTS `+quotePostgresTCKIdentifier(staging)+` CASCADE`)
 		objects, err := control.RestoreSchemaDumpToStaging(ctx, bytes.NewReader(artifact.Bytes()), staging)
 		if err != nil {
@@ -1050,6 +1063,101 @@ func executePostgresTCKOperation(ctx context.Context, vector Vector, c *postgres
 			return err
 		}())
 		return map[string]any{"suppressed": suppressed}, nil
+
+	case "restore-refusal-negative":
+		var artifact bytes.Buffer
+		if _, err := control.ExportQueryTenant(ctx, c.tenantKey, &artifact, postgres.QueryExportOptions{Inventory: c.inventory}); err != nil {
+			return nil, err
+		}
+		decodeArtifact := func(encoded []byte) (core.TenantArtifactManifest, map[string][]byte, error) {
+			var payload bytes.Buffer
+			readResult, err := core.ReadEnvelope(ctx, bytes.NewReader(encoded), &payload, core.EnvelopeReadOptions{})
+			if err != nil {
+				return core.TenantArtifactManifest{}, nil, err
+			}
+			members := map[string][]byte{}
+			tr := tar.NewReader(bytes.NewReader(payload.Bytes()))
+			for {
+				header, err := tr.Next()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					return core.TenantArtifactManifest{}, nil, err
+				}
+				data, err := io.ReadAll(tr)
+				if err != nil {
+					return core.TenantArtifactManifest{}, nil, err
+				}
+				members[header.Name] = data
+			}
+			return readResult.Manifest, members, nil
+		}
+		rebuild := func(mutateCSV, mutateManifest bool) ([]byte, error) {
+			manifest, members, err := decodeArtifact(artifact.Bytes())
+			if err != nil {
+				return nil, err
+			}
+			names := make([]string, 0, len(members))
+			for name := range members {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			inputs := make([]core.TDBTAR1InputMember, 0, len(names))
+			for _, name := range names {
+				data := append([]byte(nil), members[name]...)
+				if mutateCSV && strings.HasPrefix(name, "tables/") && len(data) > 0 {
+					index := 8
+					if len(data) <= index {
+						index = len(data) - 1
+					}
+					if data[index] == 'X' {
+						data[index] = 'Y'
+					} else {
+						data[index] = 'X'
+					}
+				}
+				if mutateManifest && name == "manifest.json" {
+					var object map[string]any
+					if err := core.UnmarshalCanonical(data, &object); err != nil {
+						return nil, err
+					}
+					object["inventoryVersion"] = fmt.Sprint(object["inventoryVersion"]) + "-mismatched"
+					data, err = core.MarshalCanonical(object)
+					if err != nil {
+						return nil, err
+					}
+				}
+				inputs = append(inputs, core.TDBTAR1InputMember{Name: name, Size: int64(len(data)), Reader: bytes.NewReader(data)})
+			}
+			var tarPayload bytes.Buffer
+			if err := core.WriteTDBTAR1(ctx, &tarPayload, inputs); err != nil {
+				return nil, err
+			}
+			var out bytes.Buffer
+			if _, err := core.WriteEnvelope(ctx, &out, manifest, bytes.NewReader(tarPayload.Bytes()), core.EnvelopeWriteOptions{}); err != nil {
+				return nil, err
+			}
+			return out.Bytes(), nil
+		}
+		restoreWith := func(encoded []byte) map[string]any {
+			_, err := control.RestoreQueryTenant(ctx, bytes.NewReader(encoded), postgres.QueryRestoreOptions{Policy: postgres.RestoreReplaceAfterQuiescence, Inventory: c.inventory})
+			return capturePostgresTCKError(err)
+		}
+		corrupted := append([]byte(nil), artifact.Bytes()...)
+		corrupted[len(corrupted)-1] ^= 1
+		corruption := restoreWith(corrupted)
+		checksumArtifact, err := rebuild(true, false)
+		if err != nil {
+			return nil, err
+		}
+		checksumMismatch := restoreWith(checksumArtifact)
+		manifestArtifact, err := rebuild(false, true)
+		if err != nil {
+			return nil, err
+		}
+		manifestMismatch := restoreWith(manifestArtifact)
+		return map[string]any{"corruption": corruption, "checksumMismatch": checksumMismatch, "manifestMismatch": manifestMismatch}, nil
 
 	case "download-grants":
 		artifactID := fmt.Sprintf("artifact-%d", time.Now().UnixNano())

@@ -839,7 +839,7 @@ func (cp *ControlPlane) RestoreQueryTenant(ctx context.Context, src io.Reader, o
 		}
 	}
 	if bundle.InventoryVersion != options.Inventory.InventoryVersion {
-		return nil, core.NewError(core.ErrorCodeMigrationFailed, op, "artifact inventory version is incompatible", false)
+		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, op, "artifact inventory version is incompatible", false)
 	}
 	for _, table := range bundle.Tables {
 		for _, identifier := range append([]string{table.Schema, table.Table}, table.Columns...) {

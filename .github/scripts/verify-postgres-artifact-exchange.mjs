@@ -84,6 +84,63 @@ async function assertPortableBundle(file, producer, name) {
   }
 }
 
+
+async function assertPortableSchemaArtifact(file, producer, name) {
+  const decoded = await decodeArtifact(file);
+  assertCondition(decoded.header.artifactId === producer.artifactId, `${name}: decoded schema artifact id mismatch`);
+  assertCondition(decoded.header.artifactKind === 'postgres-schema-dump', `${name}: schema artifact kind mismatch`);
+  assertCondition(decoded.header.purpose === 'archive', `${name}: schema artifact purpose mismatch`);
+  assertCondition(decoded.header.isolation === 'postgres-schema', `${name}: schema artifact isolation mismatch`);
+  assertCondition(decoded.header.schemaName === producer.schemaName, `${name}: schema artifact schemaName mismatch`);
+  assertCondition(decoded.header.tenantKey === producer.tenantKey, `${name}: schema artifact tenant key mismatch`);
+  assertCondition(Array.isArray(decoded.header.sharedDependencyManifest), `${name}: schema envelope lacks sharedDependencyManifest`);
+  const validation = validateTdbtar1Archive(decoded.payload);
+  assertCondition(validation.entries.length === 2, `${name}: schema artifact member count ${validation.entries.length}`);
+  const entries = new Map(validation.entries.map((entry) => [entry.name, entry]));
+  const dumpEntry = entries.get('schema.dump');
+  const dependencyEntry = entries.get('shared-dependencies.json');
+  assertCondition(dumpEntry !== undefined && dependencyEntry !== undefined, `${name}: schema artifact does not contain exactly schema.dump and shared-dependencies.json`);
+  const dump = decoded.payload.slice(dumpEntry.dataOffset, dumpEntry.dataOffset + dumpEntry.byteLength);
+  assertCondition(Buffer.from(dump.slice(0, 5)).toString('latin1') === 'PGDMP', `${name}: schema.dump is not PostgreSQL custom format`);
+  const depBytes = decoded.payload.slice(dependencyEntry.dataOffset, dependencyEntry.dataOffset + dependencyEntry.byteLength);
+  const dependencies = JSON.parse(new TextDecoder().decode(depBytes));
+  assertCondition(dependencies.format === 'postgres-shared-dependencies/v1', `${name}: shared dependency format mismatch`);
+  assertCondition(dependencies.schemaName === producer.schemaName, `${name}: shared dependency schemaName mismatch`);
+  assertCondition(Array.isArray(dependencies.dependencies), `${name}: shared dependencies are not an array`);
+}
+
+function assertSchemaProducer(producer, language, name) {
+  assertCondition(producer.schemaVersion === 1, `${name}: producer schemaVersion mismatch`);
+  assertCondition(producer.language === language, `${name}: producer language ${producer.language}`);
+  assertCondition(producer.mode === 'produce', `${name}: producer mode ${producer.mode}`);
+  assertCondition(/^t_[0-9a-f]{32}$/.test(producer.schemaName ?? ''), `${name}: producer schemaName mismatch`);
+  assertCondition(producer.manifest?.envelope === 'tdba1', `${name}: schema manifest envelope mismatch`);
+  assertCondition(producer.manifest?.artifactKind === 'postgres-schema-dump', `${name}: schema manifest artifact kind mismatch`);
+  assertCondition(producer.manifest?.purpose === 'archive', `${name}: schema manifest purpose mismatch`);
+  assertCondition(producer.manifest?.schemaName === producer.schemaName, `${name}: schema manifest schemaName mismatch`);
+  assertCondition(producer.manifest?.artifactId === producer.artifactId, `${name}: schema manifest artifact id mismatch`);
+  assertCondition(producer.manifest?.encryption === undefined, `${name}: schema exchange should be plain`);
+  assertCondition(Array.isArray(producer.manifest?.sharedDependencyManifest), `${name}: schema producer manifest lacks dependency manifest`);
+  assertCondition(/^[0-9a-f]{64}$/.test(producer.manifestSha256 ?? ''), `${name}: schema manifestSha256 is not hex sha256`);
+}
+
+async function assertSchemaDirection(name, paths, producerLanguage, consumerLanguage) {
+  const producer = readJson(paths.producerEvidence);
+  const consumer = readJson(paths.consumerEvidence);
+  assertSchemaProducer(producer, producerLanguage, name);
+  assertCondition(consumer.schemaVersion === 1, `${name}: consumer schemaVersion mismatch`);
+  assertCondition(consumer.language === consumerLanguage, `${name}: consumer language ${consumer.language}`);
+  assertCondition(consumer.mode === 'restore', `${name}: consumer mode ${consumer.mode}`);
+  assertCondition(consumer.producerLanguage === producerLanguage, `${name}: consumer producer language mismatch`);
+  assertCondition(consumer.artifactId === producer.artifactId, `${name}: consumer artifact id mismatch`);
+  assertCondition(consumer.operation === 'completed', `${name}: schema restore operation ${consumer.operation}`);
+  assertCondition(consumer.schemaName === producer.schemaName, `${name}: consumer schemaName mismatch`);
+  assertCondition(consumer.tablesRestored === 1 || consumer.tablesRestored === '1', `${name}: tablesRestored ${consumer.tablesRestored}`);
+  assertCondition(consumer.schemaRestored === true, `${name}: schemaRestored ${consumer.schemaRestored}`);
+  await assertPortableSchemaArtifact(paths.artifact, producer, name);
+  return { name, artifactKind: 'postgres-schema-dump', producerLanguage, consumerLanguage, encrypted: false, artifactId: producer.artifactId, tablesRestored: 1, portableSchemaArtifact: true };
+}
+
 function assertProducer(producer, language, name, encrypted) {
   assertCondition(producer.schemaVersion === 1, `${name}: producer schemaVersion mismatch`);
   assertCondition(producer.language === language, `${name}: producer language ${producer.language}`);
@@ -126,10 +183,10 @@ async function assertDirection(name, paths, producerLanguage, consumerLanguage, 
 }
 
 function produceArgs(exchange, paths) {
-  return ['produce', '--database-url', process.env.TENANTDB_PG_URL, '--tenant-id', exchange.producerTenant, '--artifact-out', paths.artifact, '--out', paths.producerEvidence, '--encrypted', String(exchange.encrypted), '--key-id', encryptionKeyId];
+  return ['produce', '--database-url', process.env.TENANTDB_PG_URL, '--tenant-id', exchange.producerTenant, '--artifact-kind', exchange.artifactKind ?? 'query', '--artifact-out', paths.artifact, '--out', paths.producerEvidence, '--encrypted', String(exchange.encrypted), '--key-id', encryptionKeyId];
 }
 function restoreArgs(exchange, paths) {
-  return ['restore', '--database-url', process.env.TENANTDB_PG_URL, '--tenant-id', exchange.producerTenant, '--artifact', paths.artifact, '--producer-evidence', paths.producerEvidence, '--out', paths.consumerEvidence, '--encrypted', String(exchange.encrypted), '--key-id', encryptionKeyId];
+  return ['restore', '--database-url', process.env.TENANTDB_PG_URL, '--tenant-id', exchange.producerTenant, '--artifact-kind', exchange.artifactKind ?? 'query', '--artifact', paths.artifact, '--producer-evidence', paths.producerEvidence, '--out', paths.consumerEvidence, '--encrypted', String(exchange.encrypted), '--key-id', encryptionKeyId];
 }
 function goArgs(args) {
   const converted = [];
@@ -173,13 +230,30 @@ async function main() {
       else runGo(goBin, restoreArgs(exchange, paths), path.join(repoRoot, 'go'));
       outcomes.push(await assertDirection(exchange.name, paths, exchange.producerLanguage, exchange.consumerLanguage, exchange.encrypted));
     }
-    const report = { schemaVersion: 1, artifactKind: 'postgres-copy-bundle', status: 'pass', directions: outcomes };
+    const schemaDirections = [
+      { name: 'schema-typescript-to-go-plain', artifactKind: 'schema', producerLanguage: 'typescript', consumerLanguage: 'go', encrypted: false, producerTenant: `pgs-ts-plain-${stamp}` },
+      { name: 'schema-go-to-typescript-plain', artifactKind: 'schema', producerLanguage: 'go', consumerLanguage: 'typescript', encrypted: false, producerTenant: `pgs-go-plain-${stamp}` },
+    ];
+    for (const exchange of schemaDirections) {
+      const dir = path.join(work, exchange.name);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const paths = { artifact: path.join(dir, 'artifact.tdba'), producerEvidence: path.join(dir, 'producer.json'), consumerEvidence: path.join(dir, 'consumer.json') };
+      if (exchange.producerLanguage === 'typescript') run(process.execPath, [tsHelper, ...produceArgs(exchange, paths)], repoRoot);
+      else runGo(goBin, produceArgs(exchange, paths), path.join(repoRoot, 'go'));
+      if (exchange.consumerLanguage === 'typescript') run(process.execPath, [tsHelper, ...restoreArgs(exchange, paths)], repoRoot);
+      else runGo(goBin, restoreArgs(exchange, paths), path.join(repoRoot, 'go'));
+      outcomes.push(await assertSchemaDirection(exchange.name, paths, exchange.producerLanguage, exchange.consumerLanguage));
+    }
+    const report = { schemaVersion: 1, status: 'pass', queryArtifactKind: 'postgres-copy-bundle', schemaArtifactKind: 'postgres-schema-dump', directions: outcomes };
     mkdirSync(path.dirname(options.out), { recursive: true, mode: 0o700 });
     writeFileSync(options.out, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 });
-    console.log(`postgres artifact exchange pass: ${outcomes.length}/4 directions`);
+    console.log(`postgres artifact exchange pass: 4/4 query directions, 2/2 schema directions`);
   } finally {
     try {
-      run(process.execPath, [tsHelper, 'cleanup', '--database-url', process.env.TENANTDB_PG_URL], repoRoot);
+      const cleanupResult = run(process.execPath, [tsHelper, 'cleanup', '--database-url', process.env.TENANTDB_PG_URL], repoRoot);
+      const cleanupEvidence = JSON.parse(cleanupResult.stdout);
+      assertCondition(cleanupEvidence.operation === 'completed', `cleanup operation ${cleanupEvidence.operation}`);
+      assertCondition((cleanupEvidence.schemaArtifactsCleaned ?? 0) >= 2, `schema artifact cleanup count ${cleanupEvidence.schemaArtifactsCleaned}`);
     } catch (error) {
       cleanupError = error;
       console.error(`postgres artifact exchange cleanup failed: ${error instanceof Error ? error.message : String(error)}`);

@@ -8,6 +8,9 @@ import { activatePostgresTenant, bootstrapPostgresControlPlane, provisionPostgre
 import { applyPostgresRlsPolicy } from '../../typescript/dist/postgres/rls.js';
 import { applyPostgresTenantTableGrants } from '../../typescript/dist/postgres/roles.js';
 import { exportPostgresTenantBundle, preparePostgresTdba1Encryption, restorePostgresTenantBundle } from '../../typescript/dist/postgres/artifacts.js';
+import { exportPostgresSchemaDump, restorePostgresSchemaDump } from '../../typescript/dist/postgres/schema-artifacts.js';
+import { PostgresReconciliationExecutor, PostgresSchemaFleetScheduler } from '../../typescript/dist/postgres/migration.js';
+import { postgresSchemaSchemaUnitId } from '../../typescript/dist/postgres/keys.js';
 import { canonicalTdba1HeaderJson, parseCanonicalJsonBytes } from '../../typescript/dist/core/index.js';
 import { DeterministicKeyProvider } from '../../typescript/dist/transfer/key-provider.js';
 
@@ -25,7 +28,7 @@ const tableSQL = `CREATE TABLE IF NOT EXISTS public.artifact_exchange_items(
 const inventory = { inventoryVersion: 'postgres-artifact-exchange-v1', tables: [{ table: 'public.artifact_exchange_items', tenantKeyColumn: 'tenant_id', ownership: 'tenant', includeInTenantExport: true, exportOrder: 1, eraseOrder: 1, foreignKeys: [] }] };
 const proofSQL = `SELECT payload || '|' || coalesce(nullable,'<null>') || '|' || null_literal || '|' || int64_min::text || '|' || int64_max::text || '|' || real_value::text || '|' || length(blob_value)::text || '|' || encode(blob_value,'hex') AS proof FROM public.artifact_exchange_items WHERE tenant_id=$1::uuid ORDER BY id`;
 
-function usage() { return 'usage: postgres-artifact-exchange-ts.mjs produce|restore --database-url URL --tenant-id ID [--artifact-out FILE | --artifact FILE --producer-evidence FILE] [--out FILE] [--encrypted true|false] [--key-id ID]'; }
+function usage() { return 'usage: postgres-artifact-exchange-ts.mjs produce|restore --database-url URL --tenant-id ID [--artifact-kind query|schema] [--artifact-out FILE | --artifact FILE --producer-evidence FILE] [--out FILE] [--encrypted true|false] [--key-id ID]'; }
 function parseArgs(argv) {
   const [mode, ...rest] = argv;
   if (mode !== 'produce' && mode !== 'restore' && mode !== 'cleanup') throw new Error(usage());
@@ -63,11 +66,66 @@ async function openContext(options) {
 async function cleanup(options) {
   const operator = openPool(options.databaseUrl, 'postgres-artifact-exchange-cleanup');
   try {
+    let schemaArtifactsCleaned = 0;
     await operator.withConnection(async (connection) => {
       await connection.execute('DROP TABLE IF EXISTS public.artifact_exchange_items');
+      const rows = await connection.query('SELECT i.tenant_key::text, l.schema_name FROM tenantdb_control.tenant_identity i JOIN tenantdb_control.tenant_lifecycle l ON l.tenant_key=i.tenant_key WHERE i.tenant_id LIKE $1', ['pgs-%']);
+      for (const row of rows) {
+        if (typeof row.schema_name === 'string' && /^t_[0-9a-f]{32}$/.test(row.schema_name)) {
+          await connection.execute(`DROP SCHEMA IF EXISTS "${row.schema_name}" CASCADE`);
+          await connection.execute('DELETE FROM tenantdb_control.tenant_schema_state WHERE schema_unit_id=$1', [`postgres-schema/${row.schema_name}`]);
+          schemaArtifactsCleaned += 1;
+        }
+        await connection.execute('DELETE FROM tenantdb_control.tenant_identity WHERE tenant_key=$1::uuid', [row.tenant_key]);
+        await connection.execute('DELETE FROM tenantdb_control.tenant_lifecycle WHERE tenant_key=$1::uuid', [row.tenant_key]);
+      }
     });
-    return { schemaVersion: 1, language: 'typescript', mode: 'cleanup', operation: 'completed' };
+    return { schemaVersion: 1, language: 'typescript', mode: 'cleanup', operation: 'completed', schemaArtifactsCleaned };
   } finally { await operator.end().catch(() => undefined); }
+}
+
+
+const schemaInventory = (schemaName) => ({ inventoryVersion: 'postgres-schema-artifact-exchange-v1', tables: [{ table: `${schemaName}.schema_exchange_items`, tenantKeyColumn: '', ownership: 'tenant', includeInTenantExport: true, exportOrder: 1, eraseOrder: 1, foreignKeys: [] }] });
+
+async function produceSchema(options) {
+  const context = await openContext(options);
+  try {
+    const provisioned = await context.operator.withConnection(async (connection) => provisionPostgresTenant(connection, { tenantId: options.tenantId, isolation: 'postgres-schema', activate: false, targetSchemaVersion: 1n }));
+    const schemaName = provisioned.schemaName;
+    if (schemaName === undefined) throw new Error('schema provisioning did not return a schema name');
+    const migratorConfig = { url: roleUrl(options.databaseUrl, 'tenantdb_migrator', 'migratorpass'), applicationName: 'postgres-schema-artifact-exchange-migrator', maxConnections: 2 };
+    const migrator = new PostgresPool(createPostgresJsPool(migratorConfig), migratorConfig);
+    try {
+      const schemaUnitId = postgresSchemaSchemaUnitId(schemaName);
+      const scheduler = new PostgresSchemaFleetScheduler(context.control, new PostgresReconciliationExecutor(migrator), 'postgres-schema-artifact-exchange-worker', 5000);
+      const completions = await scheduler.runOnce({ scope: 'postgres-schema', desiredSchemaByUnit: { [schemaUnitId]: 'CREATE TABLE schema_exchange_items(id integer NOT NULL, tenant_id uuid, subject text, payload bytea);' } });
+      if (completions.length !== 1) throw new Error('schema provisioning reconciliation did not complete');
+    } finally { await migrator.end(); }
+    await context.control.withConnection(async (connection) => activatePostgresTenant(connection, { tenantKey: provisioned.tenantKey, inventory: schemaInventory(schemaName) }));
+    const exported = await context.control.withConnection(async (connection) => exportPostgresSchemaDump(connection, { url: options.databaseUrl, applicationName: 'postgres-schema-artifact-exchange' }, { tenantKey: provisioned.tenantKey, schemaName, quiesce: false }));
+    mkdirSync(path.dirname(options.artifactOut), { recursive: true, mode: 0o700 });
+    writeFileSync(options.artifactOut, exported.artifact, { mode: 0o600 });
+    const manifestJson = canonicalTdba1HeaderJson(exported.manifest);
+    return {
+      schemaVersion: 1, language: 'typescript', mode: 'produce', artifactKind: 'postgres-schema-dump', tenantId: options.tenantId, tenantKey: provisioned.tenantKey,
+      schemaName, artifactId: exported.manifest.artifactId, artifactFile: path.basename(options.artifactOut),
+      manifestSha256: createHash('sha256').update(manifestJson).digest('hex'), manifest: parseCanonicalJsonBytes(new TextEncoder().encode(manifestJson)),
+    };
+  } finally { await context.close(); }
+}
+
+async function restoreSchema(options) {
+  const producer = JSON.parse(readFileSync(options.producerEvidence, 'utf8'));
+  const context = await openContext(options);
+  try {
+    const artifact = new Uint8Array(readFileSync(options.artifact));
+    const restored = await context.operator.withConnection(async (connection) => restorePostgresSchemaDump(connection, { artifact, config: { url: options.databaseUrl, applicationName: 'postgres-schema-artifact-exchange-restore' }, targetTenantKey: producer.tenantKey, targetSchemaName: producer.schemaName }));
+    return {
+      schemaVersion: 1, language: 'typescript', mode: 'restore', artifactKind: 'postgres-schema-dump', producerLanguage: producer.language, tenantId: producer.tenantId,
+      tenantKey: producer.tenantKey, schemaName: producer.schemaName, artifactId: producer.artifactId, operation: 'completed',
+      tablesRestored: restored.tablesRestored, schemaRestored: restored.schemaName === producer.schemaName,
+    };
+  } finally { await context.close(); }
 }
 
 async function produce(options) {
@@ -118,7 +176,9 @@ async function restore(options) {
 
 try {
   const options = parseArgs(process.argv.slice(2));
-  const evidence = options.mode === 'produce' ? await produce(options) : options.mode === 'restore' ? await restore(options) : await cleanup(options);
+  const artifactKind = options.artifactKind ?? 'query';
+  if (artifactKind !== 'query' && artifactKind !== 'schema') throw new Error('--artifact-kind must be query or schema');
+  const evidence = options.mode === 'produce' ? (artifactKind === 'schema' ? await produceSchema(options) : await produce(options)) : options.mode === 'restore' ? (artifactKind === 'schema' ? await restoreSchema(options) : await restore(options)) : await cleanup(options);
   emit(options.out, evidence);
 } catch (error) {
   console.error(`postgres-artifact-exchange-ts: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
