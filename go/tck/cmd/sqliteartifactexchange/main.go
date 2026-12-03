@@ -26,6 +26,8 @@ import (
 
 const artifactExchangeSchemaSQL = "CREATE TABLE exchange_items(id INTEGER PRIMARY KEY, v TEXT);"
 const artifactExchangeRowValue = "cross-language-row"
+const logicalParentSchemaSQL = `CREATE TABLE logical_parents(tenant_key TEXT NOT NULL, id INTEGER PRIMARY KEY, note TEXT);`
+const logicalChildSchemaSQL = `CREATE TABLE logical_children(tenant_key TEXT NOT NULL, id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES logical_parents(id), nullable TEXT, empty_text TEXT NOT NULL, null_literal TEXT NOT NULL, int64_min INTEGER NOT NULL, int64_max INTEGER NOT NULL, real_value REAL NOT NULL, blob_empty BLOB NOT NULL, blob_value BLOB NOT NULL);`
 
 type artifactExchangeOptions struct {
 	mode             string
@@ -36,6 +38,7 @@ type artifactExchangeOptions struct {
 	producerEvidence string
 	out              string
 	encrypted        bool
+	logical          bool
 	keyID            string
 }
 
@@ -103,6 +106,7 @@ func parseFlags(mode string, args []string) (artifactExchangeOptions, error) {
 	fs.StringVar(&opts.producerEvidence, "producer-evidence", "", "producer evidence JSON input path")
 	fs.StringVar(&opts.out, "out", "", "evidence JSON output path; stdout when empty")
 	fs.BoolVar(&opts.encrypted, "encrypted", false, "encrypt produced artifact and configure the deterministic exchange key provider")
+	fs.BoolVar(&opts.logical, "logical", false, "use QUERY sqlite-logical-export artifacts")
 	fs.StringVar(&opts.keyID, "key-id", "artifact-exchange-key", "artifact encryption key id")
 	if err := fs.Parse(args); err != nil {
 		return opts, err
@@ -159,34 +163,93 @@ func firstError(errs ...error) error {
 	return nil
 }
 
+func logicalExchangeInventory() *core.TenantDataInventory {
+	return &core.TenantDataInventory{InventoryVersion: "logical-exchange-v1", Tables: []core.TenantDataInventoryTable{
+		{Table: "logical_parents", TenantKeyColumn: "tenant_key", Ownership: core.InventoryOwnershipTenant, IncludeInTenantExport: true, ExportOrder: 1, EraseOrder: 1, ForeignKeys: []core.JSONObject{}},
+		{Table: "logical_children", TenantKeyColumn: "tenant_key", Ownership: core.InventoryOwnershipTenant, IncludeInTenantExport: true, ExportOrder: 2, EraseOrder: 2, ForeignKeys: []core.JSONObject{{"table": "logical_parents", "from": "parent_id", "to": "id"}}},
+	}}
+}
+
+func seedLogicalQueryExchangeRows(ctx context.Context, standalone *controlplane.Standalone, provisioned *controlplane.QueryProvisionResult) error {
+	physicalIndex := uint32(provisioned.PhysicalShard.PhysicalShardIndex)
+	firstShard := uint32(provisioned.PhysicalShard.FirstShardId)
+	identity := sqlite.IdentityMetadata{
+		NamespaceID: "standalone", ShardID: firstShard, DatabaseID: provisioned.PhysicalShard.DatabaseId, PhysicalShardIndex: &physicalIndex,
+		Isolation: core.IsolationSQLiteQuery, LifecycleGeneration: 1, MetadataVersion: sqlite.TenantDBMetadataVersion,
+		CreatedAtUnixMillis: time.Now().UnixMilli(),
+	}
+	db, err := sqlite.OpenDatabase(ctx, standalone.Manager, sqlite.AcquireRequest{DatabaseID: provisioned.PhysicalShard.DatabaseId, ShardID: firstShard, Type: sqlite.LeaseOperation, ExpectedIdentity: &identity, OwnerEpoch: 1})
+	if err != nil {
+		return err
+	}
+	minInt64 := -int64(9223372036854775807) - 1
+	statements := []struct {
+		sql  string
+		args []any
+	}{
+		{logicalParentSchemaSQL, nil},
+		{logicalChildSchemaSQL, nil},
+		{"INSERT INTO logical_parents(tenant_key,id,note) VALUES(?,?,?)", []any{string(provisioned.Tenant.TenantKey), int64(1), "logical-parent"}},
+		{"INSERT INTO logical_children(tenant_key,id,parent_id,nullable,empty_text,null_literal,int64_min,int64_max,real_value,blob_empty,blob_value) VALUES(?,?,?,?,?,?,?,?,?,?,?)", []any{string(provisioned.Tenant.TenantKey), int64(1), int64(1), nil, "", "NULL", minInt64, int64(9223372036854775807), float64(1.5), []byte{}, []byte{0, 1, 2, 255}}},
+		{"INSERT INTO logical_parents(tenant_key,id,note) VALUES(?,?,?)", []any{"tenant-other", int64(99), "other-tenant"}},
+	}
+	for _, statement := range statements {
+		if _, err := db.Exec(ctx, statement.sql, statement.args...); err != nil {
+			_ = db.Close()
+			return err
+		}
+	}
+	return db.Close()
+}
+
 func produce(ctx context.Context, opts artifactExchangeOptions) error {
 	standalone, err := openStandalone(ctx, opts.root)
 	if err != nil {
 		return err
 	}
-	provisioned, err := standalone.ProvisionTenant(ctx, controlplane.ProvisionRequest{
-		TenantID: core.TenantId(opts.tenantID), TargetSchemaVersion: 1, DesiredSchemaSQL: artifactExchangeSchemaSQL,
-		IdempotencyKey: "artifact-exchange-provision-" + opts.tenantID, ActorRef: "artifact-exchange", Reason: "cross-language tdba1 exchange",
-	})
-	if err != nil {
-		return errors.Join(err, standalone.Close(ctx))
-	}
-	db, err := standalone.OpenTenantDatabase(ctx, provisioned.Tenant.TenantKey)
-	if err != nil {
-		return errors.Join(err, standalone.Close(ctx))
-	}
-	_, execErr := db.Exec(ctx, "INSERT INTO exchange_items(id,v) VALUES(?,?)", int64(1), artifactExchangeRowValue)
-	closeErr := db.Close()
-	if execErr != nil || closeErr != nil {
-		return errors.Join(firstError(execErr, closeErr), standalone.Close(ctx))
+	tenantKey := core.TenantKey("")
+	if opts.logical {
+		queryProvisioned, provisionErr := standalone.ProvisionQueryTenant(ctx, controlplane.QueryProvisionRequest{
+			TenantID: core.TenantId(opts.tenantID), GroupSize: 2, TargetSchemaVersion: 1, IdempotencyKey: "artifact-exchange-query-provision-" + opts.tenantID,
+			ActorRef: "artifact-exchange",
+		})
+		if provisionErr != nil {
+			return errors.Join(provisionErr, standalone.Close(ctx))
+		}
+		if err := seedLogicalQueryExchangeRows(ctx, standalone, queryProvisioned); err != nil {
+			return errors.Join(err, standalone.Close(ctx))
+		}
+		tenantKey = queryProvisioned.Tenant.TenantKey
+	} else {
+		provisioned, provisionErr := standalone.ProvisionTenant(ctx, controlplane.ProvisionRequest{
+			TenantID: core.TenantId(opts.tenantID), TargetSchemaVersion: 1, DesiredSchemaSQL: artifactExchangeSchemaSQL,
+			IdempotencyKey: "artifact-exchange-provision-" + opts.tenantID, ActorRef: "artifact-exchange", Reason: "cross-language tdba1 exchange",
+		})
+		if provisionErr != nil {
+			return errors.Join(provisionErr, standalone.Close(ctx))
+		}
+		db, openErr := standalone.OpenTenantDatabase(ctx, provisioned.Tenant.TenantKey)
+		if openErr != nil {
+			return errors.Join(openErr, standalone.Close(ctx))
+		}
+		_, execErr := db.Exec(ctx, "INSERT INTO exchange_items(id,v) VALUES(?,?)", int64(1), artifactExchangeRowValue)
+		closeErr := db.Close()
+		if execErr != nil || closeErr != nil {
+			return errors.Join(firstError(execErr, closeErr), standalone.Close(ctx))
+		}
+		tenantKey = provisioned.Tenant.TenantKey
 	}
 	exportOptions := controlplane.ExportOptions{
-		ActorRef: "artifact-exchange", Reason: "cross-language tdba1 exchange",
+		ActorRef: "artifact-exchange", Reason: "cross-language logical/database exchange",
+	}
+	if opts.logical {
+		exportOptions.Compression = core.ArtifactCompressionNone
+		exportOptions.Inventory = logicalExchangeInventory()
 	}
 	if opts.encrypted {
 		exportOptions.KeyID = opts.keyID
 	}
-	exported, err := standalone.ExportTenant(ctx, provisioned.Tenant.TenantKey, exportOptions, "artifact-exchange-export-"+opts.tenantID)
+	exported, err := standalone.ExportTenant(ctx, tenantKey, exportOptions, "artifact-exchange-export-"+opts.tenantID)
 	if err != nil {
 		return errors.Join(err, standalone.Close(ctx))
 	}
@@ -221,7 +284,7 @@ func produce(ctx context.Context, opts artifactExchangeOptions) error {
 	}
 	evidence := producerEvidence{
 		SchemaVersion: 1, Language: "go", Mode: "produce", TenantID: opts.tenantID,
-		TenantKey: string(provisioned.Tenant.TenantKey), ArtifactID: string(artifactID), ArtifactFile: filepath.Base(opts.artifactOut),
+		TenantKey: string(tenantKey), ArtifactID: string(artifactID), ArtifactFile: filepath.Base(opts.artifactOut),
 		RowValue: artifactExchangeRowValue, ManifestSha256: exported.Artifact.ManifestSha256,
 		Manifest: json.RawMessage(manifestJSON), ArtifactRecord: json.RawMessage(recordJSON),
 	}
@@ -245,8 +308,12 @@ func restore(ctx context.Context, opts artifactExchangeOptions) error {
 	if err := core.UnmarshalCanonical(producer.Manifest, &manifest); err != nil {
 		return fmt.Errorf("decode producer tdba1 manifest evidence: %w", err)
 	}
-	if string(manifest.ArtifactId) != producer.ArtifactID || manifest.Envelope != core.ArtifactEnvelopeTDBA1 || manifest.ArtifactKind != core.ArtifactKindSQLiteDatabaseImage {
-		return fmt.Errorf("producer evidence does not describe the expected sqlite-database tdba1 artifact")
+	expectedKind := core.ArtifactKindSQLiteDatabaseImage
+	if opts.logical {
+		expectedKind = core.ArtifactKindSQLiteLogicalExport
+	}
+	if string(manifest.ArtifactId) != producer.ArtifactID || manifest.Envelope != core.ArtifactEnvelopeTDBA1 || manifest.ArtifactKind != expectedKind {
+		return fmt.Errorf("producer evidence does not describe the expected sqlite exchange artifact")
 	}
 	standalone, err := openStandalone(ctx, opts.root)
 	if err != nil {
@@ -288,6 +355,12 @@ func restore(ctx context.Context, opts artifactExchangeOptions) error {
 			State: core.TenantArchived, DatabaseId: manifest.DatabaseId, ShardId: manifest.ShardId,
 			LifecycleGeneration: 1, CreatedAt: now, UpdatedAt: now, RecordVersion: 1,
 		}
+		if manifest.ArtifactKind == core.ArtifactKindSQLiteLogicalExport {
+			physicalIndex := uint32(0)
+			sourceTenant.Isolation = core.IsolationSQLiteQuery
+			sourceTenant.DatabaseId = nil
+			sourceTenant.PhysicalShardIndex = &physicalIndex
+		}
 		if _, err := standalone.Store.CreateTenant(ctx, sourceTenant, "artifact-source-catalog:"+string(manifest.ArtifactId)); err != nil {
 			return errors.Join(err, standalone.Close(ctx))
 		}
@@ -307,16 +380,30 @@ func restore(ctx context.Context, opts artifactExchangeOptions) error {
 		return errors.Join(err, standalone.Close(ctx))
 	}
 	rows := make([]string, 0, 1)
-	queryErr := db.Query(ctx, "SELECT v FROM exchange_items ORDER BY id", nil, func(result *sqlite.Rows) error {
-		for result.Next() {
-			var value string
-			if err := result.Scan(&value); err != nil {
-				return err
+	var queryErr error
+	if manifest.ArtifactKind == core.ArtifactKindSQLiteLogicalExport {
+		queryErr = db.Query(ctx, "SELECT printf('%s|%s|%s|%d|%d|%g|%d|%d', coalesce(nullable,'<null>'), empty_text, null_literal, int64_min, int64_max, real_value, length(blob_empty), length(blob_value)) FROM logical_children ORDER BY id", nil, func(result *sqlite.Rows) error {
+			for result.Next() {
+				var value string
+				if err := result.Scan(&value); err != nil {
+					return err
+				}
+				rows = append(rows, value)
 			}
-			rows = append(rows, value)
-		}
-		return nil
-	})
+			return nil
+		})
+	} else {
+		queryErr = db.Query(ctx, "SELECT v FROM exchange_items ORDER BY id", nil, func(result *sqlite.Rows) error {
+			for result.Next() {
+				var value string
+				if err := result.Scan(&value); err != nil {
+					return err
+				}
+				rows = append(rows, value)
+			}
+			return nil
+		})
+	}
 	closeErr := db.Close()
 	if queryErr != nil || closeErr != nil {
 		return errors.Join(firstError(queryErr, closeErr), standalone.Close(ctx))

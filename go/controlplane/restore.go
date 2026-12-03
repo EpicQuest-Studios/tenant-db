@@ -43,11 +43,11 @@ func suppressionError() error {
 	return core.NewError(core.ErrorCodeRestoreAfterErasure, "controlplane.restore", "restore is suppressed by tenant erasure tombstone", false)
 }
 
-func (s *Standalone) checkErasureSuppression(ctx context.Context, tenantKey core.TenantKey) error {
+func (s *Standalone) checkErasureSuppression(ctx context.Context, tenantKey core.TenantKey, artifactCreatedAt time.Time) error {
 	now := time.Now().UTC()
 	cursor := ""
 	for {
-		page, err := s.Store.ListErasureTombstones(ctx, core.ErasureFilter{TenantKey: &tenantKey, Scopes: []core.ErasureScope{core.ErasureScopeTenant}}, core.PageRequest{Cursor: cursor})
+		page, err := s.Store.ListErasureTombstones(ctx, core.ErasureFilter{TenantKey: &tenantKey, Scopes: []core.ErasureScope{core.ErasureScopeTenant, core.ErasureScopeDataSubject}}, core.PageRequest{Cursor: cursor})
 		if err != nil {
 			return err
 		}
@@ -57,7 +57,10 @@ func (s *Standalone) checkErasureSuppression(ctx context.Context, tenantKey core
 			// non-completed erasure may already have destroyed primary copies and
 			// requires explicit compensating recovery before pre-erasure artifacts
 			// can be trusted again.
-			if now.Before(record.SuppressionRequiredUntil) {
+			if !now.Before(record.SuppressionRequiredUntil) {
+				continue
+			}
+			if record.Scope == core.ErasureScopeTenant || !artifactCreatedAt.After(record.RequestedAt) {
 				return suppressionError()
 			}
 		}
@@ -100,7 +103,7 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 		return nil, err
 	}
 	if artifactRecord.TenantKey != nil {
-		if err := s.checkErasureSuppression(ctx, *artifactRecord.TenantKey); err != nil {
+		if err := s.checkErasureSuppression(ctx, *artifactRecord.TenantKey, artifactRecord.CreatedAt); err != nil {
 			return nil, err
 		}
 	}
@@ -120,7 +123,7 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 		return nil, core.NewError(core.ErrorCodeArtifactFormatUnsupported, opName, "restore artifact kind is not a sqlite image", false)
 	}
 	if manifest.TenantKey != nil {
-		if err := s.checkErasureSuppression(ctx, *manifest.TenantKey); err != nil {
+		if err := s.checkErasureSuppression(ctx, *manifest.TenantKey, artifactRecord.CreatedAt); err != nil {
 			return nil, err
 		}
 	}
@@ -409,6 +412,9 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 			if !core.IsCode(err, core.ErrorCodeOwnerNotFound) {
 				return nil, checkpoint, err
 			}
+			if options.Kind == core.RestoreKindSameOwnerRepair || options.Kind == core.RestoreKindRestoreFailover {
+				return nil, checkpoint, err
+			}
 			placementRecord := core.PlacementRecord{
 				DatabaseId: newDatabaseID, TenantKey: &newTenantKey, ShardId: int(shardID), OwnerInstanceId: s.cfg.InstanceID,
 				OwnerEpoch: 1, State: core.PlacementRestoring, DataReadiness: core.DataReadinessUnknown, StorageUri: "file://" + finalPath,
@@ -421,6 +427,63 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 		}
 		if err := s.ensureRestoreSchemaUnit(opCtx, schemaUnitID, newDatabaseID, newTenantKey, schemaState, options, now); err != nil {
 			return nil, checkpoint, err
+		}
+		ownerEpoch := int64(1)
+		if placement != nil {
+			ownerEpoch = placement.OwnerEpoch
+		}
+		identityPreserving := options.Kind == core.RestoreKindSameOwnerRepair || options.Kind == core.RestoreKindRestoreFailover
+		if identityPreserving {
+			if checkpointText := checkpointString(checkpoint, "targetOwnerEpoch"); checkpointText != "" {
+				parsed, parseErr := strconv.ParseInt(checkpointText, 10, 64)
+				if parseErr != nil {
+					return nil, checkpoint, core.NewError(core.ErrorCodeRestoreFailed, opName, "checkpointed restore owner epoch is invalid", false)
+				}
+				ownerEpoch = parsed
+			} else {
+				if options.Kind == core.RestoreKindRestoreFailover {
+					ownerEpoch++
+				}
+				checkpoint = putCheckpointString(checkpoint, "targetOwnerEpoch", fmt.Sprintf("%d", ownerEpoch))
+				if err := s.updateLifecycleCheckpoint(opCtx, operation.OperationId, checkpoint); err != nil {
+					return nil, checkpoint, err
+				}
+			}
+			if checkpointString(checkpoint, "ownershipCommitted") != "true" {
+				latestPlacement, placementErr := s.Store.GetPlacement(opCtx, newDatabaseID)
+				if placementErr != nil {
+					return nil, checkpoint, placementErr
+				}
+				if options.Kind == core.RestoreKindSameOwnerRepair && latestPlacement.OwnerInstanceId != s.cfg.InstanceID {
+					return nil, checkpoint, core.NewError(core.ErrorCodeOwnerMoved, opName, "same-owner repair requires current local ownership", false)
+				}
+				if s.restorePlacementCASHook != nil {
+					if err := s.restorePlacementCASHook(opCtx, newDatabaseID); err != nil {
+						return nil, checkpoint, err
+					}
+				}
+				ownershipMatches := latestPlacement.OwnerEpoch == ownerEpoch && latestPlacement.State == core.PlacementRestoring
+				if !ownershipMatches {
+					updatedPlacement, casErr := s.Store.CompareAndSwapPlacement(opCtx, newDatabaseID, latestPlacement.RecordVersion, core.Transition{
+						TargetState: string(core.PlacementRestoring), Evidence: map[string]any{"ownerEpoch": ownerEpoch, "dataReadiness": string(core.DataReadinessUnknown)},
+					})
+					if casErr != nil {
+						reloaded, loadErr := s.Store.GetPlacement(opCtx, newDatabaseID)
+						if loadErr != nil || reloaded.OwnerEpoch != ownerEpoch || reloaded.State != core.PlacementRestoring {
+							return nil, checkpoint, casErr
+						}
+						updatedPlacement = reloaded
+					}
+					placement = updatedPlacement
+				} else {
+					placement = latestPlacement
+				}
+				checkpoint = putCheckpointString(checkpoint, "ownershipCommitted", "true")
+				checkpoint = putCheckpointString(checkpoint, "ownerEpoch", fmt.Sprintf("%d", ownerEpoch))
+				if err := s.updateLifecycleCheckpoint(opCtx, operation.OperationId, checkpoint); err != nil {
+					return nil, checkpoint, err
+				}
+			}
 		}
 		if options.Kind == core.RestoreKindArchiveRestore {
 			priorDatabaseID := core.DatabaseId(checkpointString(checkpoint, "priorDatabaseId"))
@@ -447,7 +510,7 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 				}
 			}
 		}
-		if options.Kind == core.RestoreKindSameOwnerRepair || options.Kind == core.RestoreKindRestoreFailover {
+		if identityPreserving {
 			s.Manager.MarkDeleting(newDatabaseID)
 			_, closeReport, evictErr := s.Manager.Evict(opCtx, newDatabaseID, "restore-replacement", time.Now().Add(30*time.Second))
 			if evictErr != nil && !core.IsCode(evictErr, core.ErrorCodeOwnerNotFound) && !core.IsCode(evictErr, core.ErrorCodeDatabaseClosed) {
@@ -456,13 +519,15 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 			if closeReport.DatabaseID != "" && !closeReport.CloseVerified {
 				return nil, checkpoint, core.NewError(core.ErrorCodeDatabaseClosed, opName, "pre-restore database close was not verified", false)
 			}
-			if _, err := os.Lstat(finalPath); err == nil {
-				if _, err := sqlite.DeletePublishedFileSet(s.cfg.StorageRoot, shardID, newDatabaseID, &operation.OperationId); err != nil {
-					return nil, checkpoint, err
-				}
-			}
 		}
 		if checkpointString(checkpoint, "published") != "true" {
+			if identityPreserving {
+				if _, err := os.Lstat(finalPath); err == nil {
+					if _, err := sqlite.DeletePublishedFileSet(s.cfg.StorageRoot, shardID, newDatabaseID, &operation.OperationId); err != nil {
+						return nil, checkpoint, err
+					}
+				}
+			}
 			if err := sqlite.PublishStagedDatabase(opCtx, staging, finalPath); err != nil {
 				return nil, checkpoint, err
 			}
@@ -470,35 +535,6 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 			if err := s.updateLifecycleCheckpoint(opCtx, operation.OperationId, checkpoint); err != nil {
 				return nil, checkpoint, err
 			}
-		}
-		ownerEpoch := int64(1)
-		if placement != nil {
-			ownerEpoch = placement.OwnerEpoch
-		}
-		if options.Kind == core.RestoreKindRestoreFailover {
-			if checkpointText := checkpointString(checkpoint, "targetOwnerEpoch"); checkpointText != "" {
-				parsed, parseErr := strconv.ParseInt(checkpointText, 10, 64)
-				if parseErr != nil {
-					return nil, checkpoint, core.NewError(core.ErrorCodeRestoreFailed, opName, "checkpointed failover owner epoch is invalid", false)
-				}
-				ownerEpoch = parsed
-			} else {
-				ownerEpoch++
-				checkpoint = putCheckpointString(checkpoint, "targetOwnerEpoch", fmt.Sprintf("%d", ownerEpoch))
-				if err := s.updateLifecycleCheckpoint(opCtx, operation.OperationId, checkpoint); err != nil {
-					return nil, checkpoint, err
-				}
-			}
-		}
-		if placement != nil && (placement.State != core.PlacementActive || options.Kind == core.RestoreKindRestoreFailover) {
-			updatedPlacement, placementErr := s.Store.CompareAndSwapPlacement(opCtx, newDatabaseID, placement.RecordVersion, core.Transition{
-				TargetState: string(core.PlacementActive), Evidence: map[string]any{"ownerEpoch": ownerEpoch, "dataReadiness": string(core.DataReadinessLocalReady)},
-			})
-			if placementErr != nil {
-				return nil, checkpoint, placementErr
-			}
-			placement = updatedPlacement
-			ownerEpoch = placement.OwnerEpoch
 		}
 		if err := s.reconcileRestoredSchemaBeforeActivation(opCtx, newDatabaseID, shardID, targetIdentity, ownerEpoch, schemaUnitID, schemaState, options); err != nil {
 			return nil, checkpoint, err
@@ -510,12 +546,32 @@ func (s *Standalone) RestoreArtifact(ctx context.Context, options RestoreOptions
 			}
 		}
 		if manifest.TenantKey != nil {
-			if err := s.checkErasureSuppression(opCtx, *manifest.TenantKey); err != nil {
+			if err := s.checkErasureSuppression(opCtx, *manifest.TenantKey, artifactRecord.CreatedAt); err != nil {
 				return nil, checkpoint, err
 			}
 		}
-		if err := s.checkErasureSuppression(opCtx, tenant.TenantKey); err != nil {
+		if err := s.checkErasureSuppression(opCtx, tenant.TenantKey, artifactRecord.CreatedAt); err != nil {
 			return nil, checkpoint, err
+		}
+		if placement != nil && placement.State != core.PlacementActive {
+			currentPlacement, placementErr := s.Store.GetPlacement(opCtx, newDatabaseID)
+			if placementErr != nil {
+				return nil, checkpoint, placementErr
+			}
+			if currentPlacement.OwnerEpoch != ownerEpoch {
+				return nil, checkpoint, core.NewError(core.ErrorCodeStaleEpoch, opName, "restore placement owner epoch changed before activation", false)
+			}
+			updatedPlacement, casErr := s.Store.CompareAndSwapPlacement(opCtx, newDatabaseID, currentPlacement.RecordVersion, core.Transition{
+				TargetState: string(core.PlacementActive), Evidence: map[string]any{"dataReadiness": string(core.DataReadinessRestoreVerified), "storageUri": "file://" + finalPath},
+			})
+			if casErr != nil {
+				reloaded, loadErr := s.Store.GetPlacement(opCtx, newDatabaseID)
+				if loadErr != nil || reloaded.State != core.PlacementActive || reloaded.OwnerEpoch != ownerEpoch {
+					return nil, checkpoint, casErr
+				}
+				updatedPlacement = reloaded
+			}
+			placement = updatedPlacement
 		}
 		latest, err := s.Store.GetTenantByKey(opCtx, tenant.TenantKey)
 		if err != nil {

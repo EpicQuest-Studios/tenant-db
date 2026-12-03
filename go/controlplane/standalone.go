@@ -34,16 +34,17 @@ type StandaloneConfig struct {
 
 // Standalone composes the Phase 1 embedded control plane and SQLite data plane.
 type Standalone struct {
-	cfg                  StandaloneConfig
-	Store                *sqlite.EmbeddedStore
-	Manager              *sqlite.Manager
-	Artifacts            core.TransferTransport
-	Keys                 core.KeyProvider
-	Audit                core.AuditSink
-	provisionMu          sync.Mutex
-	lifecycleMu          sync.Mutex
-	lifecycleExecutionMu sync.Mutex
-	cancels              map[core.OperationId]context.CancelFunc
+	cfg                     StandaloneConfig
+	Store                   *sqlite.EmbeddedStore
+	Manager                 *sqlite.Manager
+	Artifacts               core.TransferTransport
+	Keys                    core.KeyProvider
+	Audit                   core.AuditSink
+	provisionMu             sync.Mutex
+	lifecycleMu             sync.Mutex
+	lifecycleExecutionMu    sync.Mutex
+	cancels                 map[core.OperationId]context.CancelFunc
+	restorePlacementCASHook func(context.Context, core.DatabaseId) error
 }
 
 func OpenStandalone(ctx context.Context, cfg StandaloneConfig) (*Standalone, error) {

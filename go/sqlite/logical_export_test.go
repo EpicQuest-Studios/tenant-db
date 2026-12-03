@@ -4,7 +4,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"io"
 	"math"
 	"os"
@@ -120,6 +123,23 @@ func TestLogicalExportBundleTypedRoundTrip(t *testing.T) {
 		t.Fatalf("logical export row count=%d", report.RowCount)
 	}
 	csvBytes := readTarMember(t, bundlePath, "tables/000001.csv")
+	manifestBytes := readTarMember(t, bundlePath, "manifest.json")
+	var manifest struct {
+		Tables []struct {
+			RowCount json.Number `json:"rowCount"`
+			Sha256   string      `json:"sha256"`
+		} `json:"tables"`
+	}
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		t.Fatalf("decode logical manifest: %v", err)
+	}
+	if len(manifest.Tables) != 1 || manifest.Tables[0].RowCount.String() != "1" {
+		t.Fatalf("logical manifest rowCount is not the JSON number 1: %s", manifestBytes)
+	}
+	csvDigest := sha256.Sum256(csvBytes)
+	if manifest.Tables[0].Sha256 != hex.EncodeToString(csvDigest[:]) {
+		t.Fatalf("manifest sha256 is not the raw CSV member digest: manifest=%s csv-sha=%x", manifest.Tables[0].Sha256, csvDigest)
+	}
 	csvText := string(csvBytes)
 	if !strings.HasPrefix(csvText, `"tenant_key","id",`) || !strings.Contains(csvText, "\r\n") {
 		t.Fatalf("CSV header is not canonical quoted RFC-4180 text: %q", csvText)
@@ -194,5 +214,70 @@ func TestLogicalExportBundleTypedRoundTrip(t *testing.T) {
 	}
 	if blob, ok := values[8].([]byte); !ok || !bytes.Equal(blob, []byte{0, 1, 255}) {
 		t.Fatalf("blob mismatch: %#v", values[8])
+	}
+}
+
+func TestLogicalExportBundleUsesOneSnapshotAcrossTables(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	manager := NewManager(cfg)
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close(context.Background())
+	databaseID, tenantKey, shardID, identity, schemaState := testIdentity(t)
+	publishedPath, err := StageInitializePublishDatabase(ctx, cfg, shardID, identity, schemaState, StagingPurposeProvision, testOperationID(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := OpenDatabase(ctx, manager, AcquireRequest{DatabaseID: databaseID, ShardID: shardID, Type: LeaseOperation, ExpectedIdentity: &identity, OwnerEpoch: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, statement := range []string{
+		`CREATE TABLE snapshot_a(tenant_key TEXT NOT NULL, id INTEGER PRIMARY KEY, v TEXT)`,
+		`CREATE TABLE snapshot_b(tenant_key TEXT NOT NULL, id INTEGER PRIMARY KEY, v TEXT)`,
+		`INSERT INTO snapshot_a(tenant_key,id,v) VALUES(? ,1,'a-before')`,
+	} {
+		var err error
+		if strings.Contains(statement, "?") {
+			_, err = db.Exec(ctx, statement, string(tenantKey))
+		} else {
+			_, err = db.Exec(ctx, statement)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(ctx, `INSERT INTO snapshot_b(tenant_key,id,v) VALUES(?,1,'b-before')`, string(tenantKey)); err != nil {
+		t.Fatal(err)
+	}
+	inventory := core.TenantDataInventory{InventoryVersion: "snapshot-v1", Tables: []core.TenantDataInventoryTable{
+		{Table: "snapshot_a", TenantKeyColumn: "tenant_key", Ownership: core.InventoryOwnershipTenant, IncludeInTenantExport: true, ExportOrder: 1, EraseOrder: 1},
+		{Table: "snapshot_b", TenantKeyColumn: "tenant_key", Ownership: core.InventoryOwnershipTenant, IncludeInTenantExport: true, ExportOrder: 2, EraseOrder: 2},
+	}}
+	writer, err := sql.Open("sqlite", publishedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	bundlePath := filepath.Join(t.TempDir(), "logical.tar")
+	writeAfterFirstTable := func(ordinal int, table string) error {
+		if ordinal != 1 || table != "snapshot_a" {
+			return nil
+		}
+		_, err := writer.ExecContext(ctx, `INSERT INTO snapshot_b(tenant_key,id,v) VALUES(?,2,'b-after-snapshot')`, string(tenantKey))
+		return err
+	}
+	if _, err := db.exportTenantLogicalBundle(ctx, bundlePath, tenantKey, inventory, "", nil, writeAfterFirstTable); err != nil {
+		t.Fatalf("logical export with concurrent write: %v", err)
+	}
+	secondTable := string(readTarMember(t, bundlePath, "tables/000002.csv"))
+	if !strings.Contains(secondTable, "b-before") {
+		t.Fatalf("snapshot missing pre-transaction row: %q", secondTable)
+	}
+	if strings.Contains(secondTable, "b-after-snapshot") {
+		t.Fatalf("multi-table export was not one stable snapshot: %q", secondTable)
 	}
 }
