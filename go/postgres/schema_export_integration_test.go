@@ -27,9 +27,7 @@ func TestSchemaExportArchiveAndStagingRestore(t *testing.T) {
 	if result.ByteLength == 0 || artifact.Len() == 0 || result.Manifest.ArtifactKind != core.ArtifactKindPostgresSchemaDump {
 		t.Fatalf("bad schema export result: %+v artifact=%d", result, artifact.Len())
 	}
-	staging := "tdb_stage_0123456789abcdef"
-	_, _ = cluster.admin.pool.Exec(ctx, "DROP SCHEMA IF EXISTS "+mustQuote(staging)+" CASCADE")
-	objects, err := cluster.ControlPlane().RestoreSchemaDumpToStaging(ctx, bytes.NewReader(artifact.Bytes()), staging)
+	objects, err := cluster.ControlPlane().RestoreSchemaDumpToStaging(ctx, bytes.NewReader(artifact.Bytes()), "")
 	if err != nil {
 		for cur := err; cur != nil; cur = errors.Unwrap(cur) {
 			t.Logf("restore layer: %#v", cur)
@@ -38,6 +36,10 @@ func TestSchemaExportArchiveAndStagingRestore(t *testing.T) {
 	}
 	if len(objects) != 1 || objects[0] != "archive_rows" {
 		t.Fatalf("restored objects %+v", objects)
+	}
+	var staging string
+	if err := cluster.control.pool.QueryRow(ctx, `SELECT nspname FROM pg_namespace WHERE nspname LIKE 'tdb_stage_%' ORDER BY nspname DESC LIMIT 1`).Scan(&staging); err != nil {
+		t.Fatal(err)
 	}
 	if schemaEvidenceHash(staging, objects) == "" {
 		t.Fatal("empty schema evidence hash")

@@ -386,7 +386,7 @@ func (cp *ControlPlane) ExportQueryTenant(ctx context.Context, key core.TenantKe
 		}
 		hash := sha256.New()
 		counter := &countingHashWriter{w: file, h: hash}
-		copySQL := "COPY (SELECT " + strings.Join(quotedCols, ",") + " FROM " + qualified + " WHERE " + mustQuote(inventoryKeyColumn(inv)) + " = '" + string(key) + "'::uuid ORDER BY " + strings.Join(quotedOrder, ",") + ") TO STDOUT WITH (FORMAT csv, HEADER true, NULL '\\N')"
+		copySQL := "COPY (SELECT " + strings.Join(quotedCols, ",") + " FROM " + qualified + " WHERE " + mustQuote(inventoryKeyColumn(inv)) + " = '" + string(key) + "'::uuid ORDER BY " + strings.Join(quotedOrder, ",") + ") TO STDOUT WITH (FORMAT csv, HEADER true, NULL '\\N', FORCE_QUOTE *)"
 		tag, err := conn.Conn().PgConn().CopyTo(ctx, counter, copySQL)
 		closeErr := file.Close()
 		if err != nil {
