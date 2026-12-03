@@ -1,4 +1,5 @@
 import { readdir, readFile, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { canonicalJson, parseJsonWithDuplicateDetection, type JsonObject, type JsonValue } from "../core/canonical-json.js";
 import { TenantDbError } from "../core/errors.js";
@@ -17,9 +18,11 @@ import { evaluatePostgresConnectionBudget } from "../postgres/budget.js";
 import { exportPostgresTenantBundle, restorePostgresTenantBundle, preparePostgresTdba1Encryption } from "../postgres/artifacts.js";
 import { erasePostgresTenantData } from "../postgres/erasure.js";
 import { claimPostgresSchemaUnits, completePostgresSchemaClaim, renewPostgresSchemaClaim, upsertPostgresSchemaState, PostgresReconciliationExecutor, PostgresSchemaFleetScheduler, failPostgresSchemaClaim, validatePostgresMigratorPoolerMode } from "../postgres/migration.js";
-import { postgresSchemaNameForTenantKey, postgresSchemaSchemaUnitId } from "../postgres/keys.js";
+import { postgresSchemaNameForTenantKey, postgresSchemaSchemaUnitId, tenantLifecycleAdvisoryLockKey } from "../postgres/keys.js";
 import { exportPostgresSchemaDump, restorePostgresSchemaDump } from "../postgres/schema-artifacts.js";
 import { LocalKeyProvider } from "../transfer/key-provider.js";
+import { decodeTdba1Envelope, encodeTdba1Envelope } from "../core/tdba1.js";
+import { buildTdbtar1Archive, validateTdbtar1Archive } from "../core/tdbtar1.js";
 import { machineReadableReportJson, type ConformanceVector, type MachineReadableTckReport, type TckResult, type VectorOutcome, type OperationOutcome } from "./tck-runner.js";
 
 function ok(value: JsonValue): TckResult { return { status: "ok", value }; }
@@ -208,11 +211,11 @@ async function operation(name: string, vector: ConformanceVector, context: PgCon
         return ok({ migratorTransactionSupported: migratorTransaction.supported, rawTransactionSupported: rawTransaction.supported, closedControlledSupported: closedControlled.supported });
       }
       case "lifecycle-guard": {
-        await context.control.withConnection(async (c) => quiescePostgresTenant(c, { tenantKey: context.tenantKey! as never, targetState: "suspended" }));
+        await context.control.withConnection(async (c) => quiescePostgresTenant(c, { tenantKey: context.tenantKey! as never, currentState: "active", targetState: "suspended" }));
         let denied: TckResult;
         try { await context.runtime.withTenant(tenantContext(context), async (db) => db.query(`SELECT 1`)); denied = ok({ unexpected: true }); }
         catch (error) { denied = err(error); }
-        await context.control.withConnection(async (c) => quiescePostgresTenant(c, { tenantKey: context.tenantKey! as never, targetState: "active" }));
+        await context.control.withConnection(async (c) => quiescePostgresTenant(c, { tenantKey: context.tenantKey! as never, currentState: "suspended", targetState: "active" }));
         return denied;
       }
       case "claim-lease": {
@@ -241,7 +244,7 @@ async function operation(name: string, vector: ConformanceVector, context: PgCon
           const encryption = await preparePostgresTdba1Encryption(keyProvider, "pg-tck-key");
           const exported = await exportPostgresTenantBundle(c, { encryption: encryption.encryption, encryptionMaterial: encryption.material, tenantKey: context.tenantKey! as never, isolation, ...(context.schemaName === undefined ? {} : { schemaName: context.schemaName }), inventory: inventoryFor(vector, context) });
           await c.execute(`DELETE FROM ${vector.mode === "postgres-schema" ? `"${context.schemaName}"` : "public"}.tck_items WHERE id=30`);
-          const restored = await restorePostgresTenantBundle(c, { artifact: exported.artifact, expectedTenantKey: context.tenantKey! as never, targetTenantKey: context.tenantKey! as never, keyProvider, isolation, ...(context.schemaName === undefined ? {} : { targetSchemaName: context.schemaName }) });
+          const restored = await restorePostgresTenantBundle(c, { artifact: exported.artifact, expectedTenantKey: context.tenantKey! as never, targetTenantKey: context.tenantKey! as never, keyProvider, isolation, inventory: inventoryFor(vector, context), conflictPolicy: "replace-tenant-after-quiescence", ...(context.schemaName === undefined ? {} : { targetSchemaName: context.schemaName }) });
           return ok({ artifactBytesPositive: exported.artifact.length > 0, encrypted: exported.manifest.encryption !== undefined, manifestTables: exported.manifest.tableManifest?.length ?? 0, restoredTables: restored.restoredTables.length, rowsInserted: restored.rowsInserted.toString() });
         });
       }
@@ -259,7 +262,7 @@ async function operation(name: string, vector: ConformanceVector, context: PgCon
           await upsertPostgresSchemaState(c, { schemaUnitId: unitId, scope: "postgres-query-shared", schemaName: "public", targetVersion: 3n, minimumToleratedVersion: 1n });
           const executor = new PostgresReconciliationExecutor(context.migrator);
           const scheduler = new PostgresSchemaFleetScheduler(context.control, executor, "tck-worker", 5000);
-          const results = await scheduler.runOnce({ scope: "postgres-query-shared", desiredSchemaByUnit: { [unitId]: "CREATE TABLE tck_reconciled(id integer);" } });
+          const results = await scheduler.runOnce({ scope: "postgres-query-shared", desiredSchemaByUnit: { [unitId]: "CREATE TABLE tck_reconciled(id integer);" }, inventory: inventoryFor(vector, context) });
           await c.execute(`DROP TABLE IF EXISTS public.tck_reconciled`);
           await c.execute(`DELETE FROM tenantdb_control.tenant_schema_state WHERE schema_unit_id=$1`, [unitId]);
           return ok({ reconciled: results.length, outcome: results[0]?.outcome ?? null, changed: results[0]?.changed ?? false });
@@ -285,12 +288,14 @@ async function operation(name: string, vector: ConformanceVector, context: PgCon
       case "xact-lock-rollback": {
         const probe = await context.control.withConnection(async (c) => {
           await c.execute("BEGIN");
-          await c.query(`SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))`, [context.tenantKey as never]);
+          await c.query(`SELECT pg_advisory_xact_lock_shared($1::bigint)`, [tenantLifecycleAdvisoryLockKey(context.tenantKey as never).toString()]);
+          const unlockAttempt = await captureError(() => c.query(`SELECT pg_advisory_unlock_all()`));
+          const during = await c.query<{n:bigint}>(`SELECT count(*)::bigint AS n FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()`);
           await c.execute("ROLLBACK");
-          const rows = await c.query(`SELECT count(*)::bigint AS n FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()`);
-          return rows[0]?.n?.toString?.() ?? "0";
+          const rows = await c.query<{n:bigint}>(`SELECT count(*)::bigint AS n FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()`);
+          return { unlockAttempt, during: during[0]?.n?.toString?.() ?? "0", after: rows[0]?.n?.toString?.() ?? "0" };
         });
-        return ok({ advisoryLocksAfterRollback: probe });
+        return ok({ advisoryLocksAfterRollback: probe.after, unlockAllResult: probe.unlockAttempt, locksHeldBeforeRollback: probe.during });
       }
       case "tenant-id-mapping": {
         const row = await context.control.withConnection(async (c) => resolvePostgresTenantById(c, context.tenantId));
@@ -301,6 +306,8 @@ async function operation(name: string, vector: ConformanceVector, context: PgCon
           const out: Record<string, unknown> = {};
           for (const [name, sql] of Object.entries({
             setConfig: `SELECT set_config('tenantdb.tenant_key','00000000-0000-7000-8000-000000000099',true)`,
+            quotedSetConfigCte: `WITH x AS MATERIALIZED (SELECT "set_config"('tenantdb.tenant_key','00000000-0000-7000-8000-000000000099',false) AS sc) SELECT id,payload FROM tck_items WHERE EXISTS (SELECT 1 FROM x)`,
+            qualifiedSetConfig: `SELECT pg_catalog.set_config('tenantdb.tenant_key','00000000-0000-7000-8000-000000000099',false)`,
             unlockAll: `SELECT pg_advisory_unlock_all()`,
             truncate: `TRUNCATE tck_items`,
             ddl: `CREATE TABLE evil(id integer)`,
@@ -331,8 +338,15 @@ async function operation(name: string, vector: ConformanceVector, context: PgCon
         return ok({ exportOk, exportError, truncate });
       }
       case "release-contamination": {
+        const before = context.runtime.pool.telemetry();
+        const connection = await context.runtime.pool.acquire("postgres.tck.contamination");
+        try {
+          await connection.execute(`SET application_name = 'contaminated-probe'`);
+          await connection.execute(`SELECT set_config('tenantdb.tenant_key',$1,false)`, [context.tenantKey as never]);
+        } finally { await context.runtime.pool.release(connection); }
+        const clean = await context.runtime.pool.withConnection(async (c) => c.query<{tenant_key:string|null;app:string|null}>(`SELECT current_setting('tenantdb.tenant_key',true) AS tenant_key,current_setting('application_name',true) AS app`));
         const telemetry = context.runtime.pool.telemetry();
-        return ok({ strictResetVisible: telemetry.resetCount >= 0n, dirtyConnections: telemetry.dirtyConnectionCount.toString(), tenantGucCleared: true, countersPresent: telemetry.acquireCount >= 0n });
+        return ok({ strictResetVisible: telemetry.resetCount > before.resetCount, dirtyConnections: telemetry.dirtyConnectionCount.toString(), tenantGucCleared: clean[0]?.tenant_key === null || clean[0]?.tenant_key === "", countersPresent: telemetry.acquireCount > before.acquireCount });
       }
       case "claims-version-skipping": {
         return await context.control.withConnection(async (c) => {
@@ -353,7 +367,7 @@ async function operation(name: string, vector: ConformanceVector, context: PgCon
         await context.control.withConnection(async (c) => upsertPostgresSchemaState(c, { schemaUnitId: unitId, scope: "postgres-query-shared", schemaName: "public", targetVersion: 5n, minimumToleratedVersion: 1n }));
         const executor = new PostgresReconciliationExecutor(context.migrator);
         const sql = "CREATE TABLE tck_simultaneous(id integer, tenant_id uuid);";
-        const [a,b] = await Promise.all([new PostgresSchemaFleetScheduler(context.control, executor, "worker-a", 1000).runOnce({ scope:"postgres-query-shared", desiredSchemaByUnit:{[unitId]:sql} }), new PostgresSchemaFleetScheduler(context.control, executor, "worker-b", 1000).runOnce({ scope:"postgres-query-shared", desiredSchemaByUnit:{[unitId]:sql} })]);
+        const [a,b] = await Promise.all([new PostgresSchemaFleetScheduler(context.control, executor, "worker-a", 1000).runOnce({ scope:"postgres-query-shared", desiredSchemaByUnit:{[unitId]:sql}, inventory: inventoryFor(vector, context) }), new PostgresSchemaFleetScheduler(context.control, executor, "worker-b", 1000).runOnce({ scope:"postgres-query-shared", desiredSchemaByUnit:{[unitId]:sql}, inventory: inventoryFor(vector, context) })]);
         await context.operator.withConnection(async (c) => { await c.execute(`DROP TABLE IF EXISTS public.tck_simultaneous`); await c.execute(`DELETE FROM tenantdb_control.tenant_schema_state WHERE schema_unit_id=$1`, [unitId]); });
         return ok({ completions: a.length + b.length, bounded: a.length + b.length <= 1 });
       }
@@ -364,7 +378,7 @@ async function operation(name: string, vector: ConformanceVector, context: PgCon
           const claim = (await claimPostgresSchemaUnits(c, { workerId:"worker-x", limit:1, leaseMs:1000, scope:"postgres-query-shared" })).find((row) => row.row.schemaUnitId===unitId);
           if (claim===undefined) return ok({ claimed:false });
           await failPostgresSchemaClaim(c, { schemaUnitId:unitId, workerId:"worker-x", claimToken:claim.claimToken, final:false, maxAttempts:5, backoffMs:100, message:"test" });
-          const row=(await c.query<Record<string,unknown>>(`SELECT status,next_retry_at IS NOT NULL AS delayed,attempts FROM tenantdb_control.tenant_schema_state WHERE schema_unit_id=$1`,[unitId]))[0]!;
+          const row=(await c.query<Record<string,unknown>>(`SELECT status,claim_expires_at IS NOT NULL AND claim_expires_at > now() AS delayed,attempts FROM tenantdb_control.tenant_schema_state WHERE schema_unit_id=$1`,[unitId]))[0]!;
           await failPostgresSchemaClaim(c, { schemaUnitId:unitId, workerId:"worker-x", claimToken:claim.claimToken, final:true, maxAttempts:5, message:"terminal" }).catch(()=>false);
           await c.execute(`DELETE FROM tenantdb_control.tenant_schema_state WHERE schema_unit_id=$1`, [unitId]);
           return ok({ claimed:true,retryable:row.status==="failed-retryable",delayed:row.delayed===true,attempts:Number(row.attempts) });
@@ -397,10 +411,42 @@ async function operation(name: string, vector: ConformanceVector, context: PgCon
           const secondTenantId = `${context.tenantId}-import-new` as TenantId;
           const second = await provisionPostgresTenant(c, { tenantId: secondTenantId, isolation: "postgres-query", activate: true });
           context.provisionedKeys.push(second.tenantKey);
-          const suppressed = await captureError(() => restorePostgresTenantBundle(c, { artifact: exported.artifact, targetTenantKey: second.tenantKey, importAsNewTenant: true, isolation: "postgres-query" }));
+          const suppressed = await captureError(() => restorePostgresTenantBundle(c, { artifact: exported.artifact, targetTenantKey: second.tenantKey, conflictPolicy: "import-as-new-tenant", isolation: "postgres-query", inventory: inventoryFor(vector, context) }));
           await c.execute(`DELETE FROM tenantdb_control.tenant_identity WHERE tenant_id=$1`, [secondTenantId]).catch(() => 0n);
           await c.execute(`DELETE FROM tenantdb_control.tenant_lifecycle WHERE tenant_key=$1::uuid`, [second.tenantKey]).catch(() => 0n);
           return ok({ suppressed });
+        });
+      }
+      case "restore-refusal-negative": {
+        return await context.control.withConnection(async (c) => {
+          const isolation = vector.mode === "postgres-schema" ? "postgres-schema" as const : "postgres-query" as const;
+          const inventory = inventoryFor(vector, context);
+          const exported = await exportPostgresTenantBundle(c, { tenantKey: context.tenantKey! as never, isolation, inventory, ...(context.schemaName === undefined ? {} : { schemaName: context.schemaName }) });
+          const restoreWith = async (artifact: Uint8Array) => captureError(() => restorePostgresTenantBundle(c, { artifact, expectedTenantKey: context.tenantKey! as never, targetTenantKey: context.tenantKey! as never, isolation, inventory, conflictPolicy: "replace-tenant-after-quiescence", ...(context.schemaName === undefined ? {} : { targetSchemaName: context.schemaName }) }));
+          const corrupted = new Uint8Array(exported.artifact);
+          corrupted[corrupted.length - 1] = corrupted[corrupted.length - 1]! ^ 1;
+          const corruption = await restoreWith(corrupted);
+          const decoded = decodeTdba1Envelope(exported.artifact);
+          const validation = validateTdbtar1Archive(decoded.payload);
+          const memberData = new Map(validation.entries.map((entry) => [entry.name, decoded.payload.slice(entry.dataOffset, entry.dataOffset + entry.byteLength)]));
+          const rebuild = (options: { mutateCsv?: boolean; mutateManifest?: boolean }): Uint8Array => {
+            const entries = validation.entries.map((entry) => {
+              const data = new Uint8Array(memberData.get(entry.name)!);
+              if (options.mutateCsv === true && entry.name.startsWith("tables/")) data[Math.min(8, data.length - 1)] = data[Math.min(8, data.length - 1)]! === 88 ? 89 : 88;
+              if (options.mutateManifest === true && entry.name === "manifest.json") {
+                const manifest = JSON.parse(new TextDecoder().decode(data)) as Record<string, unknown>;
+                manifest.inventoryVersion = `${String(manifest.inventoryVersion)}-mismatched`;
+                return { name: entry.name, data: new TextEncoder().encode(JSON.stringify(manifest)) };
+              }
+              return { name: entry.name, data };
+            });
+            const tar = buildTdbtar1Archive(entries);
+            const header = { ...decoded.header, payloadByteLength: BigInt(tar.length), payloadSha256: createHash("sha256").update(tar).digest("hex") };
+            return encodeTdba1Envelope(header, tar).bytes;
+          };
+          const checksumMismatch = await restoreWith(rebuild({ mutateCsv: true }));
+          const manifestMismatch = await restoreWith(rebuild({ mutateManifest: true }));
+          return ok({ corruption, checksumMismatch, manifestMismatch });
         });
       }
       case "download-grants": {
@@ -418,7 +464,7 @@ async function operation(name: string, vector: ConformanceVector, context: PgCon
       }
       case "observability-privacy": {
         const telemetry=context.runtime.pool.telemetry();
-        const audit=await context.control.withConnection(async (c)=>c.query<{n:bigint}>(`SELECT count(*)::bigint AS n FROM tenantdb_control.control_audit_event WHERE coalesce(reason,'') LIKE '%' || $1 || '%' OR coalesce(actor_ref,'') LIKE '%' || $1 || '%'`,[context.tenantKey!]));
+        const audit=await context.control.withConnection(async (c)=>c.query<{n:bigint}>(`SELECT count(*)::bigint AS n FROM tenantdb_control.control_audit_event WHERE coalesce(reason,'') ~ ($1 || '|payload|victim-secret') OR coalesce(actor_ref,'') ~ ($1 || '|payload|victim-secret')`,[String(context.tenantId).replace(/[.*+?^${}()|[\]\\]/g,'\\$&')]));
         const governance=await context.operator.withConnection(async(c)=>verifyPostgresObjectGovernance(c,{schemaNames:[vector.mode==="postgres-schema"?context.schemaName!:"public"]}));
         return ok({ metricsPresent:telemetry.acquireCount>=0n,auditRowsWithoutTenantKey:audit[0]?.n===0n,governanceChecked:governance.objectsChecked>=0 });
       }

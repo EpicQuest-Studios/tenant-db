@@ -104,7 +104,7 @@ async function restore(options) {
     const artifact = new Uint8Array(readFileSync(options.artifact));
     const keyProvider = new DeterministicKeyProvider();
     const restored = await context.control.withConnection(async (connection) => restorePostgresTenantBundle(connection, {
-      artifact, isolation: 'postgres-query', targetTenantKey: producer.tenantKey, keyProvider,
+      artifact, isolation: 'postgres-query', targetTenantKey: producer.tenantKey, keyProvider, inventory, conflictPolicy: 'replace-tenant-after-quiescence',
     }));
     const rows = await context.control.withConnection(async (connection) => connection.query(proofSQL, [producer.tenantKey]));
     const lifecycle = await context.control.withConnection(async (connection) => readPostgresTenantLifecycle(connection, producer.tenantKey));

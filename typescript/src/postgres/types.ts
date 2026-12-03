@@ -239,3 +239,6 @@ export const POSTGRES_SCHEMA_ISOLATION_DOCUMENTATION =
   "schema names and transaction-local hardened search_path values with pg_catalog first and no public entry.";
 
 export const POSTGRES_COPY_CSV_SETTINGS = "FORMAT csv, HEADER true, NULL '\\N', QUOTE '\"', ESCAPE '\"'";
+
+/** COPY TO profile matching the portable manifest quote:\"all\" declaration. */
+export const POSTGRES_COPY_CSV_EXPORT_SETTINGS = `${POSTGRES_COPY_CSV_SETTINGS}, FORCE_QUOTE *`;

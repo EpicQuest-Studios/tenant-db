@@ -16,6 +16,7 @@ export interface PostgresLowLevelConnection {
   copyToStdout(text: string): Promise<Readable>;
   copyFromStdin(text: string, input: AsyncIterable<Uint8Array> | Readable): Promise<void>;
   cursor<T = Record<string, unknown>>(text: string, params: readonly unknown[] | undefined, batchSize: number): AsyncIterable<T>;
+  cursorBatches<T = Record<string, unknown>>(text: string, params: readonly unknown[] | undefined, batchSize: number): AsyncIterable<readonly T[]>;
   release(): void;
 }
 
@@ -61,12 +62,18 @@ class PostgresJsReservedConnection implements PostgresLowLevelConnection {
     await pipeline(readable, writable);
   }
 
-  async *cursor<T = Record<string, unknown>>(text: string, params: readonly unknown[] | undefined, batchSize: number): AsyncIterable<T> {
+  async *cursorBatches<T = Record<string, unknown>>(text: string, params: readonly unknown[] | undefined, batchSize: number): AsyncIterable<readonly T[]> {
     this.assertOpen();
     const batches = this.reserved.unsafe(text, (params ?? []) as never[]).cursor(Math.max(1, batchSize));
     for await (const batch of batches) {
+      yield batch as unknown as readonly T[];
+    }
+  }
+
+  async *cursor<T = Record<string, unknown>>(text: string, params: readonly unknown[] | undefined, batchSize: number): AsyncIterable<T> {
+    for await (const batch of this.cursorBatches<T>(text, params, batchSize)) {
       for (const row of batch) {
-        yield row as T;
+        yield row;
       }
     }
   }

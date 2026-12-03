@@ -8,6 +8,7 @@ import { admitPostgresTenantTransaction } from "./control.js";
 import { mapPostgresError } from "./errors.js";
 import { postgresError } from "./keys.js";
 import { PostgresPool, validatePostgresConnectionConfig, validatePostgresRuntimeOptions } from "./pool.js";
+import { inspectPostgresTenantSqlAst, parsePostgresAst, statementNodes } from "./sql-ast.js";
 import type { PostgresRuntimeOptions, PostgresTenantContext } from "./types.js";
 
 function paramsOf(params: SqlBindParameters | undefined): readonly unknown[] {
@@ -28,80 +29,37 @@ function txBeginSql(options: TransactionOptions | undefined): string {
   return options?.readOnly === true ? "BEGIN READ ONLY" : "BEGIN READ WRITE";
 }
 
-/** Replace comments and quoted content with spaces while preserving SQL shape. */
-function maskSql(sql: string): string {
-  let out = "";
-  let i = 0;
-  while (i < sql.length) {
-    const rest = sql.slice(i);
-    if (rest.startsWith("--")) {
-      const end = sql.indexOf("\n", i + 2);
-      const stop = end < 0 ? sql.length : end;
-      out += " ".repeat(stop - i);
-      i = stop;
-    } else if (rest.startsWith("/*")) {
-      const end = sql.indexOf("*/", i + 2);
-      const stop = end < 0 ? sql.length : end + 2;
-      out += " ".repeat(stop - i);
-      i = stop;
-    } else if (rest.startsWith("'")) {
-      const start = i;
-      i += 1;
-      while (i < sql.length) {
-        if (sql[i] === "'" && sql[i + 1] === "'") i += 2;
-        else if (sql[i] === "'") { i += 1; break; }
-        else i += 1;
-      }
-      out += " ".repeat(i - start);
-    } else if (rest.startsWith('"')) {
-      const start = i;
-      i += 1;
-      while (i < sql.length) {
-        if (sql[i] === '"' && sql[i + 1] === '"') i += 2;
-        else if (sql[i] === '"') { i += 1; break; }
-        else i += 1;
-      }
-      out += " ".repeat(i - start);
-    } else {
-      const dollar = /^\$[A-Za-z_0-9]*\$/.exec(rest);
-      if (dollar !== null) {
-        const tag = dollar[0];
-        const end = sql.indexOf(tag, i + tag.length);
-        const stop = end < 0 ? sql.length : end + tag.length;
-        out += " ".repeat(stop - i);
-        i = stop;
-      } else {
-        out += sql[i];
-        i += 1;
-      }
-    }
-  }
-  return out;
-}
-
-function splitStatements(masked: string): readonly string[] {
-  const parts = masked.split(";").map((part) => part.trim()).filter((part) => part.length !== 0);
-  return parts;
-}
-
-const FORBIDDEN_LEADING = /^(?:set|reset|begin|start|commit|rollback|end|savepoint|release|do|create|alter|drop|grant|revoke|truncate|comment|security|copy|listen|notify|unlisten|vacuum|analyze|call|execute|prepare|deallocate|discard|lock|checkpoint|cluster|reindex)\b/i;
-const FORBIDDEN_FUNCTION = /\b(?:set_config|pg_advisory_[a-z0-9_]*|pg_cancel_backend|pg_terminate_backend|pg_read_file|pg_read_binary_file|pg_write_file|pg_ls_dir|pg_stat_file|pg_reload_conf|lo_import|lo_export)\s*\(/i;
-const FORBIDDEN_SERVER_COPY = /\bcopy\b[\s\S]*\b(?:program|file|stdin|stdout)\b/i;
-
 /**
- * SPEC-PG strong-profile SQL guard. This is deliberately fail-closed: only a
- * single SELECT/WITH/VALUES/INSERT/UPDATE/DELETE statement is admitted, while
- * session state, transaction control, privilege changes, advisory locks, DDL,
- * server-file functions, COPY plumbing, and DO blocks are rejected even inside
- * strings/comments cannot bypass the lexical mask.
+ * SPEC-PG strong-profile SQL guard backed by PostgreSQL's own parse tree.  This is
+ * deliberately fail-closed: exactly one SELECT/WITH/VALUES/INSERT/UPDATE/DELETE
+ * statement is admitted. Session state, transaction control, privilege changes,
+ * advisory locks, DDL, DO blocks, COPY plumbing, server-file/process functions,
+ * quoted `"set_config"` spellings, and unaudited user functions are rejected by
+ * recursive AST inspection no matter how deeply they are nested in CTEs/sublinks.
  */
 export function enforcePostgresStrongTenantSql(sql: string, op: string): void {
-  const masked = maskSql(sql);
-  const statements = splitStatements(masked);
+  let ast;
+  try {
+    ast = parsePostgresAst(sql);
+  } catch (error) {
+    throw postgresError("TENANT_UNAUTHORIZED", op, "statement is not valid PostgreSQL in the strong tenant-isolation profile", false, { reason: error instanceof Error ? error.message : "parse failure" });
+  }
+  const statements = statementNodes(ast);
   if (statements.length !== 1) throw postgresError("TENANT_UNAUTHORIZED", op, "strong PostgreSQL tenant SQL must contain exactly one statement");
   const statement = statements[0]!;
-  if (!/^(?:select|with|values|insert|update|delete)\b/i.test(statement) || FORBIDDEN_LEADING.test(statement) || FORBIDDEN_FUNCTION.test(statement) || FORBIDDEN_SERVER_COPY.test(statement) || /^\s*select[\s\S]*\binto\b/i.test(statement)) {
+  const kind = Object.keys(statement)[0] ?? "";
+  if (!["SelectStmt", "InsertStmt", "UpdateStmt", "DeleteStmt"].includes(kind)) {
     throw postgresError("TENANT_UNAUTHORIZED", op, "statement is forbidden in the strong PostgreSQL tenant-isolation profile");
+  }
+  if (kind === "SelectStmt") {
+    const body = statement.SelectStmt;
+    if (typeof body === "object" && body !== null && "intoClause" in body) {
+      throw postgresError("TENANT_UNAUTHORIZED", op, "SELECT INTO is forbidden in the strong PostgreSQL tenant-isolation profile");
+    }
+  }
+  const issue = inspectPostgresTenantSqlAst(statement);
+  if (issue !== undefined) {
+    throw postgresError("TENANT_UNAUTHORIZED", op, "statement is forbidden in the strong PostgreSQL tenant-isolation profile", false, { violation: issue.kind, detail: issue.detail });
   }
 }
 
@@ -200,7 +158,15 @@ export class PostgresTenantTransaction implements TenantTransaction {
     const args = paramsOf(params);
     await this.beforeStatement(sql, op);
     try {
-      for await (const row of this.connection.cursor<T>(sql, args, 64)) yield row;
+      // postgres.js cursors complete one network round trip per batch.  Verify the
+      // pinned transaction-local tenant context after every batch and before any row
+      // from that batch is yielded.  Consequently a malicious or corrupted statement
+      // can never stream even one row after mutating tenantdb.tenant_key; rollback in
+      // the caller then removes the unobserved effects.
+      for await (const batch of this.connection.cursorBatches<T>(sql, args, 64)) {
+        await this.verifyPinnedTenantContext(op);
+        for (const row of batch) yield row;
+      }
       await this.verifyPinnedTenantContext(op);
     } catch (error) {
       throw mapPostgresError(error, op);

@@ -2,6 +2,7 @@ import { mapPostgresError } from "./errors.js";
 import type { PostgresLowLevelConnection } from "./driver.js";
 import { postgresError, quotePostgresIdentifier, quotePostgresQualifiedName } from "./keys.js";
 import type { PostgresRlsVerificationReport } from "./types.js";
+import { normalizedPostgresExpression } from "./sql-ast.js";
 
 export const POSTGRES_TENANT_ISOLATION_POLICY = "tenant_isolation";
 export const POSTGRES_TENANT_RLS_EXPRESSION = "tenant_id = nullif(current_setting('tenantdb.tenant_key', true), '')::uuid";
@@ -28,19 +29,15 @@ export async function applyPostgresRlsPolicy(connection: PostgresLowLevelConnect
   for (const statement of postgresRlsPolicyStatements(schemaName, tableName)) await connection.execute(statement);
 }
 
-function compactSqlExpression(expression: string): string {
-  return expression.toLowerCase().replace(/\s+/g, "").replace(/'::text/g, "'").replace(/\('tenantdb\.tenant_key'::text,/g, "('tenantdb.tenant_key',");
-}
-
-/** Compare pg_get_expr output semantically enough for the one canonical policy shape.
- * PostgreSQL normalizes whitespace, outer parentheses, casts, and optional table
- * qualification; all of those equivalent renderings are accepted, while changed
- * constants/functions/columns/operators are not. */
+/** Compare pg_get_expr output through PostgreSQL parse trees. Only lossless deparse
+ * decorations (redundant text casts and table qualification) are normalized; the
+ * tenant-key column, equality operator, current_setting key/flag, NULLIF empty
+ * string, and uuid cast must be exactly the canonical expression. */
 export function isCanonicalPostgresTenantRlsExpression(expression: string, tenantKeyColumn = "tenant_id"): boolean {
-  const compact = compactSqlExpression(expression);
-  const column = tenantKeyColumn.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pattern = new RegExp(`^\\(*(?:[a-z_][a-z0-9_]*\\.)?${column}=\\(*nullif\\(current_setting\\('tenantdb\\.tenant_key'(?:'::text)?,true\\),''\\)\\)*::uuid\\)*$`);
-  return pattern.test(compact);
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(tenantKeyColumn)) return false;
+  const actual = normalizedPostgresExpression(expression);
+  const expected = normalizedPostgresExpression(`${tenantKeyColumn} = nullif(current_setting('tenantdb.tenant_key', true), '')::uuid`);
+  return actual !== undefined && expected !== undefined && actual === expected;
 }
 
 
@@ -105,7 +102,10 @@ export async function verifyPostgresRlsPolicy(
   if (!report.rowSecurityForced) findings.push("relforcerowsecurity-false");
   if (canonical === undefined) findings.push("tenant-isolation-policy-missing");
   else {
-    if (!report.policyForRuntimeRole) findings.push("tenant-isolation-policy-not-scoped-to-runtime");
+    if (String(canonical.polcmd ?? "") !== "*") findings.push(`tenant-isolation-policy-command-not-for-all:${String(canonical.polcmd ?? "")}`);
+    if (canonical.policy_for_runtime !== true || canonical.policy_for_public === true) findings.push("tenant-isolation-policy-not-scoped-to-runtime");
+    const roleNames = Array.isArray(canonical.role_names) ? canonical.role_names.map(String).sort() : [];
+    if (roleNames.length !== 1 || roleNames[0] !== "tenantdb_runtime") findings.push("tenant-isolation-policy-role-set-drift");
     if (!usingValid) findings.push("tenant-isolation-using-expression-drift");
     if (checkExpression.length === 0) findings.push("tenant-isolation-with-check-missing");
     else if (!checkValid) findings.push("tenant-isolation-with-check-expression-drift");
@@ -113,7 +113,12 @@ export async function verifyPostgresRlsPolicy(
   if (!report.tenantKeyIndexPresent) findings.push("tenant-key-index-missing");
   for (const policy of policyRows) {
     if (policy.polname === POSTGRES_TENANT_ISOLATION_POLICY) continue;
-    if (policy.polpermissive === true && (policy.policy_for_runtime === true || policy.policy_for_public === true)) findings.push(`extra-permissive-policy:${String(policy.polname)}`);
+    // PostgreSQL ORs permissive policies and ANDs restrictive policies.  Any extra
+    // runtime-applicable policy of either kind therefore changes the effective
+    // tenant-visible row set or write predicate and is drift, regardless of command.
+    if (policy.policy_for_runtime === true || policy.policy_for_public === true) {
+      findings.push(`${policy.polpermissive === true ? "extra-permissive-policy" : "extra-restrictive-policy"}:${String(policy.polname)}`);
+    }
     if (policy.polwithcheck === null || policy.polwithcheck === undefined) {
       const cmd = String(policy.polcmd ?? "*");
       if (cmd === "*" || cmd === "a" || cmd === "w") findings.push(`policy-without-check:${String(policy.polname)}`);

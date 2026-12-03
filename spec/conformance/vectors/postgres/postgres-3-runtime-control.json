@@ -1,6 +1,6 @@
 [
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -31,7 +31,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -63,7 +63,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -97,7 +97,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -130,7 +130,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -154,29 +154,35 @@
         {
           "status": "ok",
           "value": {
-            "setConfig": {
-              "code": "TENANT_UNAUTHORIZED"
-            },
-            "unlockAll": {
-              "code": "TENANT_UNAUTHORIZED"
-            },
-            "truncate": {
-              "code": "TENANT_UNAUTHORIZED"
-            },
             "ddl": {
+              "code": "TENANT_UNAUTHORIZED"
+            },
+            "qualifiedSetConfig": {
+              "code": "TENANT_UNAUTHORIZED"
+            },
+            "quotedSetConfigCte": {
+              "code": "TENANT_UNAUTHORIZED"
+            },
+            "setConfig": {
               "code": "TENANT_UNAUTHORIZED"
             },
             "setRole": {
               "code": "TENANT_UNAUTHORIZED"
             },
-            "stillPinned": true
+            "stillPinned": true,
+            "truncate": {
+              "code": "TENANT_UNAUTHORIZED"
+            },
+            "unlockAll": {
+              "code": "TENANT_UNAUTHORIZED"
+            }
           }
         }
       ]
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -221,7 +227,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -258,7 +264,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -292,7 +298,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -325,7 +331,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -358,7 +364,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -389,7 +395,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -434,7 +440,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -466,7 +472,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -500,7 +506,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -535,7 +541,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -569,7 +575,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -603,7 +609,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -659,7 +665,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -694,7 +700,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -727,7 +733,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -769,7 +775,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -803,7 +809,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -827,29 +833,35 @@
         {
           "status": "ok",
           "value": {
-            "setConfig": {
-              "code": "TENANT_UNAUTHORIZED"
-            },
-            "unlockAll": {
-              "code": "TENANT_UNAUTHORIZED"
-            },
-            "truncate": {
-              "code": "TENANT_UNAUTHORIZED"
-            },
             "ddl": {
+              "code": "TENANT_UNAUTHORIZED"
+            },
+            "qualifiedSetConfig": {
+              "code": "TENANT_UNAUTHORIZED"
+            },
+            "quotedSetConfigCte": {
+              "code": "TENANT_UNAUTHORIZED"
+            },
+            "setConfig": {
               "code": "TENANT_UNAUTHORIZED"
             },
             "setRole": {
               "code": "TENANT_UNAUTHORIZED"
             },
-            "stillPinned": true
+            "stillPinned": true,
+            "truncate": {
+              "code": "TENANT_UNAUTHORIZED"
+            },
+            "unlockAll": {
+              "code": "TENANT_UNAUTHORIZED"
+            }
           }
         }
       ]
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -887,7 +899,7 @@
     }
   },
   {
-    "specRef": "SPEC-PG.md \u00a711",
+    "specRef": "SPEC-PG.md §11",
     "phase": "postgres-3",
     "capability": "postgres-runtime",
     "backend": "postgres",
@@ -919,6 +931,80 @@
             },
             "explicit": {
               "code": "MIGRATION_FAILED"
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "specRef": "SPEC-PG.md §11",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "id": "TDB-PG3-MAND-026",
+    "mode": "postgres-query",
+    "setup": {
+      "tenantId": "tdb-pg3-mand-026"
+    },
+    "operations": [
+      {
+        "op": "restore-refusal-negative"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "corruption": {
+              "code": "ARTIFACT_CORRUPT"
+            },
+            "checksumMismatch": {
+              "code": "ARTIFACT_CORRUPT"
+            },
+            "manifestMismatch": {
+              "code": "ARTIFACT_CORRUPT"
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "specRef": "SPEC-PG.md §11",
+    "phase": "postgres-3",
+    "capability": "postgres-runtime",
+    "backend": "postgres",
+    "deploymentProfile": "shared-cluster",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "id": "TDB-PG3-MAND-027",
+    "mode": "postgres-query",
+    "setup": {
+      "tenantId": "tdb-pg3-mand-027"
+    },
+    "operations": [
+      {
+        "op": "xact-lock-rollback"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "advisoryLocksAfterRollback": "0",
+            "locksHeldBeforeRollback": "1",
+            "unlockAllResult": {
+              "unexpected": true
             }
           }
         }

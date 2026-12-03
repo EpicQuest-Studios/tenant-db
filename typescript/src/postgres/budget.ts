@@ -2,7 +2,7 @@ import type { PostgresLowLevelConnection } from "./driver.js";
 import { postgresError } from "./keys.js";
 import type { PostgresConnectionBudgetDeclaration, PostgresConnectionBudgetEvaluation, PostgresObservedConnectionUtilization } from "./types.js";
 
-export function evaluatePostgresConnectionBudget(declaration: PostgresConnectionBudgetDeclaration): PostgresConnectionBudgetEvaluation {
+export function evaluatePostgresConnectionBudget(declaration: PostgresConnectionBudgetDeclaration, observedUtilization?: PostgresObservedConnectionUtilization): PostgresConnectionBudgetEvaluation {
   const findings: string[] = [];
   let applicationConnections = 0;
   for (const application of declaration.applications) {
@@ -12,11 +12,18 @@ export function evaluatePostgresConnectionBudget(declaration: PostgresConnection
     }
     applicationConnections += instances * application.pools.reduce((sum, pool) => sum + pool.maxServerConnections, 0);
   }
-  const reconciliationConnections = declaration.reconciliationWorkers * (declaration.connectionsPerReconcile ?? 2);
+  const declaredReconciliationConnections = declaration.reconciliationWorkers * (declaration.connectionsPerReconcile ?? 2);
+  const measuredMigrationConnections = observedUtilization?.byUser.tenantdb_migrator ?? 0;
+  const reconciliationConnections = Math.max(declaredReconciliationConnections, measuredMigrationConnections);
   const serverConnectionsRequired = applicationConnections + reconciliationConnections + declaration.backgroundJobs + declaration.migrations + declaration.backupOperatorConnections + declaration.otherApplications;
   const effectiveServerLimit = declaration.maxConnections - declaration.superuserReservedConnections - declaration.headroom;
   const remainingHeadroom = effectiveServerLimit - serverConnectionsRequired;
   if (serverConnectionsRequired >= effectiveServerLimit) findings.push("declared topology exceeds the server connection budget");
+  if (observedUtilization !== undefined) {
+    if (measuredMigrationConnections > declaredReconciliationConnections) findings.push("observed migration-worker utilization exceeds the declared reconciliation budget");
+    if (observedUtilization.total >= effectiveServerLimit) findings.push("observed server connection utilization leaves no budgeted headroom");
+    if (observedUtilization.total > serverConnectionsRequired + declaration.headroom) findings.push("observed server connection utilization exceeds declared topology plus headroom");
+  }
   for (const [label, value] of [["maxConnections", declaration.maxConnections], ["superuserReservedConnections", declaration.superuserReservedConnections], ["headroom", declaration.headroom], ["reconciliationWorkers", declaration.reconciliationWorkers], ["backgroundJobs", declaration.backgroundJobs], ["migrations", declaration.migrations], ["backupOperatorConnections", declaration.backupOperatorConnections], ["otherApplications", declaration.otherApplications]] as const) {
     if (!Number.isSafeInteger(value) || value < 0) findings.push(`${label} must be a non-negative integer`);
   }

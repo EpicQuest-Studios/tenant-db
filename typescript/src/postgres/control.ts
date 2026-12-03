@@ -63,7 +63,7 @@ export const POSTGRES_CONTROL_SCHEMA_SQL = [
     last_error text,
     updated_at timestamptz NOT NULL DEFAULT now()
   )`,
-  `ALTER TABLE tenantdb_control.tenant_schema_state ADD COLUMN IF NOT EXISTS next_retry_at timestamptz`,
+  `ALTER TABLE tenantdb_control.tenant_schema_state DROP COLUMN IF EXISTS next_retry_at`,
   `CREATE TABLE IF NOT EXISTS tenantdb_control.schema_migration_catalog (
     schema_unit_id text PRIMARY KEY REFERENCES tenantdb_control.tenant_schema_state(schema_unit_id) ON DELETE CASCADE,
     desired_sql text NOT NULL,
@@ -369,7 +369,7 @@ export async function activatePostgresTenant(
         throw postgresError("PRIVACY_INVENTORY_MISSING", op, "query-mode activation requires the tenant data inventory so row-level tenant objects can be validated");
       }
       const { verifyPostgresRlsPolicy } = await import("./rls.js");
-      const sharedState = await connection.query<{ status: string }>(`SELECT status FROM tenantdb_control.tenant_schema_state WHERE scope='postgres-query' LIMIT 1`);
+      const sharedState = await connection.query<{ status: string }>(`SELECT status FROM tenantdb_control.tenant_schema_state WHERE scope='postgres-query-shared' LIMIT 1`);
       if (sharedState[0] !== undefined && sharedState[0].status !== "current") throw postgresError("TENANT_PROVISIONING", op, "shared postgres-query schema reconciliation is not current");
       for (const table of input.inventory.tables) {
         if (table.ownership === "internal" || !table.includeInTenantExport) continue;
@@ -404,6 +404,18 @@ export async function activatePostgresTenant(
     }
     if (row.state !== "active") {
       assertPostgresLifecycleTransitionAllowed(row.state, "active", op);
+      const resumed = await connection.query<Record<string, unknown>>(
+        `UPDATE tenantdb_control.tenant_lifecycle
+         SET state='active', record_version=record_version+1, updated_at=now()
+         WHERE tenant_key=$1::uuid AND state=$2 AND record_version=$3
+         RETURNING tenant_key::text, state, lifecycle_generation, schema_name, record_version, updated_at`,
+        [tenantKey, row.state, row.recordVersion.toString()],
+      );
+      if (resumed[0] === undefined) throw postgresError("LIFECYCLE_OPERATION_CONFLICT", op, "tenant lifecycle changed during activation");
+      const operationId = input.operationId ?? createUuidV7();
+      await emitPostgresControlAuditEvent(connection, { eventType: "postgres.lifecycle.activate", actorRef: input.actorRef ?? "postgres-control-plane", outcome: "success", tenantKey, operationId });
+      await connection.execute("COMMIT");
+      return lifecycleRow(resumed[0]);
     }
     await connection.execute("COMMIT");
     return row;
@@ -492,7 +504,7 @@ export async function quiescePostgresTenant(
   input: {
     readonly tenantKey: TenantKey;
     readonly targetState: TenantLifecycleState;
-    readonly currentState?: TenantLifecycleState;
+    readonly currentState: TenantLifecycleState;
     readonly expectedRecordVersion?: bigint;
     readonly lockTimeoutMs?: number;
     readonly op?: string;
@@ -574,7 +586,7 @@ const LIFECYCLE_TRANSITIONS: Readonly<Record<TenantLifecycleState, readonly Tena
   provisioning: ["active", "restoring", "deleting"],
   active: ["suspended", "archiving", "restoring", "deleting", "erasing"],
   suspended: ["active", "archiving", "restoring", "deleting", "erasing"],
-  archiving: ["archived"],
+  archiving: ["archived", "active", "suspended"],
   archived: ["archiving", "restoring", "deleting", "erasing", "purging"],
   restoring: ["active", "suspended", "archived"],
   deleting: ["deleted"],
@@ -597,7 +609,7 @@ export function assertPostgresLifecycleTransitionAllowed(from: TenantLifecycleSt
 
 export async function transitionPostgresTenantLifecycle(
   connection: PostgresLowLevelConnection,
-  input: Parameters<typeof quiescePostgresTenant>[1] & { readonly cancelRunaway?: boolean; readonly terminateRunaway?: boolean },
+  input: Omit<Parameters<typeof quiescePostgresTenant>[1], "currentState"> & { readonly cancelRunaway?: boolean; readonly terminateRunaway?: boolean },
 ): Promise<PostgresTenantLifecycleRow> {
   const current = await readPostgresTenantLifecycle(connection, input.tenantKey);
   if (current === undefined) throw postgresError("TENANT_NOT_FOUND", input.op ?? "postgres.control.transition", "tenant lifecycle row is absent");
