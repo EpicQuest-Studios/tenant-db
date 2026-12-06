@@ -24,6 +24,8 @@ import (
 const RegistrySchemaVersion int64 = 1
 const RegistrySchemaName = "tenantdb_registry"
 
+const registryTenantIncarnationStatePredicate = `COALESCE(document->>'state', '') NOT IN ('purged','erased')`
+
 var registryTableNames = []string{
 	"tenant_records", "lifecycle_operations", "artifact_records", "download_grants",
 	"erasure_records", "retention_policies", "legal_holds", "schema_units",
@@ -63,9 +65,10 @@ func registrySchemaDDL() []string {
 		// One tenantId may have many historical purged/erased incarnations, but at
 		// most one nonterminal incarnation. This partial unique index is part of
 		// the canonical cross-language registry contract, not a Go-local detail.
+		`DROP INDEX IF EXISTS tenantdb_registry.canonical_records_tenant_incarnation_idx`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS canonical_records_tenant_incarnation_idx
 			ON tenantdb_registry.canonical_records ((document->>'tenantId'))
-			WHERE record_table = 'tenant_records' AND document->>'tenantId' IS NOT NULL AND document->>'state' NOT IN ('purged','erased')`,
+			WHERE record_table = 'tenant_records' AND document->>'tenantId' IS NOT NULL AND ` + registryTenantIncarnationStatePredicate,
 		`CREATE INDEX IF NOT EXISTS canonical_records_placements_barrier_idx
 			ON tenantdb_registry.canonical_records ((document->>'activationBarrierBatchId'))
 			WHERE record_table = 'placements' AND document->>'activationBarrierBatchId' IS NOT NULL`,
@@ -99,22 +102,6 @@ func InstallRegistrySchema(ctx context.Context, connURL string) error {
 	for _, statement := range registrySchemaDDL() {
 		if _, err := tx.Exec(ctx, statement); err != nil {
 			return classifyPGError("postgres.registry.schema.install", err)
-		}
-	}
-	// PostgreSQL treats IF NOT EXISTS as a no-op even when an older non-unique
-	// index with the same name exists. Canonical schema installation repairs
-	// that narrow drift under the advisory lock; it never drops user records.
-	var uniqueIndex bool
-	err = tx.QueryRow(ctx, `SELECT i.indisunique FROM pg_class c JOIN pg_index i ON i.indexrelid=c.oid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2`, RegistrySchemaName, "canonical_records_tenant_incarnation_idx").Scan(&uniqueIndex)
-	if err != nil {
-		return classifyPGError("postgres.registry.schema.index.inspect", err)
-	}
-	if !uniqueIndex {
-		if _, err := tx.Exec(ctx, `DROP INDEX tenantdb_registry.canonical_records_tenant_incarnation_idx`); err != nil {
-			return classifyPGError("postgres.registry.schema.index.drop", err)
-		}
-		if _, err := tx.Exec(ctx, `CREATE UNIQUE INDEX canonical_records_tenant_incarnation_idx ON tenantdb_registry.canonical_records ((document->>'tenantId')) WHERE record_table = 'tenant_records' AND document->>'tenantId' IS NOT NULL AND document->>'state' NOT IN ('purged','erased')`); err != nil {
-			return classifyPGError("postgres.registry.schema.index.create", err)
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -819,7 +806,7 @@ func scanRecord[T any](rows pgx.Rows, out *[]T) error  { return scanRegistryRows
 // --- TenantDirectory -------------------------------------------------------
 
 func (s *Registry) GetTenantByID(ctx context.Context, tenantID core.TenantId) (*core.TenantRecord, error) {
-	rows, err := s.pool.Query(ctx, `SELECT document FROM tenantdb_registry.canonical_records WHERE record_table='tenant_records' AND document->>'tenantId'=$1 AND document->>'state' NOT IN ('purged','erased') ORDER BY record_key`, string(tenantID))
+	rows, err := s.pool.Query(ctx, `SELECT document FROM tenantdb_registry.canonical_records WHERE record_table='tenant_records' AND document->>'tenantId'=$1 AND `+registryTenantIncarnationStatePredicate+` ORDER BY record_key`, string(tenantID))
 	if err != nil {
 		return nil, classifyPGError("postgres.registry.tenant.get", err)
 	}
@@ -851,7 +838,7 @@ func (s *Registry) CreateTenant(ctx context.Context, record core.TenantRecord, i
 		if candidate.TenantId == nil {
 			return fmt.Errorf("tenantId is required")
 		}
-		rows, err := tx.Query(ctx, `SELECT document FROM tenantdb_registry.canonical_records WHERE record_table='tenant_records' AND document->>'tenantId'=$1 AND document->>'state' NOT IN ('purged','erased') FOR UPDATE`, string(*candidate.TenantId))
+		rows, err := tx.Query(ctx, `SELECT document FROM tenantdb_registry.canonical_records WHERE record_table='tenant_records' AND document->>'tenantId'=$1 AND `+registryTenantIncarnationStatePredicate+` FOR UPDATE`, string(*candidate.TenantId))
 		if err != nil {
 			return err
 		}

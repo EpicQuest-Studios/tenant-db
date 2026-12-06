@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func resetRegistryIntegrationSchema(t *testing.T) string {
@@ -443,6 +445,233 @@ func TestPostgreSQLRegistrySchemaInstallIsIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	second.Close()
+}
+
+func applyTypeScriptShapedRegistryMigration(t *testing.T, ctx context.Context, conn *pgx.Conn) {
+	t.Helper()
+	statements := []string{
+		`CREATE SCHEMA IF NOT EXISTS tenantdb_registry`,
+		`CREATE TABLE IF NOT EXISTS tenantdb_registry.registry_meta (
+			singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+			schema_version integer NOT NULL,
+			created_at timestamptz NOT NULL DEFAULT now(),
+			updated_at timestamptz NOT NULL DEFAULT now()
+		)`,
+		`INSERT INTO tenantdb_registry.registry_meta(singleton,schema_version) VALUES(true,1)
+			ON CONFLICT (singleton) DO NOTHING`,
+		`CREATE TABLE IF NOT EXISTS tenantdb_registry.canonical_records (
+			record_table text NOT NULL,
+			record_key text NOT NULL,
+			document jsonb NOT NULL,
+			record_version bigint NOT NULL CHECK (record_version > 0),
+			created_at timestamptz NOT NULL DEFAULT now(),
+			updated_at timestamptz NOT NULL DEFAULT now(),
+			PRIMARY KEY(record_table,record_key)
+		)`,
+		`CREATE TABLE IF NOT EXISTS tenantdb_registry.idempotency_keys (
+			scope text NOT NULL,
+			idempotency_key text NOT NULL,
+			record_table text NOT NULL,
+			record_key text NOT NULL,
+			created_at_unix_ms bigint NOT NULL,
+			created_at timestamptz NOT NULL DEFAULT now(),
+			PRIMARY KEY(scope,idempotency_key)
+		)`,
+		`UPDATE tenantdb_registry.canonical_records
+			SET document=(document #>> '{}')::jsonb
+			WHERE jsonb_typeof(document) = 'string'`,
+		`DROP INDEX IF EXISTS tenantdb_registry.canonical_records_tenant_incarnation_idx`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS canonical_records_tenant_incarnation_idx
+			ON tenantdb_registry.canonical_records ((document->>'tenantId'))
+			WHERE record_table = 'tenant_records' AND document->>'tenantId' IS NOT NULL AND COALESCE(document->>'state', '') NOT IN ('purged','erased')`,
+	}
+	for _, statement := range statements {
+		if _, err := conn.Exec(ctx, statement); err != nil {
+			t.Fatalf("apply TypeScript-shaped registry migration: %v\n%s", err, statement)
+		}
+	}
+}
+
+func requireTenantIncarnationIndexShape(t *testing.T, ctx context.Context, conn *pgx.Conn) {
+	t.Helper()
+	const wantPredicate = `((record_table = 'tenant_records'::text) AND ((document ->> 'tenantId'::text) IS NOT NULL) AND (COALESCE((document ->> 'state'::text), ''::text) <> ALL (ARRAY['purged'::text, 'erased'::text])))`
+	var unique bool
+	var predicate string
+	err := conn.QueryRow(ctx, `SELECT i.indisunique,COALESCE(pg_get_expr(i.indpred,i.indrelid),'')
+		FROM pg_class c
+		JOIN pg_index i ON i.indexrelid=c.oid
+		JOIN pg_namespace n ON n.oid=c.relnamespace
+		WHERE n.nspname='tenantdb_registry' AND c.relname='canonical_records_tenant_incarnation_idx'`).Scan(&unique, &predicate)
+	if err != nil {
+		t.Fatalf("inspect tenant incarnation index: %v", err)
+	}
+	if !unique {
+		t.Fatal("tenant incarnation index is not unique")
+	}
+	if predicate != wantPredicate {
+		t.Fatalf("tenant incarnation index predicate mismatch\n got: %s\nwant: %s", predicate, wantPredicate)
+	}
+}
+
+func TestPostgreSQLRegistryTenantIncarnationPredicateParity(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		order []string
+	}{
+		{name: "go bootstrap then typescript migration", order: []string{"go", "typescript"}},
+		{name: "typescript migration then go bootstrap", order: []string{"typescript", "go"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := resetRegistryIntegrationSchema(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			conn, err := pgx.Connect(ctx, base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close(context.Background())
+			for _, installer := range tc.order {
+				switch installer {
+				case "go":
+					if err := InstallRegistrySchema(ctx, base); err != nil {
+						t.Fatalf("Go schema install: %v", err)
+					}
+				case "typescript":
+					applyTypeScriptShapedRegistryMigration(t, ctx, conn)
+				default:
+					t.Fatalf("unknown installer %q", installer)
+				}
+			}
+			requireTenantIncarnationIndexShape(t, ctx, conn)
+			store, err := OpenRegistry(ctx, RegistryConfig{URL: base, SkipSchemaInstall: true})
+			if err != nil {
+				t.Fatalf("open registry after mixed bootstrap: %v", err)
+			}
+			store.Close()
+		})
+	}
+
+	t.Run("legacy wrong unique predicate is repaired", func(t *testing.T) {
+		base := resetRegistryIntegrationSchema(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		conn, err := pgx.Connect(ctx, base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close(context.Background())
+		applyTypeScriptShapedRegistryMigration(t, ctx, conn)
+		if _, err := conn.Exec(ctx, `DROP INDEX tenantdb_registry.canonical_records_tenant_incarnation_idx`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Exec(ctx, `CREATE UNIQUE INDEX canonical_records_tenant_incarnation_idx
+			ON tenantdb_registry.canonical_records ((document->>'tenantId'))
+			WHERE record_table = 'tenant_records' AND document->>'tenantId' IS NOT NULL AND document->>'state' NOT IN ('purged','erased')`); err != nil {
+			t.Fatalf("install legacy wrong-predicate index fixture: %v", err)
+		}
+		if err := InstallRegistrySchema(ctx, base); err != nil {
+			t.Fatalf("Go schema install over legacy predicate: %v", err)
+		}
+		requireTenantIncarnationIndexShape(t, ctx, conn)
+	})
+
+	t.Run("null and missing states fail closed", func(t *testing.T) {
+		base := resetRegistryIntegrationSchema(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := InstallRegistrySchema(ctx, base); err != nil {
+			t.Fatal(err)
+		}
+		store, err := OpenRegistry(ctx, RegistryConfig{URL: base, SkipSchemaInstall: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		rawTenantDocument := func(tenantID core.TenantId, tenantKey core.TenantKey, includeState bool, state any) []byte {
+			document := map[string]any{
+				"tenantId":            string(tenantID),
+				"tenantKey":           string(tenantKey),
+				"isolation":           string(core.IsolationSQLiteDatabase),
+				"databaseId":          "dbt-0123456789abcdef0123456789abcdef",
+				"lifecycleGeneration": "1",
+				"createdAt":           "2026-01-01T00:00:00.000Z",
+				"updatedAt":           "2026-01-01T00:00:00.000Z",
+				"recordVersion":       "1",
+			}
+			if includeState {
+				document["state"] = state
+			}
+			encoded, err := json.Marshal(document)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return encoded
+		}
+		insertRawTenant := func(tenantKey core.TenantKey, document []byte) {
+			t.Helper()
+			if _, err := store.pool.Exec(ctx, `INSERT INTO tenantdb_registry.canonical_records(record_table,record_key,document,record_version) VALUES('tenant_records',$1,$2::jsonb,1)`, string(tenantKey), string(document)); err != nil {
+				t.Fatalf("insert raw tenant fixture: %v", err)
+			}
+		}
+
+		nullStateTenantID := core.TenantId("tenant-null-state")
+		nullStateKey := registryUUID[core.TenantKey](t)
+		insertRawTenant(nullStateKey, rawTenantDocument(nullStateTenantID, nullStateKey, true, nil))
+		missingStateTenantID := core.TenantId("tenant-missing-state")
+		missingStateKey := registryUUID[core.TenantKey](t)
+		insertRawTenant(missingStateKey, rawTenantDocument(missingStateTenantID, missingStateKey, false, nil))
+
+		probeKey := registryUUID[core.TenantKey](t)
+		probeDocument := rawTenantDocument(nullStateTenantID, probeKey, false, nil)
+		_, err = store.pool.Exec(ctx, `INSERT INTO tenantdb_registry.canonical_records(record_table,record_key,document,record_version) VALUES('tenant_records',$1,$2::jsonb,1)`, string(probeKey), string(probeDocument))
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23505" || pgErr.ConstraintName != "canonical_records_tenant_incarnation_idx" {
+			t.Fatalf("null/missing-state duplicate was not rejected by the COALESCE partial unique index: %v", err)
+		}
+
+		errorChainMentionsState := func(err error) bool {
+			for current := err; current != nil; current = errors.Unwrap(current) {
+				if strings.Contains(current.Error(), "state") {
+					return true
+				}
+			}
+			return false
+		}
+		for _, tenantID := range []core.TenantId{nullStateTenantID, missingStateTenantID} {
+			_, err := store.GetTenantByID(ctx, tenantID)
+			if err == nil || core.IsRecordNotFound(err) || !errorChainMentionsState(err) {
+				t.Fatalf("%s with null/missing state was filtered out or accepted instead of failing closed through canonical validation: %v", tenantID, err)
+			}
+
+			databaseID, err := core.NewSQLiteDatabaseId()
+			if err != nil {
+				t.Fatal(err)
+			}
+			conflictKey := registryUUID[core.TenantKey](t)
+			_, err = store.CreateTenant(ctx, core.TenantRecord{TenantKey: conflictKey, TenantId: &tenantID, DatabaseId: &databaseID, Isolation: core.IsolationSQLiteDatabase, State: core.TenantProvisioning}, "null-state-conflict-"+string(conflictKey))
+			if err == nil || !errorChainMentionsState(err) {
+				t.Fatalf("null/missing-state incarnation did not fail closed through the creation read probe: %v", err)
+			}
+		}
+
+		for stateIndex, state := range []core.TenantLifecycleState{core.TenantPurged, core.TenantErased} {
+			terminalTenantID := core.TenantId("tenant-terminal-" + strconv.Itoa(stateIndex))
+			terminalKey := registryUUID[core.TenantKey](t)
+			insertRawTenant(terminalKey, rawTenantDocument(terminalTenantID, terminalKey, true, string(state)))
+			if _, err := store.GetTenantByID(ctx, terminalTenantID); !core.IsRecordNotFound(err) {
+				t.Fatalf("%s tenant was visible through GetTenantByID: %v", state, err)
+			}
+			databaseID, err := core.NewSQLiteDatabaseId()
+			if err != nil {
+				t.Fatal(err)
+			}
+			replacementKey := registryUUID[core.TenantKey](t)
+			if _, err := store.CreateTenant(ctx, core.TenantRecord{TenantKey: replacementKey, TenantId: &terminalTenantID, DatabaseId: &databaseID, Isolation: core.IsolationSQLiteDatabase, State: core.TenantProvisioning}, "terminal-replacement-"+string(replacementKey)); err != nil {
+				t.Fatalf("replacement after terminal state %s was rejected: %v", state, err)
+			}
+		}
+	})
 }
 
 func TestPostgreSQLPlacementActivationBarrierGenericCASRestrictions(t *testing.T) {
