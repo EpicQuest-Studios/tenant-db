@@ -262,6 +262,12 @@ func (s *EmbeddedStore) CommitMovement(ctx context.Context, req core.MovementCom
 		if err := validateMovementCommitEvidence(ctx, conn, req, movement, placement); err != nil {
 			return err
 		}
+		if movement.Evidence == nil {
+			movement.Evidence = core.JSONObject{}
+		}
+		for key, value := range req.HandoffEvidence {
+			movement.Evidence[key] = value
+		}
 		movement.State = core.MovementCompleted
 		movement.UpdatedAt = nowMS()
 		movement.RecordVersion++
@@ -336,17 +342,42 @@ func validateMovementCommitEvidence(ctx context.Context, conn *sql.Conn, req cor
 	if placement.OwnerInstanceId != movement.SourceInstanceId || placement.OwnerEpoch != movement.SourceOwnerEpoch {
 		return blocked("placement source authority or epoch does not match movement")
 	}
-	if placement.State != core.PlacementQuiesced && placement.State != core.PlacementMovingIn && placement.State != core.PlacementRestoring {
+	restoreFailover := movement.Kind == core.MovementKindRestoreFailover && movement.SourceParticipation == core.SourceParticipationAttestedSourceDeath
+	if restoreFailover {
+		if placement.State != core.PlacementMovingOut && placement.State != core.PlacementRestoring && placement.State != core.PlacementQuiesced {
+			return blocked("restore failover source placement does not match movement authority")
+		}
+	} else if placement.State != core.PlacementQuiesced && placement.State != core.PlacementMovingIn && placement.State != core.PlacementRestoring {
 		return blocked("source placement is not durably quiesced for commit")
 	}
-	if placement.WriteFenceId == nil || movement.WriteFenceId == nil || req.WriteFenceId == nil || *placement.WriteFenceId != *movement.WriteFenceId || *req.WriteFenceId != *movement.WriteFenceId {
-		return blocked("write fence evidence is absent or inconsistent")
-	}
-	if placement.WriteFenceSequence == nil || req.WriteFenceSequence == nil || *placement.WriteFenceSequence != *req.WriteFenceSequence {
-		return blocked("write fence sequence evidence is absent or inconsistent")
-	}
-	if placement.SchemaFreezeId == nil || movement.SchemaFreezeId == nil || req.SchemaFreezeId == nil || *placement.SchemaFreezeId != *movement.SchemaFreezeId || *req.SchemaFreezeId != *movement.SchemaFreezeId {
-		return blocked("schema freeze evidence is absent or inconsistent")
+	if restoreFailover {
+		source, sourceErr := loadConnRecord[core.InstanceRecord](ctx, conn, "instance_records", string(movement.SourceInstanceId))
+		if sourceErr != nil || source.State != core.InstanceDecommissioned || source.Metadata == nil {
+			return blocked("restore failover lacks durable source-death attestation")
+		}
+		evidence, ok := source.Metadata["decommissionAttestation"].(map[string]any)
+		if !ok || evidence["kind"] == string(core.AttestationHeartbeatTimeoutSuspect) || evidence["reversible"] != false {
+			return blocked("restore failover attestation is not accepted high-assurance source-death evidence")
+		}
+		if expiresText, hasExpiry := evidence["expiresAt"].(string); hasExpiry && expiresText != "" {
+			expiresAt, parseErr := time.Parse(time.RFC3339Nano, expiresText)
+			if parseErr != nil || !nowMS().Before(expiresAt.UTC()) {
+				return blocked("restore failover attestation is expired or malformed")
+			}
+		}
+		if req.TargetDataReadiness != core.DataReadinessRestoreVerified {
+			return blocked("restore failover requires restore-verified readiness")
+		}
+	} else {
+		if placement.WriteFenceId == nil || movement.WriteFenceId == nil || req.WriteFenceId == nil || *placement.WriteFenceId != *movement.WriteFenceId || *req.WriteFenceId != *movement.WriteFenceId {
+			return blocked("write fence evidence is absent or inconsistent")
+		}
+		if placement.WriteFenceSequence == nil || req.WriteFenceSequence == nil || *placement.WriteFenceSequence != *req.WriteFenceSequence {
+			return blocked("write fence sequence evidence is absent or inconsistent")
+		}
+		if placement.SchemaFreezeId == nil || movement.SchemaFreezeId == nil || req.SchemaFreezeId == nil || *placement.SchemaFreezeId != *movement.SchemaFreezeId || *req.SchemaFreezeId != *movement.SchemaFreezeId {
+			return blocked("schema freeze evidence is absent or inconsistent")
+		}
 	}
 	if req.TargetState != core.PlacementActive {
 		return blocked("movement commit target state must be active")
@@ -376,14 +407,23 @@ func validateMovementCommitEvidence(ctx context.Context, conn *sql.Conn, req cor
 	if artifact.Purpose == core.ArtifactPurposeMovementPrefetch {
 		return core.NewError(core.ErrorCodeTransferFailed, op, "prefetch artifacts are non-authoritative and can never activate a target", false).WithOwnerEpoch(placement.OwnerEpoch).WithRecordVersion(placement.RecordVersion)
 	}
-	if artifact.Purpose != core.ArtifactPurposeMovementFinal {
-		return core.NewError(core.ErrorCodeTransferFailed, op, "commit artifact is not a movement-final artifact", false).WithOwnerEpoch(placement.OwnerEpoch).WithRecordVersion(placement.RecordVersion)
+	if restoreFailover {
+		if artifact.Purpose != core.ArtifactPurposeMovementFinal && artifact.Purpose != core.ArtifactPurposeBackup && artifact.Purpose != core.ArtifactPurposeArchive {
+			return core.NewError(core.ErrorCodeTransferFailed, op, "restore failover artifact is not an authoritative movement/backup/archive artifact", false).WithOwnerEpoch(placement.OwnerEpoch).WithRecordVersion(placement.RecordVersion)
+		}
+		if artifact.Coverage != core.ArtifactCoverageCompletePostFreeze && artifact.Coverage != core.ArtifactCoverageConsistentSnapshot && artifact.Coverage != core.ArtifactCoverageArchivePoint {
+			return core.NewError(core.ErrorCodeTransferFailed, op, "restore failover artifact coverage cannot establish an RPO restoration point", false).WithOwnerEpoch(placement.OwnerEpoch).WithRecordVersion(placement.RecordVersion)
+		}
+	} else {
+		if artifact.Purpose != core.ArtifactPurposeMovementFinal {
+			return core.NewError(core.ErrorCodeTransferFailed, op, "commit artifact is not a movement-final artifact", false).WithOwnerEpoch(placement.OwnerEpoch).WithRecordVersion(placement.RecordVersion)
+		}
+		if artifact.Coverage != core.ArtifactCoverageCompletePostFreeze {
+			return core.NewError(core.ErrorCodeTransferFailed, op, "commit artifact is not complete-post-freeze authoritative coverage", false).WithOwnerEpoch(placement.OwnerEpoch).WithRecordVersion(placement.RecordVersion)
+		}
 	}
 	if artifact.State != core.ArtifactStateAvailable {
 		return blocked("final movement artifact is not validated/available")
-	}
-	if artifact.Coverage != core.ArtifactCoverageCompletePostFreeze {
-		return core.NewError(core.ErrorCodeTransferFailed, op, "commit artifact is not complete-post-freeze authoritative coverage", false).WithOwnerEpoch(placement.OwnerEpoch).WithRecordVersion(placement.RecordVersion)
 	}
 	if artifact.DatabaseId == nil || *artifact.DatabaseId != movement.DatabaseId {
 		return blocked("final artifact database lineage does not match movement")
