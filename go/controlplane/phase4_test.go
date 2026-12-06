@@ -23,7 +23,7 @@ func newUUID(t *testing.T) string {
 	return id
 }
 
-func testStore(t *testing.T) *sqlite.EmbeddedStore {
+func testStore(t testing.TB) *sqlite.EmbeddedStore {
 	t.Helper()
 	store, err := sqlite.OpenLocalRegistry(context.Background(), sqlite.LocalRegistryConfig{Path: t.TempDir() + "/registry.db", SelfInstanceID: "i-local", SelfIncarnation: "inc-local"})
 	if err != nil {
@@ -33,7 +33,7 @@ func testStore(t *testing.T) *sqlite.EmbeddedStore {
 	return store
 }
 
-func createPlacement(t *testing.T, store *sqlite.EmbeddedStore, databaseID core.DatabaseId, owner core.InstanceId, storageRoots ...string) core.PlacementRecord {
+func createPlacement(t testing.TB, store *sqlite.EmbeddedStore, databaseID core.DatabaseId, owner core.InstanceId, storageRoots ...string) core.PlacementRecord {
 	t.Helper()
 	storageURI := "file:///test"
 	if len(storageRoots) != 0 {
@@ -182,7 +182,7 @@ func TestConcurrentMovementCommitHasSingleWinner(t *testing.T) {
 	}
 }
 
-func provisionSQLiteFileAtShard(t *testing.T, root string, shard uint32) (core.DatabaseId, uint32) {
+func provisionSQLiteFileAtShard(t testing.TB, root string, shard uint32) (core.DatabaseId, uint32) {
 	t.Helper()
 	dbid, _ := core.NewSQLiteDatabaseId()
 	tenantKey, _ := core.NewTenantKey()
@@ -195,7 +195,7 @@ func provisionSQLiteFileAtShard(t *testing.T, root string, shard uint32) (core.D
 	return dbid, shard
 }
 
-func provisionSQLiteFile(t *testing.T, root string) (core.DatabaseId, uint32) {
+func provisionSQLiteFile(t testing.TB, root string) (core.DatabaseId, uint32) {
 	t.Helper()
 	return provisionSQLiteFileAtShard(t, root, 7)
 }

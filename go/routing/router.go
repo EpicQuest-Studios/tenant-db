@@ -255,15 +255,11 @@ func (r *Router) ValidateForwarded(tenantContext core.TenantContext, requestMeta
 	if !requestMeta.Forwarded || requestMeta.ForwardingProof == "" {
 		return false
 	}
-	if r.validateForwardedExact(tenantContext, requestMeta) {
-		return true
-	}
-	// MarkForwarded is the backward-compatible core.Router method and has no
-	// tenant parameter; it necessarily mints a tenant-unbound proof. Accept that
-	// legacy proof shape while still preferring/accepting the tenant-bound proof
-	// produced by MarkForwardedForTenant. Application authentication remains a
-	// separate required hook and is what authorizes the tenant identity.
-	return r.validateForwardedExact(core.TenantContext{}, requestMeta)
+	// Tenant-unbound legacy proofs are deliberately not accepted here: accepting
+	// them would let a proof minted for one tenant be transplanted onto another
+	// TenantContext without invalidating the HMAC. Composition roots that need
+	// forwarding must mint proofs with MarkForwardedForTenant.
+	return r.validateForwardedExact(tenantContext, requestMeta)
 }
 
 // InProcessForwardingAdapter is the narrow optional reference adapter for
@@ -276,11 +272,12 @@ type forwardingProofValidator interface {
 }
 
 type InProcessForwardingAdapter struct {
-	mu              sync.RWMutex
-	handlers        map[string]InProcessHandler
-	authenticate    InProcessForwardingAuthenticator
-	proofValidator  forwardingProofValidator
-	consumedMarkers map[string]struct{}
+	mu                 sync.RWMutex
+	handlers           map[string]InProcessHandler
+	authenticate       InProcessForwardingAuthenticator
+	proofValidator     forwardingProofValidator
+	consumedMarkers    map[string]struct{}
+	maxConsumedMarkers int
 }
 
 type InProcessHandler func(context.Context, *core.ForwardingRequest) (*core.ForwardingResponse, error)
@@ -292,6 +289,10 @@ type InProcessForwardingAuthenticator func(context.Context, *core.ForwardingRequ
 
 type InProcessForwardingAdapterOptions struct {
 	Authenticate InProcessForwardingAuthenticator
+	// MaxConsumedMarkers bounds replay-cache memory. When the bound is reached
+	// the adapter fails closed with RESOURCE_EXHAUSTED rather than silently
+	// evicting a marker and reopening a replay window. Zero uses the default.
+	MaxConsumedMarkers int
 	// Router is the same trust-domain router whose MarkForwarded proof minted
 	// the request metadata. ForwardOnce invokes Router.ValidateForwarded itself;
 	// the application authentication hook is additional and can never substitute
@@ -303,10 +304,15 @@ type InProcessForwardingAdapterOptions struct {
 	ForwardingSecret []byte
 }
 
+const defaultMaxConsumedForwardingMarkers = 65536
+
 func NewInProcessForwardingAdapter(options ...InProcessForwardingAdapterOptions) *InProcessForwardingAdapter {
-	adapter := &InProcessForwardingAdapter{handlers: make(map[string]InProcessHandler), consumedMarkers: make(map[string]struct{})}
+	adapter := &InProcessForwardingAdapter{handlers: make(map[string]InProcessHandler), consumedMarkers: make(map[string]struct{}), maxConsumedMarkers: defaultMaxConsumedForwardingMarkers}
 	if len(options) > 0 {
 		adapter.authenticate = options[0].Authenticate
+		if options[0].MaxConsumedMarkers > 0 {
+			adapter.maxConsumedMarkers = options[0].MaxConsumedMarkers
+		}
 		switch {
 		case options[0].Router != nil:
 			adapter.proofValidator = options[0].Router
@@ -348,11 +354,18 @@ func (a *InProcessForwardingAdapter) ForwardOnce(ctx context.Context, request co
 	if !request.Metadata.Forwarded || a.proofValidator == nil || !a.proofValidator.ValidateForwarded(request.TenantContext, request.Metadata) {
 		return nil, core.NewError(core.ErrorCodeTenantUnauthorized, "routing.forwardOnce", "forwarding marker is missing or fails tamper-evident authentication proof validation", false)
 	}
-	markerKey := request.TargetEndpoint + "\x00" + request.Metadata.ForwardingProof
+	// Consumption is trust-domain-wide rather than endpoint-scoped. Endpoint
+	// scoping would let the same signed marker be replayed once against every
+	// registered endpoint, violating the whole-request at-most-once contract.
+	markerKey := request.Metadata.ForwardingProof
 	a.mu.Lock()
 	if _, replay := a.consumedMarkers[markerKey]; replay {
 		a.mu.Unlock()
 		return nil, core.NewError(core.ErrorCodeOwnerMoved, "routing.forwardOnce", "forwarding marker has already been consumed", false)
+	}
+	if len(a.consumedMarkers) >= a.maxConsumedMarkers {
+		a.mu.Unlock()
+		return nil, core.NewError(core.ErrorCodeResourceExhausted, "routing.forwardOnce", "forwarding replay cache capacity is exhausted; failing closed", true)
 	}
 	// Consumption is deliberately before application authentication and handler
 	// execution: forwarding is at-most-once, not at-most-once-success.

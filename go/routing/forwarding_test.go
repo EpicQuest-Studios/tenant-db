@@ -58,7 +58,7 @@ func TestInProcessForwardingAdapterStreamsOnce(t *testing.T) {
 	}
 }
 
-func TestInProcessForwardingAdapterAcceptsLegacyUnboundRouterMarker(t *testing.T) {
+func TestInProcessForwardingAdapterRejectsLegacyUnboundRouterMarker(t *testing.T) {
 	adapter := NewInProcessForwardingAdapter(InProcessForwardingAdapterOptions{
 		ForwardingSecret: forwardingTestSecret,
 		Authenticate:     func(context.Context, *core.ForwardingRequest) error { return nil },
@@ -73,11 +73,11 @@ func TestInProcessForwardingAdapterAcceptsLegacyUnboundRouterMarker(t *testing.T
 	proofRouter := &Router{secret: forwardingTestSecret}
 	request := validForwardingRequest("local", "request-legacy-unbound")
 	request.Metadata = proofRouter.MarkForwarded(core.RequestMeta{RequestId: "request-legacy-unbound", Method: "query", Channel: "test"})
-	if _, err := adapter.ForwardOnce(t.Context(), request); err != nil {
-		t.Fatal(err)
+	if _, err := adapter.ForwardOnce(t.Context(), request); !core.IsCode(err, core.ErrorCodeTenantUnauthorized) {
+		t.Fatalf("legacy tenant-unbound marker err=%v", err)
 	}
-	if calls != 1 {
-		t.Fatalf("legacy marker calls=%d", calls)
+	if calls != 0 {
+		t.Fatalf("legacy tenant-unbound marker reached handler calls=%d", calls)
 	}
 }
 
