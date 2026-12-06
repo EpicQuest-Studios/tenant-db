@@ -893,13 +893,17 @@ func (m *Manager) MarkDeleting(databaseID core.DatabaseId) {
 }
 
 // MarkFenced transitions an open handle before drain/close after ownership fencing.
-func (m *Manager) MarkFenced(databaseID core.DatabaseId) {
+// The return value is false when no active owner generation exists; absence is
+// not cross-process quiescence evidence.
+func (m *Manager) MarkFenced(databaseID core.DatabaseId) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if entry := m.entries[databaseID]; entry != nil && entry.state == HandleActive {
 		entry.state = HandleFenced
 		entry.signalLocked()
+		return true
 	}
+	return false
 }
 
 // UnmarkFenced releases the local acquisition fence after the control plane has

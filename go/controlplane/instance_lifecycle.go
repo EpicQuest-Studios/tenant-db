@@ -35,37 +35,60 @@ func BeginInstanceDrain(ctx context.Context, store core.OwnershipStore, instance
 	return ScanInstanceRecovery(ctx, store, instanceID)
 }
 
+func collectRegistryPages[T any](fetch func(core.PageRequest) (*core.Page[T], error)) ([]T, error) {
+	out := make([]T, 0)
+	cursor := ""
+	for {
+		limit := 500
+		page, err := fetch(core.PageRequest{Limit: &limit, Cursor: cursor})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, page.Items...)
+		if page.NextCursor == "" {
+			return out, nil
+		}
+		cursor = page.NextCursor
+	}
+}
+
 // ScanInstanceRecovery is the idempotent restart/crash scanner. It returns
 // obligations rather than silently unfreezing sources or activating targets;
 // resolution requires terminal commit/abort evidence or operator attestation.
 func ScanInstanceRecovery(ctx context.Context, store core.OwnershipStore, instanceID core.InstanceId) (*InstanceDrainReport, error) {
-	limit := core.MaxPageLimit
-	pageReq := core.PageRequest{Limit: &limit}
-	placements, err := store.ListPlacements(ctx, core.PlacementFilter{OwnerInstanceId: &instanceID}, pageReq)
+	placements, err := collectRegistryPages(func(page core.PageRequest) (*core.Page[core.PlacementRecord], error) {
+		return store.ListPlacements(ctx, core.PlacementFilter{OwnerInstanceId: &instanceID}, page)
+	})
 	if err != nil {
 		return nil, err
 	}
-	movements, err := store.ListMovements(ctx, core.MovementFilter{}, pageReq)
+	movements, err := collectRegistryPages(func(page core.PageRequest) (*core.Page[core.MovementRecord], error) {
+		return store.ListMovements(ctx, core.MovementFilter{}, page)
+	})
 	if err != nil {
 		return nil, err
 	}
-	assignments, err := store.ListShardAssignments(ctx, core.ShardAssignmentFilter{Owner: &instanceID}, pageReq)
+	assignments, err := collectRegistryPages(func(page core.PageRequest) (*core.Page[core.ShardAssignment], error) {
+		return store.ListShardAssignments(ctx, core.ShardAssignmentFilter{Owner: &instanceID}, page)
+	})
 	if err != nil {
 		return nil, err
 	}
-	batches, err := store.ListShardMovementBatches(ctx, core.ShardMovementBatchFilter{}, pageReq)
+	batches, err := collectRegistryPages(func(page core.PageRequest) (*core.Page[core.ShardMovementBatch], error) {
+		return store.ListShardMovementBatches(ctx, core.ShardMovementBatchFilter{}, page)
+	})
 	if err != nil {
 		return nil, err
 	}
 	report := &InstanceDrainReport{Instance: core.InstanceRecord{InstanceId: instanceID}}
-	for _, movement := range movements.Items {
+	for _, movement := range movements {
 		if movement.SourceInstanceId == instanceID && movement.State != core.MovementCompleted && movement.State != core.MovementAborted && movement.State != core.MovementFailed {
 			report.IncompleteMovements = append(report.IncompleteMovements, movement)
 		}
 	}
-	report.OwnedPlacements = placements.Items
-	report.OwnedShardAssignments = assignments.Items
-	for _, batch := range batches.Items {
+	report.OwnedPlacements = placements
+	report.OwnedShardAssignments = assignments
+	for _, batch := range batches {
 		if batch.SourceInstanceId == instanceID && batch.State != core.ShardMovementBatchCommitted && batch.State != core.ShardMovementBatchAborted && batch.State != core.ShardMovementBatchFailed {
 			report.UncommittedBatches = append(report.UncommittedBatches, batch)
 		}
