@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -209,7 +210,7 @@ func (r *Router) ValidateOwner(ctx context.Context, tenantContext core.TenantCon
 	return nil
 }
 
-func (r *Router) marker(tenantContext core.TenantContext, meta core.RequestMeta) string {
+func (r *Router) legacyMarker(tenantContext core.TenantContext, meta core.RequestMeta) string {
 	h := hmac.New(sha256.New, r.secret)
 	_, _ = h.Write([]byte("tenant-db-forward-v1\x00"))
 	_, _ = h.Write([]byte(tenantContext.TenantKey))
@@ -222,14 +223,28 @@ func (r *Router) marker(tenantContext core.TenantContext, meta core.RequestMeta)
 	return base64.RawURLEncoding.EncodeToString(h.Sum(nil))
 }
 
-// MarkForwarded returns a copy carrying the explicit at-most-once forwarding
-// marker. The proof is tamper-evident within the composed trust domain; it is
-// not a substitute for application authentication of internal traffic.
-func (r *Router) MarkForwarded(requestMeta core.RequestMeta) core.RequestMeta {
-	return r.MarkForwardedForTenant(core.TenantContext{}, requestMeta)
+// endpointBoundMarker is length-prefixed rather than NUL-delimited so opaque
+// endpoint/request strings cannot create cross-field concatenation collisions.
+// The endpoint is part of the cryptographic proof scope: a proof minted for one
+// endpoint is invalid when first presented to any other endpoint.
+func (r *Router) endpointBoundMarker(tenantContext core.TenantContext, targetEndpoint string, meta core.RequestMeta) string {
+	h := hmac.New(sha256.New, r.secret)
+	writeField := func(value string) {
+		var length [8]byte
+		binary.BigEndian.PutUint64(length[:], uint64(len(value)))
+		_, _ = h.Write(length[:])
+		_, _ = h.Write([]byte(value))
+	}
+	_, _ = h.Write([]byte("tenant-db-forward-v2\x00"))
+	writeField(string(tenantContext.TenantKey))
+	writeField(targetEndpoint)
+	writeField(meta.RequestId)
+	writeField(meta.Method)
+	writeField(meta.Channel)
+	return base64.RawURLEncoding.EncodeToString(h.Sum(nil))
 }
 
-func (r *Router) MarkForwardedForTenant(tenantContext core.TenantContext, requestMeta core.RequestMeta) core.RequestMeta {
+func markForwardedWithProof(requestMeta core.RequestMeta, proof string) core.RequestMeta {
 	out := requestMeta
 	if out.Metadata != nil {
 		out.Metadata = core.JSONObject{}
@@ -239,27 +254,81 @@ func (r *Router) MarkForwardedForTenant(tenantContext core.TenantContext, reques
 	}
 	if !out.Forwarded {
 		out.Forwarded = true
-		out.ForwardingProof = r.marker(tenantContext, requestMeta)
+		out.ForwardingProof = proof
 	}
 	return out
+}
+
+// MarkForwarded returns a copy carrying the explicit at-most-once forwarding
+// marker. This legacy endpoint-unbound form exists only for the portable Router
+// SPI shape. The reference forwarding adapter rejects it; composition roots
+// must use MarkForwardedForRequest with the resolved target endpoint.
+func (r *Router) MarkForwarded(requestMeta core.RequestMeta) core.RequestMeta {
+	return r.MarkForwardedForTenant(core.TenantContext{}, requestMeta)
+}
+
+// MarkForwardedForTenant is the legacy tenant-bound but endpoint-unbound
+// minting helper. The reference forwarding adapter rejects these proofs because
+// they can otherwise be transplanted across endpoints before first use.
+//
+// Deprecated: use MarkForwardedForRequest.
+func (r *Router) MarkForwardedForTenant(tenantContext core.TenantContext, requestMeta core.RequestMeta) core.RequestMeta {
+	proof := ""
+	if !requestMeta.Forwarded {
+		proof = r.legacyMarker(tenantContext, requestMeta)
+	}
+	return markForwardedWithProof(requestMeta, proof)
+}
+
+// MarkForwardedForRequest returns a copy carrying an at-most-once forwarding
+// proof bound to the authenticated tenant identity, target endpoint, request
+// id, method, and channel. The proof is tamper-evident within the composed
+// trust domain; it is not a substitute for application authentication of
+// internal traffic.
+func (r *Router) MarkForwardedForRequest(tenantContext core.TenantContext, targetEndpoint string, requestMeta core.RequestMeta) core.RequestMeta {
+	proof := ""
+	if !requestMeta.Forwarded {
+		proof = r.endpointBoundMarker(tenantContext, targetEndpoint, requestMeta)
+	}
+	return markForwardedWithProof(requestMeta, proof)
 }
 
 func (r *Router) validateForwardedExact(tenantContext core.TenantContext, requestMeta core.RequestMeta) bool {
 	unmarked := requestMeta
 	unmarked.Forwarded = false
 	unmarked.ForwardingProof = ""
-	return hmac.Equal([]byte(requestMeta.ForwardingProof), []byte(r.marker(tenantContext, unmarked)))
+	return hmac.Equal([]byte(requestMeta.ForwardingProof), []byte(r.legacyMarker(tenantContext, unmarked)))
 }
 
+func (r *Router) validateForwardedForRequestExact(tenantContext core.TenantContext, targetEndpoint string, requestMeta core.RequestMeta) bool {
+	unmarked := requestMeta
+	unmarked.Forwarded = false
+	unmarked.ForwardingProof = ""
+	return hmac.Equal([]byte(requestMeta.ForwardingProof), []byte(r.endpointBoundMarker(tenantContext, targetEndpoint, unmarked)))
+}
+
+// ValidateForwarded validates only the legacy endpoint-unbound proof form. It
+// must not be used as a forwarding enforcement boundary.
+//
+// Deprecated: use ValidateForwardedForRequest.
 func (r *Router) ValidateForwarded(tenantContext core.TenantContext, requestMeta core.RequestMeta) bool {
 	if !requestMeta.Forwarded || requestMeta.ForwardingProof == "" {
 		return false
 	}
 	// Tenant-unbound legacy proofs are deliberately not accepted here: accepting
 	// them would let a proof minted for one tenant be transplanted onto another
-	// TenantContext without invalidating the HMAC. Composition roots that need
-	// forwarding must mint proofs with MarkForwardedForTenant.
+	// TenantContext without invalidating the HMAC.
 	return r.validateForwardedExact(tenantContext, requestMeta)
+}
+
+// ValidateForwardedForRequest verifies the endpoint-bound proof exactly at the
+// receiving endpoint. Verification is deliberately independent of replay-cache
+// state so a transplant fails authentication before the marker can be consumed.
+func (r *Router) ValidateForwardedForRequest(tenantContext core.TenantContext, targetEndpoint string, requestMeta core.RequestMeta) bool {
+	if targetEndpoint == "" || !requestMeta.Forwarded || requestMeta.ForwardingProof == "" {
+		return false
+	}
+	return r.validateForwardedForRequestExact(tenantContext, targetEndpoint, requestMeta)
 }
 
 // InProcessForwardingAdapter is the narrow optional reference adapter for
@@ -268,7 +337,7 @@ func (r *Router) ValidateForwarded(tenantContext core.TenantContext, requestMeta
 // the explicit at-most-once forwarding marker, and authenticates internal
 // traffic before invoking the endpoint handler exactly once.
 type forwardingProofValidator interface {
-	ValidateForwarded(core.TenantContext, core.RequestMeta) bool
+	ValidateForwardedForRequest(core.TenantContext, string, core.RequestMeta) bool
 }
 
 type InProcessForwardingAdapter struct {
@@ -293,8 +362,9 @@ type InProcessForwardingAdapterOptions struct {
 	// the adapter fails closed with RESOURCE_EXHAUSTED rather than silently
 	// evicting a marker and reopening a replay window. Zero uses the default.
 	MaxConsumedMarkers int
-	// Router is the same trust-domain router whose MarkForwarded proof minted
-	// the request metadata. ForwardOnce invokes Router.ValidateForwarded itself;
+	// Router is the same trust-domain router whose MarkForwardedForRequest
+	// proof minted the request metadata. ForwardOnce invokes
+	// Router.ValidateForwardedForRequest itself;
 	// the application authentication hook is additional and can never substitute
 	// for forwarding-marker validation.
 	Router *Router
@@ -317,8 +387,8 @@ func NewInProcessForwardingAdapter(options ...InProcessForwardingAdapterOptions)
 		case options[0].Router != nil:
 			adapter.proofValidator = options[0].Router
 		case len(options[0].ForwardingSecret) >= 16:
-			// ValidateForwarded does not use placement resolution, so a secret-only
-			// Router value is sufficient for this adapter's authentication boundary.
+			// ValidateForwardedForRequest does not use placement resolution, so a
+			// secret-only Router value is sufficient for this adapter's authentication boundary.
 			adapter.proofValidator = &Router{secret: append([]byte(nil), options[0].ForwardingSecret...)}
 		}
 	}
@@ -351,7 +421,7 @@ func (a *InProcessForwardingAdapter) ForwardOnce(ctx context.Context, request co
 	if !request.MarkedForwarded && !request.Metadata.Forwarded {
 		return nil, core.NewError(core.ErrorCodeOwnerMoved, "routing.forwardOnce", "forwarding request lacks the explicit at-most-once forwarding marker", false)
 	}
-	if !request.Metadata.Forwarded || a.proofValidator == nil || !a.proofValidator.ValidateForwarded(request.TenantContext, request.Metadata) {
+	if !request.Metadata.Forwarded || a.proofValidator == nil || !a.proofValidator.ValidateForwardedForRequest(request.TenantContext, request.TargetEndpoint, request.Metadata) {
 		return nil, core.NewError(core.ErrorCodeTenantUnauthorized, "routing.forwardOnce", "forwarding marker is missing or fails tamper-evident authentication proof validation", false)
 	}
 	// Consumption is trust-domain-wide rather than endpoint-scoped. Endpoint

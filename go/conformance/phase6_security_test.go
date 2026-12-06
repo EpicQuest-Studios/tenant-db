@@ -205,20 +205,30 @@ func TestPhase6ForwardingHMACReplayAndInternalAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 	mint := func(id string) core.ForwardingRequest {
-		return core.ForwardingRequest{TargetEndpoint: "a", TenantContext: tenant, MarkedForwarded: true, Metadata: router.MarkForwardedForTenant(tenant, core.RequestMeta{RequestId: id, Method: "query", Channel: "security"})}
+		return core.ForwardingRequest{TargetEndpoint: "a", TenantContext: tenant, MarkedForwarded: true, Metadata: router.MarkForwardedForRequest(tenant, "a", core.RequestMeta{RequestId: id, Method: "query", Channel: "security"})}
 	}
 	ctx := context.Background()
 	first := mint("forward-once")
+	firstUseTransplant := first
+	firstUseTransplant.TargetEndpoint = "b"
+	if _, err := adapter.ForwardOnce(ctx, firstUseTransplant); !core.IsCode(err, core.ErrorCodeTenantUnauthorized) {
+		t.Fatalf("unused endpoint-transplanted proof did not fail authentication first: %v", err)
+	}
+	if authCalls != 0 || handlerCalls != 0 {
+		t.Fatalf("first-use endpoint transplant reached auth/handler auth=%d handler=%d", authCalls, handlerCalls)
+	}
+	// A failed transplant must not consume replay evidence: the same unused proof
+	// remains valid exactly once at the endpoint cryptographically bound in its HMAC.
 	if _, err := adapter.ForwardOnce(ctx, first); err != nil {
-		t.Fatal(err)
+		t.Fatalf("endpoint-bound proof was consumed by failed transplant: %v", err)
 	}
 	if _, err := adapter.ForwardOnce(ctx, first); !core.IsCode(err, core.ErrorCodeOwnerMoved) {
 		t.Fatalf("exact forwarding replay accepted: %v", err)
 	}
 	crossEndpoint := first
 	crossEndpoint.TargetEndpoint = "b"
-	if _, err := adapter.ForwardOnce(ctx, crossEndpoint); !core.IsCode(err, core.ErrorCodeOwnerMoved) {
-		t.Fatalf("cross-endpoint forwarding replay accepted: %v", err)
+	if _, err := adapter.ForwardOnce(ctx, crossEndpoint); !core.IsCode(err, core.ErrorCodeTenantUnauthorized) {
+		t.Fatalf("cross-endpoint forwarding transplant did not fail proof validation before replay handling: %v", err)
 	}
 	tamperedTenant := mint("forward-tampered")
 	otherKey, err := core.NewTenantKey()
