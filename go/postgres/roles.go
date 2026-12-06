@@ -24,7 +24,7 @@ func RoleMigrationStatements() []string {
 		{"tenantdb_control", "LOGIN", "BYPASSRLS"},
 		{"tenantdb_auditor", "LOGIN", "NOBYPASSRLS"},
 	}
-	statements := make([]string, 0, len(roles)*2+8)
+	statements := make([]string, 0, len(roles)*2+11)
 	for _, role := range roles {
 		statements = append(statements,
 			fmt.Sprintf("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '%s') THEN EXECUTE 'CREATE ROLE %s %s'; END IF; END $$", role.name, role.name, role.login),
@@ -33,13 +33,16 @@ func RoleMigrationStatements() []string {
 	}
 	statements = append(statements,
 		"GRANT tenantdb_owner TO tenantdb_migrator",
-		"GRANT CREATE, USAGE ON SCHEMA public TO tenantdb_owner",
-		"GRANT USAGE ON SCHEMA public TO tenantdb_runtime, tenantdb_control",
 		"GRANT pg_signal_backend TO tenantdb_control",
-		"REVOKE tenantdb_control FROM tenantdb_runtime",
+		"GRANT pg_read_all_stats TO tenantdb_admin",
 		"REVOKE tenantdb_owner FROM tenantdb_runtime",
 		"REVOKE tenantdb_migrator FROM tenantdb_runtime",
+		"REVOKE tenantdb_control FROM tenantdb_runtime",
 		"REVOKE tenantdb_admin FROM tenantdb_runtime",
+		"REVOKE tenantdb_runtime FROM tenantdb_control",
+		"REVOKE tenantdb_runtime FROM tenantdb_migrator",
+		"GRANT CREATE, USAGE ON SCHEMA public TO tenantdb_owner",
+		"GRANT USAGE ON SCHEMA public TO tenantdb_runtime, tenantdb_control",
 	)
 	return statements
 }

@@ -13,9 +13,9 @@ import (
 
 // TestObservedConnectionUtilizationGovernanceCatalog pins the complete reviewed
 // security-definer shape of the connection-budget helper. The function is owned
-// by the out-of-band bootstrap role (never by a mutable tenantdb runtime role)
-// because pg_stat_activity fleet visibility is intentionally mediated through
-// this one narrow aggregate projection.
+// by the canonical tenantdb_admin governance role (never by a mutable tenantdb
+// runtime role or an operator-dependent bootstrap user) because pg_stat_activity
+// fleet visibility is intentionally mediated through this one narrow aggregate projection.
 func TestObservedConnectionUtilizationGovernanceCatalog(t *testing.T) {
 	base := testPGURL(t)
 	bootstrapPostgresTestCluster(t)
@@ -36,6 +36,18 @@ func TestObservedConnectionUtilizationGovernanceCatalog(t *testing.T) {
 			t.Fatalf("test bootstrap role must be an out-of-band operator, got mutable reviewed role %q", mutable)
 		}
 	}
+	var adminReadAllStats bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1 FROM pg_auth_members membership
+		JOIN pg_roles member ON member.oid=membership.member
+		JOIN pg_roles parent ON parent.oid=membership.roleid
+		WHERE member.rolname='tenantdb_admin' AND parent.rolname='pg_read_all_stats'
+	)`).Scan(&adminReadAllStats); err != nil {
+		t.Fatal(err)
+	}
+	if !adminReadAllStats {
+		t.Fatal("tenantdb_admin lacks exact pg_read_all_stats role grant required by the canonical security-definer owner")
+	}
 
 	var owner, language, volatility, identityArgs string
 	var securityDefiner bool
@@ -45,8 +57,8 @@ func TestObservedConnectionUtilizationGovernanceCatalog(t *testing.T) {
 		WHERE n.nspname='tenantdb_control' AND p.proname='observed_connection_utilization'`).Scan(&owner, &securityDefiner, &config, &language, &volatility, &identityArgs); err != nil {
 		t.Fatalf("read observed_connection_utilization catalog row: %v", err)
 	}
-	if owner != bootstrapOwner {
-		t.Fatalf("observed_connection_utilization owner=%q, want out-of-band bootstrap owner %q", owner, bootstrapOwner)
+	if owner != "tenantdb_admin" {
+		t.Fatalf("observed_connection_utilization owner=%q, want canonical tenantdb_admin", owner)
 	}
 	if !securityDefiner {
 		t.Fatal("observed_connection_utilization is not SECURITY DEFINER")
@@ -94,7 +106,7 @@ func TestObservedConnectionUtilizationGovernanceCatalog(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	expectedGrantees := []string{bootstrapOwner, "tenantdb_runtime", "tenantdb_control", "tenantdb_migrator"}
+	expectedGrantees := []string{"tenantdb_admin", "tenantdb_runtime", "tenantdb_control", "tenantdb_migrator"}
 	if len(actualGrants) != len(expectedGrantees) {
 		t.Fatalf("observed_connection_utilization ACL entries=%v, want exactly %d entries", actualGrants, len(expectedGrantees))
 	}
@@ -130,7 +142,7 @@ func TestObservedConnectionUtilizationGovernanceCatalog(t *testing.T) {
 	if err := securityDefinerRows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	expectedSecurityDefiner := "tenantdb_control.observed_connection_utilization() owner=" + bootstrapOwner
+	expectedSecurityDefiner := "tenantdb_control.observed_connection_utilization() owner=tenantdb_admin"
 	if len(securityDefiners) != 1 || securityDefiners[0] != expectedSecurityDefiner {
 		sort.Strings(securityDefiners)
 		t.Fatalf("unexpected SECURITY DEFINER allowlist drift: got %v, want only [%s]", securityDefiners, expectedSecurityDefiner)

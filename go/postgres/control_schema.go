@@ -42,7 +42,7 @@ var controlConnectionUtilizationDDL = []string{
 			WHERE backend_type = 'client backend'
 			GROUP BY 1,2,3
 		$$`,
-	`ALTER FUNCTION tenantdb_control.observed_connection_utilization() OWNER TO CURRENT_USER`,
+	`ALTER FUNCTION tenantdb_control.observed_connection_utilization() OWNER TO tenantdb_admin`,
 	`REVOKE ALL ON FUNCTION tenantdb_control.observed_connection_utilization() FROM PUBLIC`,
 	`GRANT EXECUTE ON FUNCTION tenantdb_control.observed_connection_utilization() TO tenantdb_runtime, tenantdb_control, tenantdb_migrator`,
 }
