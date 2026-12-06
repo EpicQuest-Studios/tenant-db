@@ -3,7 +3,6 @@ package routing
 import (
 	"context"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
@@ -50,11 +49,8 @@ func NewRouter(cfg RouterConfig) (*Router, error) {
 		return nil, core.NewError(core.ErrorCodeOwnerNotFound, "routing.new", "placement resolver and local instance are required", false)
 	}
 	secret := cfg.ForwardingSecret
-	if len(secret) == 0 {
-		secret = make([]byte, 32)
-		if _, err := rand.Read(secret); err != nil {
-			return nil, err
-		}
+	if len(secret) < 16 {
+		return nil, core.NewError(core.ErrorCodeTenantUnauthorized, "routing.new", "an explicit forwarding secret of at least 16 bytes is required for internal forwarding authentication", false)
 	}
 	return &Router{cfg: cfg, secret: append([]byte(nil), secret...)}, nil
 }
@@ -260,17 +256,32 @@ func (r *Router) ValidateForwarded(tenantContext core.TenantContext, requestMeta
 
 // InProcessForwardingAdapter is the narrow optional reference adapter for
 // composition roots that already route requests inside one process. It streams
-// the body (it never buffers or retries), propagates cancellation, and invokes
-// the endpoint handler exactly once.
+// the body (it never buffers or retries), propagates cancellation, enforces
+// the explicit at-most-once forwarding marker, and authenticates internal
+// traffic before invoking the endpoint handler exactly once.
 type InProcessForwardingAdapter struct {
-	mu       sync.RWMutex
-	handlers map[string]InProcessHandler
+	mu           sync.RWMutex
+	handlers     map[string]InProcessHandler
+	authenticate InProcessForwardingAuthenticator
 }
 
 type InProcessHandler func(context.Context, *core.ForwardingRequest) (*core.ForwardingResponse, error)
 
-func NewInProcessForwardingAdapter() *InProcessForwardingAdapter {
-	return &InProcessForwardingAdapter{handlers: make(map[string]InProcessHandler)}
+// InProcessForwardingAuthenticator is the deployment/application internal
+// authentication hook. It must validate the same authenticated tenant identity
+// and tamper-evident forwarding metadata used by the router.
+type InProcessForwardingAuthenticator func(context.Context, *core.ForwardingRequest) error
+
+type InProcessForwardingAdapterOptions struct {
+	Authenticate InProcessForwardingAuthenticator
+}
+
+func NewInProcessForwardingAdapter(options ...InProcessForwardingAdapterOptions) *InProcessForwardingAdapter {
+	adapter := &InProcessForwardingAdapter{handlers: make(map[string]InProcessHandler)}
+	if len(options) > 0 {
+		adapter.authenticate = options[0].Authenticate
+	}
+	return adapter
 }
 
 func (a *InProcessForwardingAdapter) RegisterEndpoint(endpoint string, handler InProcessHandler) error {
@@ -295,6 +306,15 @@ func (a *InProcessForwardingAdapter) ForwardOnce(ctx context.Context, request co
 	a.mu.RUnlock()
 	if handler == nil {
 		return nil, core.NewError(core.ErrorCodeOwnerNotFound, "routing.forwardOnce", "forwarding target endpoint is not registered", false)
+	}
+	if !request.MarkedForwarded && !request.Metadata.Forwarded {
+		return nil, core.NewError(core.ErrorCodeOwnerMoved, "routing.forwardOnce", "forwarding request lacks the explicit at-most-once forwarding marker", false)
+	}
+	if a.authenticate == nil {
+		return nil, core.NewError(core.ErrorCodeTenantUnauthorized, "routing.forwardOnce", "internal forwarding authentication hook is required", false)
+	}
+	if err := a.authenticate(ctx, &request); err != nil {
+		return nil, err
 	}
 	// Deadline/cancellation propagation belongs to the caller context. Body is
 	// passed through as a stream; no retry wrapper exists here by design.

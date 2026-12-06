@@ -810,6 +810,44 @@ type CloseReport struct {
 
 // DatabaseLifecyclePort is implemented by engine packages and injected into
 // ownership/controlplane composition; ownership never imports sqlite.
+// OnlineBackupRequest is the portable owner-scoped SQLite backup request.
+// Paths are operation-controlled staging/serving locations supplied by the
+// composition root; portable callers never import a database driver.
+type OnlineBackupRequest struct {
+	DatabaseId       DatabaseId  `json:"databaseId"`
+	ShardId          uint32      `json:"shardId"`
+	SourcePath       string      `json:"sourcePath"`
+	StagingPath      string      `json:"stagingPath"`
+	MovementId       *MovementId `json:"movementId,omitempty"`
+	WriteFenceId     *FenceId    `json:"writeFenceId,omitempty"`
+	PostFreeze       bool        `json:"postFreeze"`
+	IntegrityLevel   string      `json:"integrityLevel,omitempty"`
+	ExpectedIdentity JSONObject  `json:"expectedIdentity,omitempty"`
+}
+
+// OnlineBackupReport is privacy-minimized backup/schema evidence for artifact
+// production. Method identifies the consistency mechanism but never makes the
+// artifact authoritative by itself.
+type OnlineBackupReport struct {
+	OutputPath              string             `json:"outputPath"`
+	Method                  string             `json:"method"`
+	ByteLength              int64              `json:"byteLength"`
+	Sha256                  string             `json:"sha256"`
+	SchemaUnitId            SchemaUnitId       `json:"schemaUnitId,omitempty"`
+	TargetSchemaVersion     *int64             `json:"targetSchemaVersion,omitempty"`
+	AppliedSchemaVersion    *int64             `json:"appliedSchemaVersion,omitempty"`
+	SchemaFingerprint       *SchemaFingerprint `json:"schemaFingerprint,omitempty"`
+	SQLiteApplicationId     *int32             `json:"sqliteApplicationId,omitempty"`
+	TenantDbMetadataVersion *int64             `json:"tenantDbMetadataVersion,omitempty"`
+	Validation              JSONObject         `json:"validation,omitempty"`
+}
+
+// OnlineBackupPort is the driver-backed SQLite consistency boundary. Engine
+// packages implement it; controlplane/transfer depend only on this port.
+type OnlineBackupPort interface {
+	BackupToStaging(ctx context.Context, request OnlineBackupRequest) (*OnlineBackupReport, error)
+}
+
 type DatabaseLifecyclePort interface {
 	BeginDrain(ctx context.Context, databaseId DatabaseId, reason string, deadline time.Time) (*DrainToken, error)
 	FreezeWrites(ctx context.Context, databaseId DatabaseId, movementId *MovementId) (*WriteFence, error)

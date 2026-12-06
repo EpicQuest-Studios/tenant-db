@@ -532,20 +532,16 @@ func listRecords[T any](ctx context.Context, db *sql.DB, table string, keep func
 	if err := scanRecord(rows, &all); err != nil {
 		return nil, err
 	}
-	items := make([]T, 0, len(all))
-	var lastKey func(*T) string
-	_ = lastKey
+	matches := make([]T, 0, len(all))
 	for i := range all {
 		if keep == nil || keep(&all[i]) {
-			items = append(items, all[i])
-		}
-		if len(items) > *page.Limit {
-			break
+			matches = append(matches, all[i])
 		}
 	}
+	items := matches
 	next := ""
-	if len(items) > *page.Limit {
-		items = items[:*page.Limit]
+	if len(matches) > *page.Limit {
+		items = matches[:*page.Limit]
 		// Cursor construction is table-specific through recordKeyOf reflection.
 		next = base64.RawURLEncoding.EncodeToString([]byte(recordKeyOf(table, &items[len(items)-1])))
 	}

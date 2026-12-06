@@ -42,6 +42,16 @@ func createPlacement(t *testing.T, store *sqlite.EmbeddedStore, databaseID core.
 	return *put
 }
 
+func registerSameStorageInstances(t *testing.T, store *sqlite.EmbeddedStore) {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	for _, id := range []core.InstanceId{"i-source", "i-target"} {
+		if _, err := store.RegisterInstance(context.Background(), core.InstanceRecord{InstanceId: id, IncarnationId: core.IncarnationId("inc-" + string(id)), State: core.InstanceActive, StorageAffinity: "file:///same", StartedAt: now, RecordVersion: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestMovementCommitRejectsPrefetchArtifact(t *testing.T) {
 	ctx := context.Background()
 	store := testStore(t)
@@ -123,7 +133,7 @@ func TestConcurrentMovementCommitHasSingleWinner(t *testing.T) {
 	}
 	finalID := core.ArtifactId(newUUID(t))
 	sha := fmt.Sprintf("%064x", 2)
-	if _, err := store.PutArtifactRecord(ctx, core.ArtifactRecord{ArtifactId: finalID, DatabaseId: &dbid, Purpose: core.ArtifactPurposeMovementFinal, State: core.ArtifactStateAvailable, Locator: core.ArtifactLocator{}, ManifestSha256: sha, RetentionClass: "movement", CreatedAt: time.Now().UTC().Truncate(time.Millisecond), RecordVersion: 1}); err != nil {
+	if _, err := store.PutArtifactRecord(ctx, core.ArtifactRecord{ArtifactId: finalID, DatabaseId: &dbid, Purpose: core.ArtifactPurposeMovementFinal, Coverage: core.ArtifactCoverageCompletePostFreeze, State: core.ArtifactStateAvailable, Locator: core.ArtifactLocator{}, ManifestSha256: sha, RetentionClass: "movement", CreatedAt: time.Now().UTC().Truncate(time.Millisecond), RecordVersion: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if movement, err = store.TransitionMovement(ctx, movement.MovementId, movement.RecordVersion, core.MovementQuiescing, core.MovementFinalCopying, nil); err != nil {
@@ -217,7 +227,7 @@ func TestPlacementRoutingFencingAndInvalidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	router, err := routing.NewRouter(routing.RouterConfig{Resolver: resolver, LocalInstance: "i-local"})
+	router, err := routing.NewRouter(routing.RouterConfig{Resolver: resolver, LocalInstance: "i-local", ForwardingSecret: []byte("test-forwarding-secret")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,6 +285,7 @@ func TestSameStorageHandoffRequiresVerifiedClose(t *testing.T) {
 	root := t.TempDir()
 	dbid, shard := provisionSQLiteFile(t, root)
 	createPlacement(t, store, dbid, "i-source")
+	registerSameStorageInstances(t, store)
 	coordinator, err := NewMovementCoordinator(MovementCoordinatorConfig{Registry: store, Lifecycle: fakeLifecycle{closeVerified: false}, SourceStorageRoot: root, TargetStorageRoot: root, SourceInstance: "i-source", TargetInstance: "i-target"})
 	if err != nil {
 		t.Fatal(err)
@@ -293,6 +304,7 @@ func TestSameStorageHandoffRequiresVerifiedClose(t *testing.T) {
 	store2 := testStore(t)
 	dbid2, shard2 := provisionSQLiteFile(t, root)
 	createPlacement(t, store2, dbid2, "i-source")
+	registerSameStorageInstances(t, store2)
 	coordinator2, _ := NewMovementCoordinator(MovementCoordinatorConfig{Registry: store2, Lifecycle: fakeLifecycle{closeVerified: true}, SourceStorageRoot: root, TargetStorageRoot: root, SourceInstance: "i-source", TargetInstance: "i-target"})
 	result, err := coordinator2.MoveDatabase(ctx, dbid2, shard2, core.MovementKindSameStorageHandoff, nil)
 	if err != nil {

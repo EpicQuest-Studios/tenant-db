@@ -352,14 +352,17 @@ func validateMovementCommitEvidence(ctx context.Context, conn *sql.Conn, req cor
 	if artifact.Purpose != core.ArtifactPurposeMovementFinal {
 		return core.NewError(core.ErrorCodeTransferFailed, op, "commit artifact is not a movement-final artifact", false).WithOwnerEpoch(placement.OwnerEpoch).WithRecordVersion(placement.RecordVersion)
 	}
-	if artifact.State != core.ArtifactStateAvailable && artifact.State != core.ArtifactStatePublished {
+	if artifact.State != core.ArtifactStateAvailable {
 		return blocked("final movement artifact is not validated/available")
+	}
+	if artifact.Coverage != core.ArtifactCoverageCompletePostFreeze {
+		return core.NewError(core.ErrorCodeTransferFailed, op, "commit artifact is not complete-post-freeze authoritative coverage", false).WithOwnerEpoch(placement.OwnerEpoch).WithRecordVersion(placement.RecordVersion)
 	}
 	if artifact.DatabaseId == nil || *artifact.DatabaseId != movement.DatabaseId {
 		return blocked("final artifact database lineage does not match movement")
 	}
-	if req.FinalManifestSha256 != nil && artifact.ManifestSha256 != "" && artifact.ManifestSha256 != *req.FinalManifestSha256 {
-		return blocked("final artifact manifest digest does not match catalog evidence")
+	if req.FinalManifestSha256 == nil || artifact.ManifestSha256 == "" || artifact.ManifestSha256 != *req.FinalManifestSha256 {
+		return blocked("final artifact manifest digest is absent or does not match catalog evidence")
 	}
 	return nil
 }
@@ -769,6 +772,60 @@ func (s *EmbeddedStore) StartMovement(ctx context.Context, movement core.Movemen
 	return result, err
 }
 
+// FreezeMovementSchema atomically installs the durable schema/DDL freeze while
+// the movement remains in its pre-quiescence state. Movement prefetch snapshots
+// are allowed only after this barrier exists; write fencing is a separate later
+// barrier installed by FenceMovement.
+func (s *EmbeddedStore) FreezeMovementSchema(ctx context.Context, movementID core.MovementId, expectedMovementVersion int64, schemaFreezeID core.FenceId) (*core.MovementRecord, *core.PlacementRecord, error) {
+	var movementOut *core.MovementRecord
+	var placementOut *core.PlacementRecord
+	op := "sqlite.registry.freezeMovementSchema"
+	err := s.writeTx(ctx, func(conn *sql.Conn) error {
+		movement, err := loadConnRecord[core.MovementRecord](ctx, conn, "movements", string(movementID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return typedNotFound(core.ErrorCodeMovementBlocked, op, "movement record not found")
+		}
+		if err != nil {
+			return err
+		}
+		placement, err := loadConnRecord[core.PlacementRecord](ctx, conn, "placements", string(movement.DatabaseId))
+		if err != nil {
+			return err
+		}
+		if movement.RecordVersion != expectedMovementVersion {
+			return casConflict(op, movement.RecordVersion)
+		}
+		if movement.State != core.MovementPlanned && movement.State != core.MovementInitiated {
+			return core.NewError(core.ErrorCodeMovementBlocked, op, "schema freeze must be installed before prefetch/quiescence", false).WithRecordVersion(movement.RecordVersion)
+		}
+		if placement.ActiveMovementId == nil || *placement.ActiveMovementId != movement.MovementId || placement.WriteFenceId != nil {
+			return core.NewError(core.ErrorCodeMovementBlocked, op, "placement movement lineage does not admit schema freeze", false)
+		}
+		if movement.SchemaFreezeId != nil && *movement.SchemaFreezeId != schemaFreezeID {
+			return core.NewError(core.ErrorCodeMovementBlocked, op, "movement schema freeze lineage conflict", false)
+		}
+		if placement.SchemaFreezeId != nil && *placement.SchemaFreezeId != schemaFreezeID {
+			return core.NewError(core.ErrorCodeMovementBlocked, op, "placement schema freeze lineage conflict", false)
+		}
+		now := nowMS()
+		movement.SchemaFreezeId = &schemaFreezeID
+		movement.UpdatedAt = now
+		movement.RecordVersion++
+		placement.SchemaFreezeId = &schemaFreezeID
+		placement.UpdatedAt = now
+		placement.RecordVersion++
+		if err := putConnRecord(ctx, conn, "movements", string(movement.MovementId), movement); err != nil {
+			return err
+		}
+		if err := putConnRecord(ctx, conn, "placements", string(placement.DatabaseId), placement); err != nil {
+			return err
+		}
+		movementOut, placementOut = movement, placement
+		return nil
+	})
+	return movementOut, placementOut, err
+}
+
 // FenceMovement atomically performs the quiescing barrier: placement write and
 // schema fences, movement fence lineage, and state quiescing are durable or none
 // are. Fence sequence is monotonically derived from placement evidence to avoid
@@ -796,6 +853,12 @@ func (s *EmbeddedStore) FenceMovement(ctx context.Context, movementID core.Movem
 		}
 		if placement.ActiveMovementId == nil || *placement.ActiveMovementId != movement.MovementId || placement.WriteFenceId != nil {
 			return core.NewError(core.ErrorCodeMovementBlocked, "sqlite.registry.fenceMovement", "placement movement lineage does not admit fencing", false)
+		}
+		if movement.SchemaFreezeId != nil && *movement.SchemaFreezeId != schemaFreezeID {
+			return core.NewError(core.ErrorCodeMovementBlocked, "sqlite.registry.fenceMovement", "movement schema freeze lineage does not match write fence request", false)
+		}
+		if placement.SchemaFreezeId != nil && *placement.SchemaFreezeId != schemaFreezeID {
+			return core.NewError(core.ErrorCodeMovementBlocked, "sqlite.registry.fenceMovement", "placement schema freeze lineage does not match write fence request", false)
 		}
 		seq := int64(1)
 		if placement.WriteFenceSequence != nil {

@@ -55,7 +55,11 @@ func (p *ManagerLifecyclePort) FreezeWrites(ctx context.Context, databaseID core
 	// The engine can only revoke local acquisitions. The durable fence identity,
 	// owner epoch, sequence and movement linkage are created by the registry;
 	// this method marks the open generation fenced after that durable step.
-	p.manager.MarkFenced(databaseID)
+	// Absence of the owner handle is not quiescence evidence: a caller cannot
+	// distinguish "no work here" from an unreachable/foreign owner process.
+	if !p.manager.MarkFenced(databaseID) {
+		return nil, core.NewError(core.ErrorCodeOwnerNotFound, "sqlite.lifecycle.freezeWrites", "sqlite owner handle is absent or closed", false)
+	}
 	return &core.WriteFence{DatabaseId: databaseID, MovementId: movementID, Scope: core.WriteFenceScopeApplicationWritesAndTenantDBContent, State: core.WriteFenceActive, CreatedAt: time.Now().UTC()}, nil
 }
 
