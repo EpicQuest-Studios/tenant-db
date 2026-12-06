@@ -63,7 +63,8 @@ export class OwnershipRouter implements Router {
   markForwarded(requestMeta: RequestMeta): RequestMeta {
     if (requestMeta.forwarded === true) return requestMeta;
     const base = { requestId: requestMeta.requestId, channel: requestMeta.channel };
-    const secret = this.options.forwardingSecret ?? "tenant-db-in-process-forwarding";
+    if (this.options.forwardingSecret === undefined) throw new TenantDbError("TENANT_UNAUTHORIZED", { op: "routing.markForwarded", retryable: false, message: "internal forwarding authentication secret is required" });
+    const secret = this.options.forwardingSecret;
     const signature = createHmac("sha256", secret).update(canonicalJson(base as unknown as JsonObject)).digest("hex");
     return { ...requestMeta, forwarded: true, forwardingEvidence: { algorithm: "in-process-hmac-sha256", signature } };
   }
@@ -76,7 +77,8 @@ export class OwnershipRouter implements Router {
 export type InProcessForwardingHandler = (request: ForwardingRequest) => Promise<ForwardingResponse>;
 export interface InProcessForwardingAdapterOptions {
   readonly handlers: Readonly<Record<string, InProcessForwardingHandler>>;
-  readonly authenticate?: (request: ForwardingRequest) => void | Promise<void>;
+  readonly authenticate: (request: ForwardingRequest) => void | Promise<void>;
+  readonly forwardingSecret: Uint8Array | string;
 }
 
 function cancellationPromise(signal: AbortSignal | undefined): Promise<never> | undefined {
@@ -89,6 +91,7 @@ function cancellationPromise(signal: AbortSignal | undefined): Promise<never> | 
 
 /** Narrow in-process reference ForwardingAdapter: streaming, cancellation-propagating, no retries. */
 export class InProcessForwardingAdapter implements ForwardingAdapter {
+  private readonly consumedForwardingMarkers = new Set<string>();
   constructor(private readonly options: InProcessForwardingAdapterOptions) {}
 
   async forwardOnce(request: ForwardingRequest, options?: CallOptions): Promise<ForwardingResponse> {
@@ -98,7 +101,21 @@ export class InProcessForwardingAdapter implements ForwardingAdapter {
     }
     const handler = this.options.handlers[request.targetEndpoint];
     if (handler === undefined) throw new TenantDbError("OWNER_NOT_FOUND", { op, retryable: false, message: "target endpoint is not registered in this in-process composition" });
-    await this.options.authenticate?.(request);
+    const evidence = request.requestMeta.forwardingEvidence as JsonObject | undefined;
+    if (evidence?.algorithm !== "in-process-hmac-sha256" || typeof evidence.signature !== "string") {
+      throw new TenantDbError("TENANT_UNAUTHORIZED", { op, retryable: false, message: "forwarding marker is missing tamper-evident authentication evidence" });
+    }
+    const unsigned = { requestId: request.requestMeta.requestId, channel: request.requestMeta.channel };
+    const expected = createHmac("sha256", this.options.forwardingSecret).update(canonicalJson(unsigned as unknown as JsonObject)).digest("hex");
+    if (evidence.signature !== expected) {
+      throw new TenantDbError("TENANT_UNAUTHORIZED", { op, retryable: false, message: "forwarding marker authentication evidence is invalid" });
+    }
+    const markerKey = `${request.targetEndpoint}:${evidence.signature}`;
+    if (this.consumedForwardingMarkers.has(markerKey)) {
+      throw new TenantDbError("OWNER_MOVED", { op, retryable: false, message: "forwarding marker has already been consumed" });
+    }
+    this.consumedForwardingMarkers.add(markerKey);
+    await this.options.authenticate(request);
     const run = handler(request);
     const cancellation = cancellationPromise(options?.signal);
     return cancellation === undefined ? await run : await Promise.race([run, cancellation]);

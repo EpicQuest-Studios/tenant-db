@@ -7,3 +7,4 @@ export * from "./movement-controller.js";
 export * from "./redistribution.js";
 export * from "./instance-lifecycle.js";
 export * from "./sqlite-movement-data-plane.js";
+export * from "./schema-reconciliation-barrier.js";

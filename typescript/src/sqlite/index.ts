@@ -12,3 +12,4 @@ export * from "./image-validation.js";
 export * from "./lifecycle.js";
 
 export const SQLITE_BACKEND = "sqlite" as const;
+export * from "./movement-backup.js";

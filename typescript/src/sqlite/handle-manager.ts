@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { createUuidV7 } from "../core/ids.js";
 import { type CallOptions, assertOperationCanStart } from "../core/call-options.js";
 import type { JsonObject } from "../core/canonical-json.js";
 import { TenantDbError } from "../core/errors.js";
@@ -63,6 +64,10 @@ function nowIso() { return epochMillisecondsToTimestamp(Date.now()); }
 function leaseError(op: string, state: SqliteHandleState): TenantDbError {
   const code = state === "fenced" || state === "deleting" ? "OWNER_FENCED" : state === "failed" || state === "quarantined" ? "DATABASE_CORRUPT" : "DATABASE_CLOSED";
   return new TenantDbError(code, { op, backend: "sqlite", retryable: state === "closing" || state === "draining", message: `SQLite handle is ${state}` });
+}
+
+function ownerUnreachable(op: string, databaseId: DatabaseId): TenantDbError {
+  return new TenantDbError("OWNER_UNREACHABLE", { op, backend: "sqlite", retryable: true, message: `no live owner handle is reachable for ${databaseId}` });
 }
 
 export class SqliteHandleManager {
@@ -171,9 +176,7 @@ export class SqliteHandleManager {
 
   async fence(databaseId: DatabaseId, reason: string, deadlineMs: number, deleting = false, options?: CallOptions): Promise<CloseReport> {
     const entry = this.entries.get(databaseId);
-    if (entry === undefined) {
-      return syntheticClosedReport(databaseId, 0n, "unknown");
-    }
+    if (entry === undefined) throw ownerUnreachable("sqlite.handle.fence", databaseId);
     entry.state = deleting ? "deleting" : "fenced";
     for (const lease of entry.leases.values()) lease.cancel();
     const token = await this.beginDrain(databaseId, reason, deadlineMs, options);
@@ -242,7 +245,7 @@ export class SqliteHandleManager {
   async freezeWrites(databaseId: DatabaseId, movementId?: string, options?: CallOptions): Promise<WriteFence> {
     assertOperationCanStart(options, "sqlite.handle.freezeWrites");
     const entry = this.entries.get(databaseId);
-    if (entry === undefined) throw leaseError("sqlite.handle.freezeWrites", "closed");
+    if (entry === undefined) throw ownerUnreachable("sqlite.handle.freezeWrites", databaseId);
     if (entry.state !== "active" && entry.state !== "draining" && entry.state !== "fenced") throw leaseError("sqlite.handle.freezeWrites", entry.state);
     if (entry.activeFenceId !== undefined && entry.state === "fenced") {
       const existing = this.entries.get(databaseId);
@@ -250,7 +253,7 @@ export class SqliteHandleManager {
     }
     entry.state = "fenced";
     entry.fenceSequence += 1n;
-    entry.activeFenceId = randomUUID();
+    entry.activeFenceId = createUuidV7();
     if (entry.idleTimer !== undefined) clearTimeout(entry.idleTimer);
     return { fenceId: entry.activeFenceId, databaseId, ownerEpoch: entry.ownerEpoch ?? 0n, ...(movementId === undefined ? {} : { movementId }), fenceSequence: entry.fenceSequence, scope: "application-writes-and-tenantdb-content", state: "active", createdAt: nowIso() };
   }
@@ -269,10 +272,33 @@ export class SqliteHandleManager {
     return fence;
   }
 
+  /** Verify that the exact durable fence still owns a zero-lease quiescent handle. */
+  async verifyWriteFenceQuiescent(databaseId: DatabaseId, writeFenceId: string, options?: CallOptions): Promise<JsonObject> {
+    assertOperationCanStart(options, "sqlite.handle.verifyWriteFenceQuiescent");
+    const entry = this.entries.get(databaseId);
+    if (entry === undefined) throw ownerUnreachable("sqlite.handle.verifyWriteFenceQuiescent", databaseId);
+    if (entry.state !== "fenced" || entry.activeFenceId !== writeFenceId) {
+      throw new TenantDbError("OWNER_FENCED", { op: "sqlite.handle.verifyWriteFenceQuiescent", backend: "sqlite", retryable: false, message: "active write fence evidence does not match the owner handle" });
+    }
+    if (entry.leases.size !== 0) {
+      throw new TenantDbError("DATABASE_BUSY", { op: "sqlite.handle.verifyWriteFenceQuiescent", backend: "sqlite", retryable: true, message: "owner handle still has outstanding leases" });
+    }
+    return {
+      databaseId,
+      writeFenceId,
+      ownerEpoch: (entry.ownerEpoch ?? 0n).toString(),
+      fenceSequence: entry.fenceSequence.toString(),
+      generation: entry.generation.toString(),
+      handleState: entry.state,
+      zeroLeases: true,
+      verifiedAt: nowIso(),
+    } as JsonObject;
+  }
+
   async checkpointAfterDrain(databaseId: DatabaseId, mode: string, options?: CallOptions): Promise<CheckpointReport> {
     assertOperationCanStart(options, "sqlite.handle.checkpointAfterDrain");
     const entry = this.entries.get(databaseId);
-    if (entry === undefined) return { databaseId, mode, checkpointed: true, evidence: { absentHandle: true } };
+    if (entry === undefined) throw ownerUnreachable("sqlite.handle.checkpointAfterDrain", databaseId);
     const result = await this.backend.invoke<{ busy: boolean; walFrames?: bigint; checkpointedFrames?: bigint }>({ kind: "checkpoint", databaseId, generation: entry.generation, mode: mode === "truncate" ? "truncate" : "full" });
     return { databaseId, mode, checkpointed: result.busy !== true, evidence: { ...(result.walFrames === undefined ? {} : { walFrames: result.walFrames.toString() }), ...(result.checkpointedFrames === undefined ? {} : { checkpointedFrames: result.checkpointedFrames.toString() }) } };
   }
@@ -280,7 +306,7 @@ export class SqliteHandleManager {
   async closeAndVerify(databaseId: DatabaseId, options?: CallOptions): Promise<CloseReport> {
     assertOperationCanStart(options, "sqlite.handle.closeAndVerify");
     const entry = this.entries.get(databaseId);
-    if (entry === undefined) return syntheticClosedReport(databaseId, 0n, "unknown");
+    if (entry === undefined) throw ownerUnreachable("sqlite.handle.closeAndVerify", databaseId);
     if (entry.leases.size > 0) {
       throw new TenantDbError("DATABASE_BUSY", { op: "sqlite.handle.closeAndVerify", backend: "sqlite", retryable: true, message: "SQLite handle close was attempted with outstanding leases" });
     }

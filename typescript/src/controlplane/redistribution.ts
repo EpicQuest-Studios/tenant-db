@@ -56,31 +56,78 @@ export class RedistributionController {
     const eligible = eligiblePage.items.map((x) => x.instanceId).sort();
     if (eligible.length === 0) throw blocked("no eligible target instances");
     const drain = new Set(input.drainInstanceIds ?? []);
-    const units = [...movementUnits(placements).entries()].sort(([a], [b]) => a.localeCompare(b));
+    const unitEntries = [...movementUnits(placements).entries()].sort(([a], [b]) => a.localeCompare(b));
     const created = this.now();
     const batchIds: string[] = [];
     const batches: ShardMovementBatch[] = [];
-    const unitsPerTarget = new Map<string, number>(eligible.map((id) => [id, 0]));
-    for (const [, group] of units) {
-      const firstPlacement = group[0];
+    const targets = eligible.filter((id) => !drain.has(id)).sort();
+    if (targets.length === 0) throw blocked("no eligible non-draining target instances");
+    const targetSet = new Set<InstanceId>(targets);
+    type Unit = { readonly key: string; readonly group: PlacementRecord[]; readonly source: InstanceId };
+    const units: Unit[] = [];
+    for (const [key, group] of unitEntries) {
+      const first = group[0];
+      if (first === undefined) continue;
+      if (!group.every((placement) => placement.ownerInstanceId === first.ownerInstanceId)) throw blocked(`movement unit ${key} has inconsistent owners`, true);
+      units.push({ key, group, source: first.ownerInstanceId });
+    }
+    // Weighted largest-remainder quotas. This is the reference minimal-movement policy:
+    // keep the first quota units stable on each participating owner, donate only forced
+    // units or units above quota, and fill only target deficits.
+    const instanceRows = eligiblePage.items.filter((row) => targets.includes(row.instanceId));
+    const weights = new Map<string, number>(targets.map((id) => [id, Math.max(1, Number(instanceRows.find((row) => row.instanceId === id)?.capacityWeight ?? 1))]));
+    const totalWeight = targets.reduce((sum, id) => sum + (weights.get(id) ?? 1), 0);
+    const raw = targets.map((id) => ({ id, exact: units.length * (weights.get(id) ?? 1) / totalWeight }));
+    const quotas = new Map<string, number>(raw.map((row) => [row.id, Math.floor(row.exact)]));
+    let remainder = units.length - [...quotas.values()].reduce((a, b) => a + b, 0);
+    for (const row of raw.slice().sort((a, b) => (b.exact - Math.floor(b.exact)) - (a.exact - Math.floor(a.exact)) || a.id.localeCompare(b.id))) {
+      if (remainder <= 0) break;
+      quotas.set(row.id, (quotas.get(row.id) ?? 0) + 1);
+      remainder -= 1;
+    }
+    const stableCounts = new Map<string, number>(targets.map((id) => [id, 0]));
+    const donors: Unit[] = [];
+    const bySource = new Map<InstanceId, Unit[]>();
+    for (const unit of units) bySource.set(unit.source, [...(bySource.get(unit.source) ?? []), unit]);
+    for (const [source, sourceUnits] of [...bySource.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+      sourceUnits.sort((a, b) => a.key.localeCompare(b.key));
+      if (!targetSet.has(source)) { donors.push(...sourceUnits); continue; }
+      const quota = quotas.get(source) ?? 0;
+      const stable = sourceUnits.slice(0, quota);
+      stableCounts.set(source, stable.length);
+      donors.push(...sourceUnits.slice(stable.length));
+    }
+    const deficits = targets.map((id) => ({ id, deficit: Math.max(0, (quotas.get(id) ?? 0) - (stableCounts.get(id) ?? 0)) })).filter((row) => row.deficit > 0);
+    const moves: Array<{ unit: Unit; target: InstanceId }> = [];
+    for (const unit of donors.sort((a, b) => a.key.localeCompare(b.key))) {
+      deficits.sort((a, b) => b.deficit - a.deficit || a.id.localeCompare(b.id));
+      const receiver = deficits[0];
+      if (receiver === undefined || receiver.deficit <= 0) break;
+      if (receiver.id === unit.source) { stableCounts.set(unit.source, (stableCounts.get(unit.source) ?? 0) + 1); receiver.deficit -= 1; continue; }
+      receiver.deficit -= 1;
+      moves.push({ unit, target: receiver.id });
+    }
+    for (const move of moves) {
+      const firstPlacement = move.unit.group[0];
       if (firstPlacement === undefined) continue;
-      const source = firstPlacement.ownerInstanceId;
-      if (!drain.has(source) && eligible.includes(source)) { unitsPerTarget.set(source, (unitsPerTarget.get(source) ?? 0) + 1); continue; }
-      const target = eligible.filter((id) => id !== source && !drain.has(id)).sort((a, b) => (unitsPerTarget.get(a) ?? 0) - (unitsPerTarget.get(b) ?? 0) || a.localeCompare(b))[0];
-      if (target === undefined) continue;
-      unitsPerTarget.set(target, (unitsPerTarget.get(target) ?? 0) + 1);
-      const first = firstPlacement;
-      const assignment = assignments.find((row) => row.shardId === first.shardId);
-      if (assignment === undefined || assignment.activeBatchId !== undefined) continue;
+      let assignment = assignments.find((row) => row.shardId === firstPlacement.shardId);
+      if (assignment === undefined) {
+        // Database placements are the serving authority; shard assignments are deterministic
+        // redistribution intent and may not have been materialized for every virtual shard.
+        // Materialize the missing intent row at the current owner before installing the barrier.
+        assignment = await store.initializeShardAssignment({ namespaceId: input.namespaceId, shardId: firstPlacement.shardId, ownerInstanceId: move.unit.source, state: "active", generation: 1n, updatedAt: created, recordVersion: 1n } as ShardAssignment, `${idempotencyKey}:assignment:${firstPlacement.shardId}`);
+        assignments.push(assignment);
+      }
+      if (assignment.activeBatchId !== undefined) continue;
       const batchId = this.id();
       batchIds.push(batchId);
       batches.push({
-        batchId, planId: idempotencyKey, firstShardId: first.shardId, shardCount: first.physicalShardIndex === undefined ? 1 : namespace.queryPhysicalShardGroupSize,
-        sourceInstanceId: source, targetInstanceId: target, assignmentGeneration: assignment.generation, state: "planned",
-        items: group.map((placement) => ({ databaseId: placement.databaseId, state: "planned", directProvisioned: false })), createdAt: created, updatedAt: created, recordVersion: 1n,
+        batchId, planId: idempotencyKey, firstShardId: firstPlacement.shardId, shardCount: firstPlacement.physicalShardIndex === undefined ? 1 : namespace.queryPhysicalShardGroupSize,
+        sourceInstanceId: move.unit.source, targetInstanceId: move.target, assignmentGeneration: assignment.generation, state: "planned",
+        items: move.unit.group.map((placement) => ({ databaseId: placement.databaseId, state: "planned", directProvisioned: false })), createdAt: created, updatedAt: created, recordVersion: 1n,
       } as ShardMovementBatch);
     }
-    const planId = idempotencyKey;
+    const planId = this.id();
     const plan = await store.createRedistributionPlan({ planId, namespaceId: input.namespaceId, state: batches.length === 0 ? "completed" : "planned", membershipSnapshot: { eligible, drainInstanceIds: [...drain] } as JsonObject, batchIds, reason: input.reason, createdAt: created, updatedAt: created, recordVersion: 1n } as RedistributionPlan, idempotencyKey);
     for (const batch of batches) {
       const fixed = { ...batch, planId } as ShardMovementBatch;
@@ -166,11 +213,9 @@ export class RedistributionController {
     if (assignment?.activeBatchId === undefined || assignment.targetInstanceId === undefined) throw blocked("direct provisioning is target-only only while a shard batch is active");
     const batch = await store.getShardMovementBatch(assignment.activeBatchId);
     const created = this.now();
-    const placement = await store.createPlacement({ ...record, ownerInstanceId: assignment.targetInstanceId, activationBarrierBatchId: batch.batchId, state: "inactive", recordVersion: 1n, updatedAt: created } as PlacementRecord, idempotencyKey);
-    const item: ShardMovementBatchItem = { databaseId: placement.databaseId, state: "completed", directProvisioned: true };
-    const nextItems = [...batch.items.filter((x) => x.databaseId !== placement.databaseId), item];
-    await store.compareAndSwapShardMovementBatch(batch.batchId, batch.recordVersion, { kind: "evidence-update", patch: { items: nextItems as unknown as JsonObject } as JsonObject, actorRef: "redistribution-controller", reason: "direct provision activation barrier" });
-    return placement;
+    const placement = { ...record, ownerInstanceId: assignment.targetInstanceId, activationBarrierBatchId: batch.batchId, state: "inactive", recordVersion: 1n, updatedAt: created } as PlacementRecord;
+    const result = await store.createDirectProvisionedPlacement(placement, idempotencyKey);
+    return result.placement;
   }
 }
 
@@ -190,7 +235,7 @@ export class SqliteQueryPhysicalShardProvisioner {
     const firstShardId = (input.physicalShardIndex * groupSize) as VirtualShardId;
     const databaseId = sqliteQueryDatabaseId(input.physicalShardIndex);
     const created = now();
-    const schemaUnitId = this.id() as never;
+    const schemaUnitId = `sqlite-shard/${databaseId}` as never;
     const record = await this.store.createPhysicalShard({ namespaceId: input.namespaceId, physicalShardIndex: input.physicalShardIndex, databaseId, firstShardId, shardCount: groupSize, state: "provisioning", schemaUnitId, createdAt: created, updatedAt: created, recordVersion: 1n } as PhysicalShardRecord, idempotencyKey);
     await this.provision.createPhysicalFileSet(record, input.ownerInstanceId, input.storageUri);
     const updated = now();

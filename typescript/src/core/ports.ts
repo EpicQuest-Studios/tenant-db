@@ -149,6 +149,11 @@ export interface ShardBatchCommitResult {
   readonly committedAt: UtcTimestamp;
 }
 
+export interface DirectProvisionedPlacementResult {
+  readonly placement: PlacementRecord;
+  readonly batch: ShardMovementBatch;
+}
+
 export interface OwnershipStore {
   getPlacementNamespace(namespaceId: string, options?: CallOptions): Promise<PlacementNamespace>;
   createPlacementNamespace(record: PlacementNamespace, idempotencyKey: string, options?: CallOptions): Promise<PlacementNamespace>;
@@ -217,6 +222,9 @@ export interface OwnershipStore {
 
   commitMovement(commitRequest: MovementCommitRequest, options?: CallOptions): Promise<MovementCommitResult>;
   commitShardBatch(batchCommitRequest: ShardBatchCommitRequest, options?: CallOptions): Promise<ShardBatchCommitResult>;
+
+  /** Atomically create target-staged direct-provision placement evidence and append its batch item. */
+  createDirectProvisionedPlacement(record: PlacementRecord, idempotencyKey: string, options?: CallOptions): Promise<DirectProvisionedPlacementResult>;
 }
 
 export interface InstanceDirectory {

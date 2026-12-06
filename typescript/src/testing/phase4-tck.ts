@@ -1,10 +1,11 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { canonicalJson, parseJsonWithDuplicateDetection, type JsonObject, type JsonValue } from "../core/canonical-json.js";
 import { TenantDbError } from "../core/errors.js";
-import type { DatabaseId, InstanceId, TenantKey, VirtualShardId } from "../core/ids.js";
+import { parseTenantId, type DatabaseId, type InstanceId, type TenantKey, type VirtualShardId } from "../core/ids.js";
 import { assertOwnerEpoch, assertPlacementActivation } from "../core/lifecycle-validation.js";
 import type { InstanceRecord, MovementRecord, PlacementRecord } from "../core/records.js";
 import type { CheckpointReport, CloseReport, DrainReport, DrainToken, WriteFence } from "../core/ports.js";
@@ -15,6 +16,11 @@ import { MovementController, type MovementArtifactEvidence, type MovementDataPla
 import { RedistributionController } from "../controlplane/redistribution.js";
 import { openLocalSqliteControlPlaneRegistry } from "../controlplane/local-sqlite-registry.js";
 import { machineReadableReportJson, type ConformanceVector, type MachineReadableTckReport, type TckResult, type VectorOutcome } from "./tck-runner.js";
+import { SqliteTenantRuntime } from "../sqlite/runtime.js";
+import { DirectSqliteBackend } from "../sqlite/backend.js";
+import { SqliteOwnerOnlineBackupPort } from "../sqlite/movement-backup.js";
+import { SqliteFileMovementDataPlane } from "../controlplane/sqlite-movement-data-plane.js";
+import { DirectorySchemaReconciliationBarrier } from "../controlplane/schema-reconciliation-barrier.js";
 
 function ok(value: JsonValue): TckResult { return { status: "ok", value }; }
 function err(error: unknown): TckResult { return { status: "error", error: error instanceof TenantDbError ? { code: error.code } : { kind: "unexpected-error" } }; }
@@ -40,6 +46,7 @@ class FakeDataPlane implements MovementDataPlane {
   async createArtifact(movement: MovementRecord, _p: PlacementRecord, coverage: "prefetch-nonauthoritative" | "complete-post-freeze"): Promise<MovementArtifactEvidence> { return { artifactId: coverage === "complete-post-freeze" ? "018cc251-f400-7000-8000-000000000301" : "018cc251-f400-7000-8000-000000000302", manifestSha256: "0".repeat(64), payloadSha256: "1".repeat(64), byteLength: 1n, purpose: coverage === "complete-post-freeze" ? "movement-final" : "movement-prefetch", coverage, movementId: movement.movementId, ...(movement.writeFenceId === undefined ? {} : { writeFenceId: movement.writeFenceId }) }; }
   async stageTarget(): Promise<JsonObject> { return { staged: true }; }
   async verifyTarget(): Promise<JsonObject> { return { verified: true }; }
+  async publishTarget(): Promise<JsonObject> { return { published: true }; }
   async cleanupTarget(): Promise<void> {}
   async quarantineSourceAfterCommit(): Promise<void> {}
 }
@@ -47,52 +54,108 @@ class FakeDataPlane implements MovementDataPlane {
 
 async function seedBatch(c: Context, state: "executing" | "completing"): Promise<void> {
   await c.store.initializeShardAssignment({ namespaceId: "default", shardId, ownerInstanceId: source, state: "redistributing", generation: 1n, targetInstanceId: target, activeBatchId: "018cc251-f400-7000-8000-000000000101", updatedAt: ts(), recordVersion: 1n }, "assign");
+  await c.store.createRedistributionPlan({ planId: "018cc251-f400-7000-8000-000000000102", namespaceId: "default", state: "executing", membershipSnapshot: { eligible: [source, target] } as JsonObject, batchIds: ["018cc251-f400-7000-8000-000000000101"], reason: "phase4 seed", createdAt: ts(), updatedAt: ts(), recordVersion: 1n } as never, "plan-seed");
   await c.store.createShardMovementBatch({ batchId: "018cc251-f400-7000-8000-000000000101", planId: "018cc251-f400-7000-8000-000000000102", firstShardId: shardId, shardCount: 1, sourceInstanceId: source, targetInstanceId: target, assignmentGeneration: 1n, state, items: [{ databaseId: "db-new" as DatabaseId, state: "completed", directProvisioned: true }], createdAt: ts(), updatedAt: ts(), recordVersion: 1n }, "018cc251-f400-7000-8000-000000000103");
   await c.store.createPlacement({ databaseId: "db-new" as DatabaseId, tenantKey, shardId, ownerInstanceId: target, ownerEpoch: 1n, state: "inactive", dataReadiness: "local-ready", activationBarrierBatchId: "018cc251-f400-7000-8000-000000000101", storageUri: "file:///same/new.sqlite", recordVersion: 1n, updatedAt: ts() } as PlacementRecord, "newp");
 }
 
-interface Context {
-  root: string; registry: ReturnType<typeof openLocalSqliteControlPlaneRegistry>; store: EmbeddedOwnershipStore; lifecycle: FakeLifecycle; movements: MovementController; redistribution: RedistributionController; movementId?: string;
+export interface Context {
+  root: string;
+  registry: ReturnType<typeof openLocalSqliteControlPlaneRegistry>;
+  store: EmbeddedOwnershipStore;
+  runtime: SqliteTenantRuntime;
+  lifecycle: ContextLifecycle;
+  movements: MovementController;
+  redistribution: RedistributionController;
+  databaseId: DatabaseId;
+  sourceRoot: string;
+  targetRoot: string;
+  targetStorageRoots: Map<string, string>;
+  released: boolean;
+  closed: boolean;
+  movementId?: string;
 }
-async function context(root: string): Promise<Context> {
+
+type ContextLifecycle = SqliteTenantRuntime["handles"];
+
+async function context(root: string, sameStorage: boolean): Promise<Context> {
   const registry = openLocalSqliteControlPlaneRegistry({ path: path.join(root, "registry.sqlite") });
   const store = new EmbeddedOwnershipStore({ persistence: registry.persistence });
   const instances = new EmbeddedInstanceDirectory({ persistence: registry.persistence });
-  for (const [id, affinity] of [[source, "file:///same"], [target, "file:///same"]] as const) await instances.registerInstance({ instanceId: id, incarnationId: "inc-1", state: "active", storageAffinity: affinity, startedAt: ts(), recordVersion: 1n } as InstanceRecord);
+  mkdirSync(path.join(root, "source"), { recursive: true });
+  mkdirSync(path.join(root, "target"), { recursive: true });
+  const sourceRoot = realpathSync(path.join(root, "source"));
+  const targetRoot = sameStorage ? sourceRoot : realpathSync(path.join(root, "target"));
+  for (const [id, storageRoot] of [[source, sourceRoot], [target, targetRoot]] as const) {
+    await instances.registerInstance({ instanceId: id, incarnationId: "inc-1", state: "active", storageAffinity: pathToFileURL(storageRoot).href, startedAt: ts(), recordVersion: 1n } as InstanceRecord);
+  }
   await store.createPlacementNamespace({ namespaceId: "default", virtualShardCount: 256, queryPhysicalShardGroupSize: 4, hashAlgorithm: "sha256-first8be-mod-v", hashVersion: 1, state: "active", createdAt: ts(), recordVersion: 1n }, "ns");
-  await store.createPlacement({ databaseId, tenantKey, shardId, ownerInstanceId: source, ownerEpoch: 1n, state: "active", dataReadiness: "local-ready", storageUri: "file:///same/db.sqlite", recordVersion: 1n, updatedAt: ts() } as PlacementRecord, "placement");
-  const lifecycle = new FakeLifecycle();
+  const backend = new DirectSqliteBackend({});
+  const runtime = new SqliteTenantRuntime({ storageRoot: sourceRoot, instanceId: source, tenantDirectory: registry, ownershipStore: registry.ownershipStore, backend });
+  const provisioned = await runtime.provisionTenant({
+    tenantId: parseTenantId("tenant-phase4"), actorRef: "phase4-tck", reason: "real sqlite conformance", tenantKey,
+    targetSchemaVersion: 1n,
+    desiredSchemaSql: "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, payload BLOB); INSERT INTO items(name,payload) VALUES('phase4',x'00');",
+  }, "provision-phase4");
+  const lifecycle = runtime.handles;
+  let released = false;
+  let closed = false;
+  const originalRelease = lifecycle.releaseWriteFence.bind(lifecycle);
+  lifecycle.releaseWriteFence = async (...args) => { const result = await originalRelease(...args); released = true; return result; };
+  const originalClose = lifecycle.closeAndVerify.bind(lifecycle);
+  lifecycle.closeAndVerify = async (...args) => { const result = await originalClose(...args); closed = result.closeVerified; return result; };
+  const backupPort = new SqliteOwnerOnlineBackupPort(runtime.handles, runtime.backend);
+  const targetStorageRoots = new Map<string, string>([[target, targetRoot]]);
+  const dataPlane = new SqliteFileMovementDataPlane({
+    artifactRoot: path.join(root, "artifacts"),
+    artifactCatalog: registry.tenantDirectory,
+    backupPort,
+    targetStorageUriForInstance: (instanceId, sourceStorageUri) => {
+      const base = targetStorageRoots.get(instanceId) ?? sourceRoot;
+      const sourcePath = sourceStorageUri.startsWith("file://") ? new URL(sourceStorageUri).pathname : sourceStorageUri;
+      const relative = path.relative(sourceRoot, sourcePath);
+      return pathToFileURL(path.join(base, relative)).href;
+    },
+  });
   let sequence = 0;
-  const movements = new MovementController({ ownershipStore: store, lifecycle, dataPlane: new FakeDataPlane(), instanceDirectory: instances, now: ts, id: () => `018cc251-f400-7000-8000-${(++sequence).toString(16).padStart(12, "0")}` });
-  const redistribution = new RedistributionController({ ownershipStore: store, instanceDirectory: instances, movementController: movements, now: ts, id: () => "018cc251-f400-7000-8000-000000000400" });
-  return { root, registry, store, lifecycle, movements, redistribution };
+  const movements = new MovementController({ ownershipStore: store, lifecycle, dataPlane, instanceDirectory: instances, schemaReconciliationBarrier: new DirectorySchemaReconciliationBarrier(registry.tenantDirectory), now: ts, id: () => `018cc251-f400-7000-8000-${(++sequence).toString(16).padStart(12, "0")}` });
+  let redistributionSequence = 0;
+  const redistribution = new RedistributionController({ ownershipStore: store, instanceDirectory: instances, movementController: movements, now: ts, id: () => `018cc251-f400-7000-8000-${(0x500 + ++redistributionSequence).toString(16).padStart(12, "0")}` });
+  const contextValue = { root, registry, store, runtime, lifecycle, movements, redistribution, databaseId: provisioned.databaseId, sourceRoot, targetRoot, targetStorageRoots, released, closed };
+  Object.defineProperty(contextValue, "released", { get: () => released });
+  Object.defineProperty(contextValue, "closed", { get: () => closed });
+  return contextValue;
 }
+export async function createPhase4RealTestContext(root: string, sameStorage = false): Promise<Context> {
+  return context(root, sameStorage);
+}
+
 async function execute(operation: JsonObject, c: Context): Promise<TckResult> {
   try {
     switch (operation.op) {
       case "ready": return ok({ durable: true });
-      case "validate-owner": { const p = await c.store.resolvePlacement(databaseId); assertPlacementActivation(p, source, "tck"); assertOwnerEpoch(p, 1n, "tck"); return ok({ owner: true, epoch: 1 }); }
-      case "validate-stale-owner": { const p = await c.store.resolvePlacement(databaseId); assertOwnerEpoch(p, 0n, "tck"); return ok({ unexpected: true }); }
-      case "source-death-requires-attestation": { await c.movements.startMovement({ databaseId, tenantKey, targetInstanceId: target, kind: "operator-move", reason: "x", sourceParticipation: "attested-source-death" }, "m-attest"); return ok({ unexpected: true }); }
-      case "copy-movement": { const m = await c.movements.startMovement({ databaseId, tenantKey, targetInstanceId: target, kind: "operator-move", reason: "x" }, "m-copy"); const done = await c.movements.runMovement(m.movementId); return ok({ state: done.state, readiness: (await c.store.resolvePlacement(databaseId)).dataReadiness, epoch: 2 }); }
+      case "validate-owner": { const p = await c.store.resolvePlacement(c.databaseId); assertPlacementActivation(p, source, "tck"); assertOwnerEpoch(p, 1n, "tck"); return ok({ owner: true, epoch: 1 }); }
+      case "validate-stale-owner": { const p = await c.store.resolvePlacement(c.databaseId); assertOwnerEpoch(p, 0n, "tck"); return ok({ unexpected: true }); }
+      case "source-death-requires-attestation": { await c.movements.startMovement({ databaseId: c.databaseId, tenantKey, targetInstanceId: target, kind: "operator-move", reason: "x", sourceParticipation: "attested-source-death" }, "m-attest"); return ok({ unexpected: true }); }
+      case "copy-movement": { const m = await c.movements.startMovement({ databaseId: c.databaseId, tenantKey, targetInstanceId: target, kind: "operator-move", reason: "x" }, "m-copy"); const done = await c.movements.runMovement(m.movementId); return ok({ state: done.state, readiness: (await c.store.resolvePlacement(c.databaseId)).dataReadiness, epoch: 2 }); }
       case "prefetch-cannot-activate": {
-        const m0 = await c.movements.startMovement({ databaseId, tenantKey, targetInstanceId: target, kind: "operator-move", reason: "x" }, "m-pre");
+        const m0 = await c.movements.startMovement({ databaseId: c.databaseId, tenantKey, targetInstanceId: target, kind: "operator-move", reason: "x" }, "m-pre");
         const m = await c.store.compareAndSwapMovement(m0.movementId, m0.recordVersion, { kind: "state-transition", targetState: "switching", patch: { prefetchArtifactId: "018cc251-f400-7000-8000-000000000302", schemaFreezeId: "018cc251-f400-7000-8000-000000000202", writeFenceId: "018cc251-f400-7000-8000-000000000201" } as JsonObject, actorRef: "phase4-tck", reason: "arrange invalid prefetch activation" });
-        const placement = await c.store.resolvePlacement(databaseId);
-        await c.store.compareAndSwapPlacement(databaseId, placement.recordVersion, { kind: "state-transition", targetState: "quiesced", patch: { activeMovementId: m.movementId, targetInstanceId: target, schemaFreezeId: "018cc251-f400-7000-8000-000000000202", writeFenceId: "018cc251-f400-7000-8000-000000000201" } as JsonObject, actorRef: "phase4-tck", reason: "arrange invalid prefetch activation" });
-        const p = await c.store.resolvePlacement(databaseId);
-        await c.store.commitMovement({ movementId: m.movementId, expectedMovementRecordVersion: m.recordVersion, expectedPlacementRecordVersion: p.recordVersion, targetState: "active", targetDataReadiness: "copy-verified", finalArtifactId: "018cc251-f400-7000-8000-000000000302" });
+        const placement = await c.store.resolvePlacement(c.databaseId);
+        await c.store.compareAndSwapPlacement(c.databaseId, placement.recordVersion, { kind: "state-transition", targetState: "quiesced", patch: { activeMovementId: m.movementId, targetInstanceId: target, schemaFreezeId: "018cc251-f400-7000-8000-000000000202", writeFenceId: "018cc251-f400-7000-8000-000000000201", writeFenceSequence: "1" } as JsonObject, actorRef: "phase4-tck", reason: "arrange invalid prefetch activation" });
+        const p = await c.store.resolvePlacement(c.databaseId);
+        await c.store.commitMovement({ movementId: m.movementId, expectedMovementRecordVersion: m.recordVersion, expectedPlacementRecordVersion: p.recordVersion, targetState: "active", targetDataReadiness: "copy-verified", finalArtifactId: "018cc251-f400-7000-8000-000000000302", schemaFreezeId: "018cc251-f400-7000-8000-000000000202", writeFenceId: "018cc251-f400-7000-8000-000000000201", writeFenceSequence: 1n });
         return ok({ unexpected: true });
       }
       case "abort-after-no-commit-proof": {
-        const m = await c.movements.startMovement({ databaseId, tenantKey, targetInstanceId: target, kind: "operator-move", reason: "x" }, "m-abort");
+        const m = await c.movements.startMovement({ databaseId: c.databaseId, tenantKey, targetInstanceId: target, kind: "operator-move", reason: "x" }, "m-abort");
         for (let i = 0; i < 4; i++) await c.movements.advanceMovement(m.movementId);
         const aborting = await c.movements.abortMovement(m.movementId, "test");
         const done = await c.movements.finishAbort(aborting);
-        const p = await c.store.resolvePlacement(databaseId);
-        return ok({ state: done.state, placementState: p.state, fenceReleased: c.lifecycle.released, epoch: 1 });
+        const p = await c.store.resolvePlacement(c.databaseId);
+        return ok({ state: done.state, placementState: p.state, fenceReleased: c.released, epoch: 1 });
       }
-      case "same-storage-handoff": { const m = await c.movements.startMovement({ databaseId, tenantKey, targetInstanceId: target, kind: "same-storage-handoff", reason: "x" }, "m-handoff"); const done = await c.movements.runMovement(m.movementId); return ok({ state: done.state, closeVerified: c.lifecycle.closed, readiness: (await c.store.resolvePlacement(databaseId)).dataReadiness }); }
+      case "same-storage-handoff": { const m = await c.movements.startMovement({ databaseId: c.databaseId, tenantKey, targetInstanceId: target, kind: "same-storage-handoff", reason: "x" }, "m-handoff"); const done = await c.movements.runMovement(m.movementId); return ok({ state: done.state, closeVerified: c.closed, readiness: (await c.store.resolvePlacement(c.databaseId)).dataReadiness }); }
       case "activation-barrier-race": {
         await seedBatch(c, "executing");
         const p = await c.store.resolvePlacement("db-new" as DatabaseId); assertPlacementActivation(p, target, "tck"); return ok({ unexpected: true });
@@ -114,15 +177,15 @@ async function execute(operation: JsonObject, c: Context): Promise<TckResult> {
       }
       default: throw new TypeError(`unknown phase4 operation ${String(operation.op)}`);
     }
-  } catch (error) { return err(error); }
+  } catch (error) { if (process.env.TENANT_DB_PHASE4_DEBUG === "1") console.error("phase4 operation failure", operation.op, error); return err(error); }
 }
 export async function runPhase4Vector(vector: ConformanceVector): Promise<VectorOutcome> {
   const root = mkdtempSync(path.join(tmpdir(), "tenant-db-phase4-tck-"));
-  const c = await context(root);
+  const c = await context(root, vector.operations.some((operation) => operation.op === "same-storage-handoff"));
   const operations = [];
   try {
     for (let i = 0; i < vector.operations.length; i++) { const actual = await execute(vector.operations[i]!, c); const expected = (vector.expected.results as TckResult[])[i]!; operations.push({ index: i, operation: String(vector.operations[i]!.op), status: eq(actual, expected) ? "pass" as const : "fail" as const, actual, expected }); }
-  } finally { c.registry.close(); rmSync(root, { recursive: true, force: true }); }
+  } finally { await c.runtime.close().catch(() => undefined); c.registry.close(); rmSync(root, { recursive: true, force: true }); }
   return { vectorId: vector.id, status: operations.every((o) => o.status === "pass") ? "pass" : "fail", operations };
 }
 export async function runPhase4VectorDirectory(directory: string): Promise<MachineReadableTckReport> {

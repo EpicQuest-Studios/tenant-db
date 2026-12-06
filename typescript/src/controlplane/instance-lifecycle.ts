@@ -14,6 +14,17 @@ export interface InstanceDrainControllerOptions {
   readonly movementController: MovementController;
 }
 
+async function collectPages<T>(first: Promise<{ items: readonly T[]; nextCursor?: string }>, next: (cursor: string) => Promise<{ items: readonly T[]; nextCursor?: string }>): Promise<T[]> {
+  const out: T[] = [];
+  let page = await first;
+  out.push(...page.items);
+  while (page.nextCursor !== undefined) {
+    page = await next(page.nextCursor);
+    out.push(...page.items);
+  }
+  return out;
+}
+
 /** Instance drain lifecycle: mark draining, redistributing ownership, then offline/decommissioned only after empty ownership. */
 export class InstanceDrainController {
   constructor(private readonly options: InstanceDrainControllerOptions) {}
@@ -42,17 +53,17 @@ export class InstanceDrainController {
 
   /** Deterministic recovery scanner: resume nonterminal movements and executing/completing batches after process restart. */
   async recoverLocalControlPlane(): Promise<JsonObject> {
-    const movements = await this.options.ownershipStore.listMovements({}, { limit: 500 });
+    const movements = await collectPages(this.options.ownershipStore.listMovements({}, { limit: 100 }), (cursor) => this.options.ownershipStore.listMovements({}, { limit: 100, cursor }));
     const recovered: string[] = [];
-    for (const movement of movements.items) {
+    for (const movement of movements) {
       if (!["completed", "aborted", "blocked", "failed"].includes(movement.state)) {
         await this.options.movementController.recoverMovement(movement.movementId);
         recovered.push(movement.movementId);
       }
     }
-    const batches = await this.options.ownershipStore.listShardMovementBatches({}, { limit: 500 });
+    const batches = await collectPages(this.options.ownershipStore.listShardMovementBatches({}, { limit: 100 }), (cursor) => this.options.ownershipStore.listShardMovementBatches({}, { limit: 100, cursor }));
     const resumedBatches: string[] = [];
-    for (const batch of batches.items) {
+    for (const batch of batches) {
       if (batch.state === "executing" || batch.state === "completing") {
         await this.options.redistribution.executeBatch(batch.batchId);
         resumedBatches.push(batch.batchId);

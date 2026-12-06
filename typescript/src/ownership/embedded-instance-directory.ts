@@ -1,3 +1,6 @@
+import { realpathSync, statSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { assertOperationCanStart, normalizePageRequest, type CallOptions, type Page, type PageRequest } from "../core/call-options.js";
 import type { EmbeddedRegistryIdempotencyEntry, EmbeddedRegistryPersistence, EmbeddedRegistryTransaction } from "../core/embedded-registry.js";
 import { TenantDbError } from "../core/errors.js";
@@ -196,7 +199,32 @@ export class EmbeddedInstanceDirectory implements InstanceDirectory {
   snapshot(): readonly InstanceRecord[] { return [...this.instances.values()].map(clone); }
 }
 
-export function normalizeStorageAffinity(value: string): string {
+export
+function localStoragePath(value: string | undefined): string | undefined {
+  if (value === undefined || value.length === 0) return undefined;
+  try {
+    if (value.startsWith("file://")) return fileURLToPath(value);
+    if (path.isAbsolute(value)) return value;
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function storageIdentity(instance: { readonly storageAffinity?: string | undefined }): { realPath: string; device: number; inode: number } | undefined {
+  const local = localStoragePath(instance.storageAffinity);
+  if (local === undefined) return undefined;
+  try {
+    const realPath = realpathSync(local);
+    const stat = statSync(realPath);
+    if (!stat.isDirectory()) return undefined;
+    return { realPath, device: stat.dev, inode: stat.ino };
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeStorageAffinity(value: string): string {
   if (value.startsWith("file://")) return value.replace(/\/+$/, "");
   return value.replace(/\/+$/, "");
 }

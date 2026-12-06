@@ -13,6 +13,7 @@ import type {
   VirtualShardId,
 } from "../core/ids.js";
 import {
+  artifactRecordCodec,
   movementRecordCodec,
   placementNamespaceCodec,
   placementRecordCodec,
@@ -20,6 +21,7 @@ import {
   redistributionPlanCodec,
   shardAssignmentCodec,
   shardMovementBatchCodec,
+  type ArtifactRecord,
   type MovementRecord,
   type PhysicalShardRecord,
   type PlacementNamespace,
@@ -27,6 +29,7 @@ import {
   type RedistributionPlan,
   type ShardAssignment,
   type ShardMovementBatch,
+  type ShardMovementBatchItem,
 } from "../core/records.js";
 import type {
   MovementCommitRequest,
@@ -204,6 +207,7 @@ export interface EmbeddedOwnershipStoreSeed {
   readonly movements?: readonly MovementRecord[];
   readonly redistributionPlans?: readonly RedistributionPlan[];
   readonly shardMovementBatches?: readonly ShardMovementBatch[];
+  readonly artifacts?: readonly ArtifactRecord[];
   readonly idempotency?: readonly EmbeddedRegistryIdempotencyEntry[];
   readonly persistence?: EmbeddedRegistryPersistence;
 }
@@ -223,6 +227,7 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
   private readonly movements = new Map<string, MovementRecord>();
   private readonly redistributionPlans = new Map<string, RedistributionPlan>();
   private readonly shardMovementBatches = new Map<string, ShardMovementBatch>();
+  private readonly artifacts = new Map<string, ArtifactRecord>();
   private readonly idempotency = new Map<string, EmbeddedRegistryIdempotencyEntry>();
   private readonly persistence: EmbeddedRegistryPersistence | undefined;
   private activeRegistryTransaction: EmbeddedRegistryTransaction | undefined;
@@ -241,6 +246,7 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
     this.movements.clear();
     this.redistributionPlans.clear();
     this.shardMovementBatches.clear();
+    this.artifacts.clear();
     this.idempotency.clear();
     for (const record of seed.namespaces ?? []) {
       this.namespaces.set(record.namespaceId, cloneWithCodec(placementNamespaceCodec, record));
@@ -259,6 +265,9 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
     }
     for (const record of seed.redistributionPlans ?? []) {
       this.redistributionPlans.set(record.planId, cloneWithCodec(redistributionPlanCodec, record));
+    }
+    for (const record of seed.artifacts ?? []) {
+      this.artifacts.set(record.artifactId, cloneWithCodec(artifactRecordCodec, record));
     }
     for (const record of seed.shardMovementBatches ?? []) {
       this.shardMovementBatches.set(record.batchId, cloneWithCodec(shardMovementBatchCodec, record));
@@ -283,6 +292,7 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
       movements: this.decodeRows("movements", movementRecordCodec, transaction),
       redistributionPlans: this.decodeRows("redistribution_plans", redistributionPlanCodec, transaction),
       shardMovementBatches: this.decodeRows("shard_movement_batches", shardMovementBatchCodec, transaction),
+      artifacts: this.decodeRows("artifact_records", artifactRecordCodec, transaction),
       idempotency,
     });
   }
@@ -325,6 +335,7 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
       movements: [...this.movements.values()].map((record) => cloneWithCodec(movementRecordCodec, record)),
       redistributionPlans: [...this.redistributionPlans.values()].map((record) => cloneWithCodec(redistributionPlanCodec, record)),
       shardMovementBatches: [...this.shardMovementBatches.values()].map((record) => cloneWithCodec(shardMovementBatchCodec, record)),
+      artifacts: [...this.artifacts.values()].map((record) => cloneWithCodec(artifactRecordCodec, record)),
       idempotency: [...this.idempotency.values()].map((entry) => ({ ...entry })).sort((left, right) => `${left.scope}\0${left.idempotencyKey}`.localeCompare(`${right.scope}\0${right.idempotencyKey}`)),
     };
   }
@@ -550,6 +561,17 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
     return this.casMap(this.shardMovementBatches, batchId, expectedRecordVersion, transition, shardMovementBatchCodec, "EmbeddedOwnershipStore.compareAndSwapShardMovementBatch");
   }
 
+  private artifactRecordForCommit(artifactId: string): ArtifactRecord | undefined {
+    const document = this.activeRegistryTransaction?.readRecord("artifact_records", artifactId);
+    if (document !== undefined) return artifactRecordCodec.deserialize(document);
+    if (this.persistence !== undefined) {
+      const row = this.persistence.readTable("artifact_records").find((candidate) => candidate.artifactId === artifactId);
+      if (row !== undefined) return artifactRecordCodec.deserialize(row);
+    }
+    const memory = this.artifacts.get(artifactId);
+    return memory === undefined ? undefined : cloneWithCodec(artifactRecordCodec, memory);
+  }
+
   async commitMovement(commitRequest: MovementCommitRequest, options?: CallOptions): Promise<MovementCommitResult> {
     const op = "EmbeddedOwnershipStore.commitMovement";
     assertOperationCanStart(options, op);
@@ -559,7 +581,10 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
       const placement = this.placements.get(movement.databaseId);
       if (placement === undefined) throw registryNotFound(op);
       if (movement.state === "completed") {
-        return { movement: cloneWithCodec(movementRecordCodec, movement), placement: cloneWithCodec(placementRecordCodec, placement), terminal: true, committedAt: movement.updatedAt };
+        if (placement.ownerInstanceId === movement.targetInstanceId && placement.ownerEpoch > movement.sourceOwnerEpoch) {
+          return { movement: cloneWithCodec(movementRecordCodec, movement), placement: cloneWithCodec(placementRecordCodec, placement), terminal: true, committedAt: movement.updatedAt };
+        }
+        throw registryConflict(op, "completed movement does not match placement authority", placement.recordVersion);
       }
       if (movement.recordVersion !== commitRequest.expectedMovementRecordVersion
           || placement.recordVersion !== commitRequest.expectedPlacementRecordVersion
@@ -570,24 +595,65 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
           || placement.targetInstanceId !== movement.targetInstanceId || placement.activeMovementId !== movement.movementId) {
         throw registryConflict(op, "movement no longer owns the placement switch precondition", placement.recordVersion);
       }
-      if (movement.schemaFreezeId === undefined || placement.schemaFreezeId !== movement.schemaFreezeId) {
+      if (commitRequest.targetState !== "active") {
+        throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "movement commit target state must be active" });
+      }
+      if (!["quiesced", "moving-in", "restoring"].includes(placement.state)) {
+        throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "source placement is not durably quiesced for commit" });
+      }
+      if (movement.schemaFreezeId === undefined || placement.schemaFreezeId !== movement.schemaFreezeId || commitRequest.schemaFreezeId !== movement.schemaFreezeId) {
         throw registryConflict(op, "durable schema freeze evidence is missing or mismatched", movement.recordVersion);
       }
-      if (movement.kind !== "restore-failover" && (movement.writeFenceId === undefined || placement.writeFenceId !== movement.writeFenceId)) {
-        throw registryConflict(op, "durable write fence evidence is missing or mismatched", movement.recordVersion);
+      if (movement.kind !== "restore-failover") {
+        if (movement.writeFenceId === undefined || placement.writeFenceId !== movement.writeFenceId || commitRequest.writeFenceId !== movement.writeFenceId) {
+          throw registryConflict(op, "durable write fence evidence is missing or mismatched", movement.recordVersion);
+        }
+        if (placement.writeFenceSequence === undefined || commitRequest.writeFenceSequence !== placement.writeFenceSequence) {
+          throw registryConflict(op, "durable write fence sequence evidence is missing or mismatched", movement.recordVersion);
+        }
       }
       if (movement.kind === "same-storage-handoff") {
-        const close = movement.evidence?.verifiedClose as JsonObject | undefined;
-        if (close?.closeVerified !== true && close?.outcome !== "verified-closed") {
+        if (commitRequest.targetDataReadiness !== "handoff-closed") {
+          throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "same-storage handoff requires handoff-closed readiness" });
+        }
+        const close = (commitRequest.handoffCloseEvidence ?? movement.evidence?.verifiedClose) as JsonObject | undefined;
+        if (close?.closeVerified !== true && close?.outcome !== "verified-closed" && close?.verifiedClose !== true) {
           throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "same-storage handoff requires verified-close evidence before commit" });
         }
       } else {
+        if (commitRequest.targetDataReadiness !== "copy-verified" && commitRequest.targetDataReadiness !== "restore-verified") {
+          throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "copy movement requires copy-verified or restore-verified readiness" });
+        }
         const finalArtifactId = commitRequest.finalArtifactId ?? movement.finalArtifactId;
-        if (finalArtifactId === undefined || finalArtifactId === movement.prefetchArtifactId) {
-          throw new TenantDbError("TRANSFER_FAILED", { op, backend: "registry", retryable: false, message: "prefetch or missing artifacts can never satisfy movement commit" });
+        if (finalArtifactId === undefined || finalArtifactId !== movement.finalArtifactId || finalArtifactId === movement.prefetchArtifactId) {
+          throw new TenantDbError("TRANSFER_FAILED", { op, backend: "registry", retryable: false, message: "prefetch, missing, or inconsistent artifacts can never satisfy movement commit" });
         }
         if (movement.evidence?.finalArtifactCompletePostFreeze !== true || movement.evidence?.targetVerificationComplete !== true) {
           throw new TenantDbError("TRANSFER_FAILED", { op, backend: "registry", retryable: false, message: "post-freeze artifact and target verification evidence must precede commit" });
+        }
+        const artifact = this.artifactRecordForCommit(finalArtifactId);
+        if (artifact === undefined) {
+          throw new TenantDbError("TRANSFER_FAILED", { op, backend: "registry", retryable: false, message: "final movement artifact is not cataloged" });
+        }
+        if (artifact.purpose === "movement-prefetch") {
+          throw new TenantDbError("TRANSFER_FAILED", { op, backend: "registry", retryable: false, message: "prefetch artifacts are non-authoritative and can never activate a target" });
+        }
+        if (artifact.purpose !== "movement-final") {
+          throw new TenantDbError("TRANSFER_FAILED", { op, backend: "registry", retryable: false, message: "commit artifact is not a movement-final artifact" });
+        }
+        if (artifact.state !== "available") {
+          throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "final movement artifact is not validated and available" });
+        }
+        if (artifact.databaseId !== movement.databaseId) {
+          throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "final artifact database lineage does not match movement" });
+        }
+        const expectedManifest = commitRequest.finalManifestSha256 ?? (typeof movement.evidence?.finalArtifactSha256 === "string" ? movement.evidence.finalArtifactSha256 : undefined);
+        if (expectedManifest === undefined || artifact.manifestSha256 !== expectedManifest) {
+          throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "final artifact manifest digest does not match catalog evidence" });
+        }
+        const metadata = artifact.locator.metadata ?? {};
+        if (metadata.coverage !== "complete-post-freeze" || metadata.movementId !== movement.movementId || metadata.writeFenceId !== movement.writeFenceId) {
+          throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "final artifact catalog evidence is not complete-post-freeze lineage for this movement and fence" });
         }
       }
       const committedAt = nowTimestamp();
@@ -628,19 +694,42 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
     return this.writeTransaction(() => {
       const batch = this.shardMovementBatches.get(batchCommitRequest.batchId);
       if (batch === undefined) throw registryNotFound(op);
+      const plan = this.redistributionPlans.get(batch.planId);
+      if (plan === undefined) throw registryConflict(op, "shard batch plan is missing", batch.recordVersion);
+      const namespaceId = plan.namespaceId;
       if (batch.state === "committed") {
-        const first = [...this.shardAssignments.values()].find((candidate) => candidate.shardId === batch.firstShardId);
+        const first = this.shardAssignments.get(assignmentKey(namespaceId, batch.firstShardId));
         if (first !== undefined) return { batch: cloneWithCodec(shardMovementBatchCodec, batch), assignment: cloneWithCodec(shardAssignmentCodec, first), committedAt: batch.updatedAt };
       }
       if (batch.recordVersion !== batchCommitRequest.expectedBatchRecordVersion || batch.state !== "completing") {
         throw registryConflict(op, "shard batch commit requires the exact completing batch version", batch.recordVersion);
       }
-      if (!batch.items.every((item) => item.directProvisioned || item.state === "completed")) {
-        throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: true, message: "shard batch cannot commit before every movement item completes" });
+      const itemsMatch = batch.items.length === batchCommitRequest.completedItems.length && batch.items.every((item, index) => {
+        const supplied = batchCommitRequest.completedItems[index] as Partial<ShardMovementBatchItem> | undefined;
+        return supplied?.databaseId === item.databaseId && supplied?.state === item.state && supplied?.directProvisioned === item.directProvisioned && supplied?.movementId === item.movementId;
+      });
+      if (!itemsMatch) {
+        throw registryConflict(op, "shard batch commit items do not match durable completing evidence", batch.recordVersion);
       }
-      let namespaceId: string | undefined;
-      for (const candidate of this.shardAssignments.values()) if (candidate.shardId === batch.firstShardId) { namespaceId = candidate.namespaceId; break; }
-      if (namespaceId === undefined) throw registryNotFound(op);
+      for (const item of batch.items) {
+        if (item.state !== "completed") {
+          throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: true, message: "shard batch cannot commit before every movement item completes" });
+        }
+        const placement = this.placements.get(item.databaseId);
+        if (item.directProvisioned) {
+          if (placement === undefined || placement.ownerInstanceId !== batch.targetInstanceId || placement.activationBarrierBatchId !== batch.batchId || !["inactive", "provisioning"].includes(placement.state)) {
+            throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "direct-provisioned placement state or activation barrier does not match the batch" });
+          }
+        } else {
+          if (item.movementId === undefined) {
+            throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "copy batch item lacks its movement reference" });
+          }
+          const movement = this.movements.get(item.movementId);
+          if (movement === undefined || movement.state !== "completed" || movement.databaseId !== item.databaseId || movement.targetInstanceId !== batch.targetInstanceId || movement.batchId !== batch.batchId) {
+            throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "referenced batch movement is not completed for this item and target" });
+          }
+        }
+      }
       const assignments: ShardAssignment[] = [];
       for (let shard: number = batch.firstShardId; shard < batch.firstShardId + batch.shardCount; shard += 1) {
         const shardId = shard as VirtualShardId;
@@ -667,17 +756,63 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
         this.shardAssignments.set(assignmentKey(namespaceId, nextAssignment.shardId), nextAssignment);
         if (nextAssignment.shardId === batch.firstShardId) nextFirst = nextAssignment;
       }
-      for (const [databaseId, placement] of [...this.placements.entries()]) {
-        if (placement.activationBarrierBatchId !== batch.batchId) continue;
+      for (const item of batch.items) {
+        if (!item.directProvisioned) continue;
+        const placement = this.placements.get(item.databaseId)!;
         const patch: Record<string, unknown> = { ...placement, updatedAt: committedAt, recordVersion: placement.recordVersion + 1n };
         delete patch.activationBarrierBatchId;
         const nextPlacement = cloneWithCodec(placementRecordCodec, patch as unknown as PlacementRecord);
-        this.updatePersistedRecordCas("placements", databaseId, placement.recordVersion, placementRecordCodec, nextPlacement, op);
-        this.placements.set(databaseId, nextPlacement);
+        this.updatePersistedRecordCas("placements", item.databaseId, placement.recordVersion, placementRecordCodec, nextPlacement, op);
+        this.placements.set(item.databaseId, nextPlacement);
       }
       this.shardMovementBatches.set(nextBatch.batchId, nextBatch);
       if (nextFirst === undefined) throw registryNotFound(op);
       return { batch: nextBatch, assignment: nextFirst, committedAt };
+    });
+  }
+
+  async createDirectProvisionedPlacement(record: PlacementRecord, idempotencyKey: string, options?: CallOptions): Promise<{ placement: PlacementRecord; batch: ShardMovementBatch }> {
+    const op = "EmbeddedOwnershipStore.createDirectProvisionedPlacement";
+    assertOperationCanStart(options, op);
+    const validated = cloneWithCodec(placementRecordCodec, record);
+    return this.writeTransaction(() => {
+      const batchId = validated.activationBarrierBatchId;
+      if (batchId === undefined) throw registryConflict(op, "direct-provisioned placement lacks its activation barrier batch");
+      const batch = this.shardMovementBatches.get(batchId);
+      if (batch === undefined) throw registryNotFound(op);
+      if (!["planned", "executing"].includes(batch.state)) throw registryConflict(op, "direct provisioning requires a planned/executing shard batch", batch.recordVersion);
+      if (validated.ownerInstanceId !== batch.targetInstanceId || validated.shardId < batch.firstShardId || validated.shardId >= batch.firstShardId + batch.shardCount) {
+        throw registryConflict(op, "direct-provisioned placement does not belong to the batch target/range", batch.recordVersion);
+      }
+      if (!["inactive", "provisioning"].includes(validated.state) || validated.dataReadiness === "unknown") {
+        throw registryConflict(op, "direct-provisioned placement must be inactive/provisioning with verified data readiness", validated.recordVersion);
+      }
+      const plan = this.redistributionPlans.get(batch.planId);
+      if (plan === undefined) throw registryConflict(op, "shard batch plan is missing", batch.recordVersion);
+      const assignment = this.shardAssignments.get(assignmentKey(plan.namespaceId, validated.shardId));
+      if (assignment === undefined || assignment.activeBatchId !== batch.batchId || assignment.targetInstanceId !== batch.targetInstanceId) {
+        throw registryConflict(op, "shard assignment barrier does not match direct provisioning", assignment?.recordVersion);
+      }
+      const idemKey = idempotencyMapKey(`direct-placement:${validated.databaseId}`, idempotencyKey);
+      const existingEntry = this.idempotency.get(idemKey);
+      if (existingEntry !== undefined) {
+        const existing = this.placements.get(existingEntry.recordKey);
+        const currentBatch = this.shardMovementBatches.get(batchId);
+        if (existing !== undefined && currentBatch !== undefined) return { placement: cloneWithCodec(placementRecordCodec, existing), batch: cloneWithCodec(shardMovementBatchCodec, currentBatch) };
+        throw registryConflict(op, "direct-provision idempotency key resolved to missing records");
+      }
+      if (this.placements.has(validated.databaseId)) throw registryConflict(op, "placement already exists", validated.recordVersion);
+      if (batch.items.some((item) => item.databaseId === validated.databaseId)) throw registryConflict(op, "batch already contains database item", batch.recordVersion);
+      const item: ShardMovementBatchItem = { databaseId: validated.databaseId, state: "completed", directProvisioned: true };
+      const nextBatch = cloneWithCodec(shardMovementBatchCodec, { ...batch, items: [...batch.items, item], updatedAt: nowTimestamp(), recordVersion: batch.recordVersion + 1n } as ShardMovementBatch);
+      this.insertPersistedRecord("placements", validated.databaseId, placementRecordCodec, validated);
+      this.updatePersistedRecordCas("shard_movement_batches", batch.batchId, batch.recordVersion, shardMovementBatchCodec, nextBatch, op);
+      this.placements.set(validated.databaseId, validated);
+      this.shardMovementBatches.set(batch.batchId, nextBatch);
+      const entry = { scope: `direct-placement:${validated.databaseId}`, idempotencyKey, recordTable: "placements", recordKey: validated.databaseId, createdAtUnixMs: Date.now() };
+      this.idempotency.set(idemKey, entry);
+      this.activeRegistryTransaction?.insertIdempotency(entry);
+      return { placement: cloneWithCodec(placementRecordCodec, validated), batch: cloneWithCodec(shardMovementBatchCodec, nextBatch) };
     });
   }
 

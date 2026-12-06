@@ -25,6 +25,9 @@ export interface ArtifactProductionRequest {
   readonly shardId?: number | undefined;
   readonly sourceInstanceId?: InstanceId | undefined;
   readonly sourceOwnerEpoch?: bigint | undefined;
+  readonly movementId?: string | undefined;
+  readonly writeFenceId?: string | undefined;
+  readonly writeFenceSequence?: bigint | undefined;
   readonly coverage: ArtifactCoverage;
   readonly schemaUnitId?: string | undefined;
   readonly targetSchemaVersion?: bigint | undefined;
@@ -85,6 +88,9 @@ export class SqliteArtifactFactory {
       ...(request.shardId === undefined ? {} : { shardId: request.shardId }),
       ...(request.sourceInstanceId === undefined ? {} : { sourceInstanceId: request.sourceInstanceId }),
       ...(request.sourceOwnerEpoch === undefined ? {} : { sourceOwnerEpoch: request.sourceOwnerEpoch }),
+      ...(request.movementId === undefined ? {} : { movementId: request.movementId }),
+      ...(request.writeFenceId === undefined ? {} : { writeFenceId: request.writeFenceId }),
+      ...(request.writeFenceSequence === undefined ? {} : { writeFenceSequence: request.writeFenceSequence }),
       coverage: request.coverage,
       ...(request.schemaUnitId === undefined ? {} : { schemaUnitId: request.schemaUnitId }),
       ...(request.targetSchemaVersion === undefined ? {} : { targetSchemaVersion: request.targetSchemaVersion }),
