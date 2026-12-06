@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"time"
@@ -135,7 +136,11 @@ func newPhase4Context(ctx context.Context, root string) (c *phase4Context, err e
 	if _, err = sqlite.StageInitializePublishDatabase(ctx, sqlite.DefaultConfig(c.sourceRoot), phase4ShardID, c.identity, schema, sqlite.StagingPurposeProvision, operationID); err != nil {
 		return nil, err
 	}
-	if _, err = c.store.CreatePlacement(ctx, core.PlacementRecord{DatabaseId: c.databaseID, TenantKey: &c.tenantKey, ShardId: int(phase4ShardID), OwnerInstanceId: phase4SourceInstance, OwnerEpoch: 1, State: core.PlacementActive, DataReadiness: core.DataReadinessLocalReady, StorageUri: "file:///same/db.sqlite", RecordVersion: 1, UpdatedAt: phase4Now}, "placement"); err != nil {
+	sourceDatabasePath, err := sqlite.CanonicalDatabasePath(c.sourceRoot, phase4ShardID, c.databaseID)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = c.store.CreatePlacement(ctx, core.PlacementRecord{DatabaseId: c.databaseID, TenantKey: &c.tenantKey, ShardId: int(phase4ShardID), OwnerInstanceId: phase4SourceInstance, OwnerEpoch: 1, State: core.PlacementActive, DataReadiness: core.DataReadinessLocalReady, StorageUri: (&url.URL{Scheme: "file", Path: sourceDatabasePath}).String(), RecordVersion: 1, UpdatedAt: phase4Now}, "placement"); err != nil {
 		return nil, err
 	}
 	accessValidator := ownership.StaticAccessValidator{Directory: c.store, Ownership: c.store, InstanceID: phase4SourceInstance}
@@ -197,11 +202,33 @@ func seedPhase4Batch(ctx context.Context, c *phase4Context, state core.ShardMove
 	if _, err := c.store.CreateRedistributionPlan(ctx, core.RedistributionPlan{PlanId: phase4PlanID, NamespaceId: phase4Namespace, State: core.RedistributionPlanExecuting, MembershipSnapshot: core.JSONObject{"source": phase4SourceInstance, "target": phase4TargetInstance}, BatchIds: []core.BatchId{phase4BatchID}, Reason: "phase4-tck", CreatedAt: phase4Now, UpdatedAt: phase4Now, RecordVersion: 1}, "plan"); err != nil {
 		return err
 	}
-	if _, err := c.store.CreateShardMovementBatch(ctx, core.ShardMovementBatch{BatchId: phase4BatchID, PlanId: phase4PlanID, FirstShardId: int(phase4ShardID), ShardCount: 1, SourceInstanceId: phase4SourceInstance, TargetInstanceId: phase4TargetInstance, AssignmentGeneration: 1, State: state, Items: []core.ShardMovementBatchItem{{DatabaseId: c.directDatabaseID, State: "completed", DirectProvisioned: true}}, CreatedAt: phase4Now, UpdatedAt: phase4Now, RecordVersion: 1}, "batch"); err != nil {
+	createState := state
+	if createState == core.ShardMovementBatchCompleting {
+		// Direct provisioning is atomic with appending its batch item and is only
+		// valid while the batch is planned/executing. Tests that need a completing
+		// batch therefore provision first and then advance the batch state.
+		createState = core.ShardMovementBatchExecuting
+	}
+	if _, err := c.store.CreateShardMovementBatch(ctx, core.ShardMovementBatch{BatchId: phase4BatchID, PlanId: phase4PlanID, FirstShardId: int(phase4ShardID), ShardCount: 1, SourceInstanceId: phase4SourceInstance, TargetInstanceId: phase4TargetInstance, AssignmentGeneration: 1, State: createState, Items: []core.ShardMovementBatchItem{}, CreatedAt: phase4Now, UpdatedAt: phase4Now, RecordVersion: 1}, "batch"); err != nil {
 		return err
 	}
-	_, err := controlplane.PrepareDirectProvisionPlacement(ctx, c.store, core.PlacementRecord{DatabaseId: c.directDatabaseID, TenantKey: &c.directTenantKey, ShardId: int(phase4ShardID), OwnerInstanceId: phase4TargetInstance, OwnerEpoch: 1, State: core.PlacementInactive, DataReadiness: core.DataReadinessLocalReady, StorageUri: "file:///same/new.sqlite", RecordVersion: 1, UpdatedAt: phase4Now}, phase4BatchID)
-	return err
+	targetDatabasePath, err := sqlite.CanonicalDatabasePath(c.targetRoot, phase4ShardID, c.directDatabaseID)
+	if err != nil {
+		return err
+	}
+	_, err = controlplane.PrepareDirectProvisionPlacement(ctx, c.store, core.PlacementRecord{DatabaseId: c.directDatabaseID, TenantKey: &c.directTenantKey, ShardId: int(phase4ShardID), OwnerInstanceId: phase4TargetInstance, OwnerEpoch: 1, State: core.PlacementInactive, DataReadiness: core.DataReadinessLocalReady, StorageUri: (&url.URL{Scheme: "file", Path: targetDatabasePath}).String(), RecordVersion: 1, UpdatedAt: phase4Now}, phase4BatchID)
+	if err != nil {
+		return err
+	}
+	if state == core.ShardMovementBatchCompleting {
+		batch, err := c.store.GetShardMovementBatch(ctx, phase4BatchID)
+		if err != nil {
+			return err
+		}
+		_, err = c.store.CompareAndSwapShardMovementBatch(ctx, phase4BatchID, batch.RecordVersion, core.Transition{TargetState: string(core.ShardMovementBatchCompleting), ActorRef: "phase4-tck", Reason: "direct provisioning complete"})
+		return err
+	}
+	return nil
 }
 
 func executePhase4Operation(ctx context.Context, operation map[string]any, c *phase4Context) (any, error) {

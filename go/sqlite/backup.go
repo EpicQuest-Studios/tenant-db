@@ -560,13 +560,19 @@ func PublishStagedDatabase(ctx context.Context, stagedPath, finalPath string) er
 		}
 		return err
 	}
-	_ = os.Remove(stagedPath)
-	_ = os.Remove(stagedPath + "-wal")
-	_ = os.Remove(stagedPath + "-shm")
-	if err := fsyncDir(filepath.Dir(finalPath)); err != nil {
-		return err
+	var cleanupErr error
+	for _, path := range []string{stagedPath, stagedPath + "-wal", stagedPath + "-shm"} {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			cleanupErr = errors.Join(cleanupErr, err)
+		}
 	}
-	return fsyncDir(filepath.Dir(stagedPath))
+	if err := fsyncDir(filepath.Dir(finalPath)); err != nil {
+		return errors.Join(cleanupErr, err)
+	}
+	if err := fsyncDir(filepath.Dir(stagedPath)); err != nil && !os.IsNotExist(err) {
+		cleanupErr = errors.Join(cleanupErr, err)
+	}
+	return cleanupErr
 }
 
 // PurgeClosedFileSet permanently removes a verified-closed .db/-wal/-shm file
