@@ -1,7 +1,7 @@
 [
   {
     "id": "TDB-SQLITE2-CRASH-RESTORE-01",
-    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "specRef": "SPEC.md §§5,6,17.9-17.11",
     "phase": "sqlite-2",
     "capability": "sqlite-lifecycle-crash-recovery",
     "mode": "embedded",
@@ -85,7 +85,7 @@
   },
   {
     "id": "TDB-SQLITE2-CRASH-RESTORE-02",
-    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "specRef": "SPEC.md §§5,6,17.9-17.11",
     "phase": "sqlite-2",
     "capability": "sqlite-lifecycle-crash-recovery",
     "mode": "embedded",
@@ -169,7 +169,7 @@
   },
   {
     "id": "TDB-SQLITE2-CRASH-RESTORE-03",
-    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "specRef": "SPEC.md §§5,6,17.9-17.11",
     "phase": "sqlite-2",
     "capability": "sqlite-lifecycle-crash-recovery",
     "mode": "embedded",
@@ -253,7 +253,7 @@
   },
   {
     "id": "TDB-SQLITE2-CRASH-RESTORE-04",
-    "specRef": "SPEC.md;SPEC-SQLITE.md;PLAN.md#6",
+    "specRef": "SPEC.md §§5,6,17.9-17.11",
     "phase": "sqlite-2",
     "capability": "sqlite-lifecycle-crash-recovery",
     "mode": "embedded",

@@ -1,10 +1,10 @@
 # tenant-db — TypeScript binding
 
-This document is the normative TypeScript binding of the language-neutral tenant-db specification family (`SPEC.md`, `SPEC-SQLITE.md`, and `SPEC-PG.md`). The specification family owns behavior; this document owns the exact TypeScript API surface and representation choices. It does not relax isolation, ownership, privacy, durability, cancellation, or conformance requirements.
+This document is the normative TypeScript binding of the single language-neutral tenant-db specification in `../SPEC.md`. The specification owns behavior; this document owns the exact TypeScript API surface and representation choices. It does not relax isolation, ownership, privacy, durability, cancellation, or conformance requirements.
 
 | | |
 |---|---|
-| Specification family version | Draft 0.2.0 |
+| Specification version | Draft 0.2.0 |
 | Package version | `0.2.0-alpha.0` |
 | Runtime baseline | Node.js `>=24.15.0` |
 | Preferred production runtime | Node.js 26 LTS |
@@ -12,9 +12,9 @@ This document is the normative TypeScript binding of the language-neutral tenant
 | Module format | Compiled standards ESM only (`"type": "module"`), no CommonJS build |
 | Build output | `dist/**/*.js`, `dist/**/*.d.ts`, declaration maps, source maps |
 | Test runner | `node:test` |
-| Runtime dependencies | zero third-party runtime dependencies in core |
+| Runtime dependencies | Backend-local only: schema-reconciler packages, `postgres`, and `@pgsql/parser` are package dependencies; the core module has no database-driver, cloud, or orchestrator imports |
 
-Sections describing runtime/database APIs whose phase has not yet completed are normative API drafting contracts for those phases, not a claim that the current alpha already implements the feature. No feature may be advertised as conformant until the corresponding shared vectors pass in both TypeScript and Go.
+The package is still pre-1.0 alpha. A feature may be advertised as conformant only when its corresponding shared vectors and integration evidence pass in both TypeScript and Go; conformance phase names are evidence axes, not permission to claim unimplemented behavior.
 
 ## 1. Package and public module structure
 
@@ -25,18 +25,19 @@ One npm package is published as `@epicquest-studios/tenant-db` with these canoni
 | `@epicquest-studios/tenant-db` | Backend-neutral core: identifiers, canonical JSON, timestamps, records, errors, invocation options, artifact envelope utilities, SPI/ports, runtime lifecycle types |
 | `@epicquest-studios/tenant-db/sqlite` | SQLite backend adapter, execution topology, lifecycle implementation, SQLite reconciliation executor |
 | `@epicquest-studios/tenant-db/postgres` | PostgreSQL backend adapter, QUERY/SCHEMA execution, lifecycle guard, PostgreSQL reconciliation executor |
-| `@epicquest-studios/tenant-db/ownership` | Ownership/fencing contracts-only module boundary in Phase 0 |
-| `@epicquest-studios/tenant-db/placement` | Placement namespace/resolution contracts-only module boundary in Phase 0 |
-| `@epicquest-studios/tenant-db/transfer` | Artifact transfer/staging contracts-only module boundary in Phase 0 |
-| `@epicquest-studios/tenant-db/routing` | Routing/forwarding contracts-only module boundary in Phase 0 |
-| `@epicquest-studios/tenant-db/reconciler` | schema-reconciler integration contracts-only module boundary in Phase 0 |
-| `@epicquest-studios/tenant-db/controlplane` | Control-plane composition contracts-only module boundary in Phase 0 |
+| `@epicquest-studios/tenant-db/ownership` | Ownership/fencing validation and embedded ownership-store implementations |
+| `@epicquest-studios/tenant-db/placement` | Placement namespace geometry and resolution primitives |
+| `@epicquest-studios/tenant-db/transfer` | Artifact transfer/staging implementations, key-provider utilities, local filesystem transport, and S3-compatible object transport |
+| `@epicquest-studios/tenant-db/routing` | Tenant/owner routing, authenticated forwarding markers, replay protection, and forwarding adapters |
+| `@epicquest-studios/tenant-db/reconciler` | schema-reconciler integration hooks and portable scheduling contracts |
+| `@epicquest-studios/tenant-db/controlplane` | Control-plane composition roots, lifecycle/movement/redistribution/failover/registry-recovery services, and the standalone SQLite runtime |
 | `@epicquest-studios/tenant-db/testing` | Shared-vector TCK runner, deterministic barriers/gates, fake clock, failure injection, fixture utilities |
-| `@epicquest-studios/tenant-db/adapters/*` | Optional deployment/transport/replication adapters only when introduced; never required by embedded use |
+| `@epicquest-studios/tenant-db/k8s` | Optional Kubernetes deployment adapter; never required by embedded use |
+| `@epicquest-studios/tenant-db/adapters/litestream` | Optional Litestream replication adapter boundary; never required by embedded use |
 
 The package uses an explicit `exports` map and `sideEffects: false`. There is no deep import outside documented subpaths. Published packages contain compiled JavaScript because Node does not type-strip TypeScript inside `node_modules`. Source uses erasable TypeScript syntax; `enum`, `namespace`, parameter properties, and other runtime TypeScript-only constructs are forbidden.
 
-### 1.1 Phase 0 core module files
+### 1.1 Core module files
 
 The implemented core files and public names are:
 
@@ -52,7 +53,7 @@ The implemented core files and public names are:
 | `core/tdbtar1.ts` | `buildTdbtar1Stream`, `validateTdbtar1Stream`, small-buffer conveniences `buildTdbtar1Archive`/`validateTdbtar1Archive`, `validateTdbtar1EntryName`, `TDBTAR1_*` constants |
 | `core/ports.ts` | `TenantDirectory`, `OwnershipStore`, `InstanceDirectory`, `PlacementResolver`, `Router`, `ForwardingAdapter`, `TransferTransport`, `StorageAdapter`, `StorageFence`, `ReplicationAdapter`, `KeyProvider`, `AuditSink`, observability and lifecycle ports |
 
-The `sqlite`, `postgres`, `ownership`, `placement`, `transfer`, `routing`, `reconciler`, and `controlplane` subpaths are intentionally contracts-only stubs in Phase 0 so packaging, dependency direction, and consumer import shape stabilize before engine/control-plane implementation. Their placeholder modules contain no runtime engine, deployment, or control-plane behavior.
+The core files remain backend-neutral. Engine and control-plane subpaths now contain the executable implementations described in later sections, while package-boundary checks continue to prevent database-driver, cloud, and orchestrator dependencies from leaking into portable modules.
 
 ## 2. Type representation rules
 
@@ -189,7 +190,7 @@ Normative lifecycle:
 5. Operations after close fail `DATABASE_CLOSED`.
 6. Close failure is reported and leaves resources accounted/quarantined. Close is never silently successful when release is unverified.
 
-## 7. Tenant and transaction API drafting contract
+## 7. Tenant and transaction API contract
 
 The exact public tenant-facing vocabulary is closure-scoped:
 
@@ -218,7 +219,7 @@ Required semantics:
 
 1. Closure scoping is the default. A low-level `acquire`/`release` pair may exist for integration code, but raw driver objects (`DatabaseSync`/`Database`, postgres.js objects, pool clients, or native handles) never escape as the primary tenant API.
 2. Nested transactions are SAVEPOINTs on both SQLite and PostgreSQL. `ROLLBACK TO SAVEPOINT` leaves the caller inside the outer transaction.
-3. SQLite write transactions use `BEGIN IMMEDIATE`; SQLite read-only transactions may use deferred begin. PostgreSQL mode selection is defined in `SPEC-PG.md`.
+3. SQLite write transactions use `BEGIN IMMEDIATE`; SQLite read-only transactions may use deferred begin. PostgreSQL mode selection is defined in `SPEC.md` §18.
 4. `TransactionOptions` has this exact shape:
 
    ```typescript
@@ -252,15 +253,17 @@ The SQLite package supports exactly two execution modes:
 ```typescript
 type SqliteExecutionMode = "direct" | "worker";
 
-interface SqliteRuntimeOptions {
+interface SqliteEngineOptions {
   readonly executionMode?: SqliteExecutionMode;       // default "worker" for tenant serving
-  readonly workerCount?: number;                      // default min(4, availableParallelism())
-  readonly maxOpenDatabases?: number;
+  readonly workerCount?: number;                      // logical affinity metric; not a shared worker pool
+  readonly maxOpenDatabases?: number;                 // default 128
   readonly maxQueuedOperations?: number;
-  readonly busyTimeoutMs?: number;
+  readonly busyTimeoutMs?: number;                    // default 5000
   readonly transactionCallbackTimeoutMs?: number;
-  readonly checkpoint?: JsonObject;                   // versioned backend-specific config
-  readonly observability?: TenantDbObservability;
+  readonly idleCloseMs?: number;                      // default 300000
+  readonly statementCachePerDatabase?: number;        // default 32
+  readonly processStatementCacheCap?: number;         // default 2048
+  readonly maxConcurrentOperationsPerWorker?: number;
 }
 ```
 
@@ -279,7 +282,7 @@ SQLite driver errors are mapped to the narrow stable taxonomy in SPEC.md. `SQLIT
 
 ## 9. PostgreSQL driver and tenant context
 
-The reference PostgreSQL driver adapter is `postgres` (postgres.js) pinned to the organizationally verified 4.1.x line when introduced. It remains confined to the PostgreSQL backend/adapter dependency boundary and is never a core transitive dependency. `sql.begin` connection pinning, transaction-local tenant context, savepoints, reset behavior, and cursor streaming must satisfy `SPEC-PG.md` exactly.
+The reference PostgreSQL driver adapter is `postgres` (postgres.js) pinned to the organizationally verified 4.1.x line. It remains confined to the PostgreSQL backend/adapter dependency boundary and is never a core transitive dependency. `sql.begin` connection pinning, transaction-local tenant context, savepoints, reset behavior, and cursor streaming must satisfy `SPEC.md` §18 exactly.
 
 Tenant identity is explicit first. `AsyncLocalStorage` may provide ergonomics but never becomes the source of truth:
 
@@ -312,9 +315,7 @@ Phase 6 forwarding evidence is HMAC-SHA256 domain-separated as `tenant-db-forwar
 
 ## 11. schema-reconciler integration dependency
 
-The required integration baseline is schema-reconciler `v0.11.0` as stated in SPEC.md §12. When the reconciler module is implemented, the TypeScript dependency form is a direct or peer dependency on the exact organizational packages `@epicquest-studios/schema-reconciler-core`, `@epicquest-studios/schema-reconciler-sqlite`, and `@epicquest-studios/schema-reconciler-postgresql` within the compatibility range pinned at that phase. The portable `reconciler` module may depend on schema-reconciler SPI/API packages, but never imports concrete tenant-db `sqlite` or `postgres` modules. Backend packages supply narrow `ReconciliationExecutor` implementations.
-
-Phase 0 deliberately has no third-party runtime dependency in the package skeleton; introducing schema-reconciler in a later phase requires updating this section with exact versions and re-running package-boundary checks.
+The required integration baseline is schema-reconciler `v0.11.0` as stated in `SPEC.md` §12. The TypeScript package currently pins the organizational packages `@epicquest-studios/schema-reconciler-core`, `@epicquest-studios/schema-reconciler-sqlite`, and `@epicquest-studios/schema-reconciler-postgresql` through the reviewed local tarballs in `typescript/vendor/` and `package-lock.json`. The portable `reconciler` module may depend on schema-reconciler SPI/API packages, but never imports concrete tenant-db `sqlite` or `postgres` modules. Backend packages supply narrow `ReconciliationExecutor` implementations. Dependency-version changes require package-boundary checks and cross-language conformance evidence in the same reviewed change.
 
 ## 12. Module boundary verification
 
@@ -330,7 +331,7 @@ npm run typecheck
 npm run build
 npm test
 npm run check:boundaries
-npm run bench # includes bench/run-benchmarks.mjs measured evidence harness
+npm run bench # runs benchmarks/sqlite-phase1-bench.ts plus bench/run-benchmarks.mjs through bench/run-all-benchmarks.mjs
 node ../scripts/check-module-dag.mjs
 ```
 

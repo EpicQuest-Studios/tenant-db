@@ -479,7 +479,7 @@ export async function resolvePostgresTenantById(
 }
 
 /**
- * SPEC-PG §2.3 strict admission. The caller must already have issued BEGIN;
+ * SPEC.md §18.2.3 strict admission. The caller must already have issued BEGIN;
  * this sequence deliberately performs no nested transaction or session state.
  */
 export async function admitPostgresTenantTransaction(

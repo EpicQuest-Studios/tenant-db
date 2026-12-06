@@ -30,7 +30,7 @@ function txBeginSql(options: TransactionOptions | undefined): string {
 }
 
 /**
- * SPEC-PG strong-profile SQL guard backed by PostgreSQL's own parse tree.  This is
+ * SPEC.md §18 strong-profile SQL guard backed by PostgreSQL's own parse tree.  This is
  * deliberately fail-closed: exactly one SELECT/WITH/VALUES/INSERT/UPDATE/DELETE
  * statement is admitted. Session state, transaction control, privilege changes,
  * advisory locks, DDL, DO blocks, COPY plumbing, server-file/process functions,

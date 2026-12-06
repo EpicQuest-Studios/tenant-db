@@ -38,6 +38,6 @@ A passing parity claim requires both reports to exist, validate against the repo
 
 ## TCK report summary
 
-Current TypeScript conformance selection contains 202 executable vector documents: 91 core, 24 sqlite-1, 38 sqlite-2, 32 postgres, 9 phase4, and 8 phase5. CI emits normalized language reports and diffs TypeScript against Go for core, sqlite-1, sqlite-2, postgres, phase4, and phase5. PostgreSQL vectors execute only when a PostgreSQL 18 test database URL is supplied.
+Current conformance selection contains 202 executable vectors: 91 core, 24 sqlite-1, 38 sqlite-2, 32 postgres, 9 phase4, and 8 phase5. CI emits normalized language reports and diffs TypeScript against Go for core, sqlite-1, sqlite-2, postgres, phase4, and phase5. PostgreSQL vectors execute only when a PostgreSQL 18 test database URL is supplied.
 
 Phase 6 adds implementation-level hardening/capacity/chaos tests but intentionally does not fabricate new conformance IDs without a specification/vector change.

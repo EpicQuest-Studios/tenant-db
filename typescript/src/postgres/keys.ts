@@ -53,7 +53,7 @@ export function postgresSchemaSchemaUnitId(schemaName: string): SchemaUnitId {
 }
 
 /**
- * SPEC-PG §2.3 canonical lifecycle key: the signed 64-bit big-endian integer
+ * SPEC.md §18.2.3 canonical lifecycle key: the signed 64-bit big-endian integer
  * formed by the first eight SHA-256 bytes of tenantdb:lifecycle:<tenantKey>.
  */
 export function tenantLifecycleAdvisoryLockKey(tenantKey: TenantKey): bigint {

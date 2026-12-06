@@ -20,7 +20,7 @@ type PoolConnectionDeclaration struct {
 	ReserveServerPool    bool   `json:"reserveServerPool,omitempty"`
 }
 
-// ConnectionBudget is the versioned fleet arithmetic required by SPEC-PG §7.
+// ConnectionBudget is the versioned fleet arithmetic required by SPEC.md §18.7.
 // Every field is a maximum count of PostgreSQL server connections, not client
 // pooler connections.
 type ConnectionBudget struct {
@@ -103,7 +103,7 @@ func (b ConnectionBudget) RequiredServerConnections() (int64, error) {
 	return total, nil
 }
 
-// ValidateAgainstServer enforces the SPEC-PG §7 strict inequality
+// ValidateAgainstServer enforces the SPEC.md §18.7 strict inequality
 // required < max_connections-superuser_reserved_connections-headroom.
 // Headroom is a reserve on the right-hand side, not a required workload
 // connection count on the left-hand side.

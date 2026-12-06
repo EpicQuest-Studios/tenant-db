@@ -180,7 +180,7 @@ export function sidecarState(paths: SqliteFileSetPaths): "wal-present" | "wal-em
 export type SqliteStagingPurpose = "movement" | "restore" | "archive" | "export" | "erasure" | "backup" | "restore-test" | "provision";
 
 /** Canonical staging location. Provisioning uses the dedicated binding-level
- * purpose `provision` because SPEC-SQLITE §2.1 has no provisioning enum value. */
+ * purpose `provision` because SPEC.md §17.2.1 has no provisioning enum value. */
 export function stagingDatabaseFileSet(
   storageRoot: string,
   purpose: SqliteStagingPurpose,

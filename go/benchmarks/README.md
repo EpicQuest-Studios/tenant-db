@@ -16,3 +16,5 @@ through `testing.B.ReportMetric` using the same unit names.
 
 Interpret results only together with the hardware, runtime, benchmark input,
 and iteration count captured in the JSON envelope.
+
+Consolidated TypeScript and Go measurements, environment metadata, and limitations are in [`../../docs/benchmarks.md`](../../docs/benchmarks.md).

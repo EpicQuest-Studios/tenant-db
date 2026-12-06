@@ -1,12 +1,12 @@
-# tenant-db Go binding — normative draft
+# tenant-db Go binding
 
-Status: **Phase 0 binding draft, Draft 0.2.0 parity**
+Status: **Draft 0.2.0 binding contract**
 
 Module: `github.com/EpicQuest-Studios/tenant-db/go`
 
 Minimum Go version: **Go 1.26.0** (`go.mod` uses exactly `go 1.26.0`)
 
-This document is the Go language-binding contract for `SPEC.md`, `SPEC-SQLITE.md`, `SPEC-PG.md`, and `PLAN.md`. It does not relax those documents. Where a backend/runtime feature is scheduled for a later phase, this file fixes the binding rules that implementation must follow; Phase 0 intentionally implements only backend-neutral contracts and conformance infrastructure.
+This document is the Go language-binding contract for the single language-neutral specification in `../SPEC.md`. It does not relax that specification. The Go implementation is pre-1.0; conformance phase names are evidence axes, and no feature may be advertised as conformant until its shared vectors pass in both Go and TypeScript.
 
 ---
 
@@ -18,12 +18,12 @@ This document is the Go language-binding contract for `SPEC.md`, `SPEC-SQLITE.md
    github.com/EpicQuest-Studios/tenant-db/go
    ```
 
-2. Go **1.26** is the minimum supported toolchain. CI must test Go 1.26 and the current stable Go release once CI is wired. Language or standard-library features newer than the declared minimum may not be used unless the minimum is changed in the same reviewed change.
-3. `core` has **zero external dependencies** in Phase 0 and uses only the Go standard library.
+2. Go **1.26** is the minimum supported toolchain. CI currently tests Go 1.26 and Go 1.27. Language or standard-library features newer than the declared minimum may not be used unless the minimum is changed in the same reviewed change.
+3. `core` has **zero external dependencies** and uses only the Go standard library.
 4. Driver posture:
-   - No SQLite or PostgreSQL driver is certified or imported in Phase 0.
-   - The intended initial SQLite driver is `modernc.org/sqlite`; its exact version is pinned in `go.mod` when the Phase 1 SQLite package is introduced. Driver capabilities common to both language bindings are verified before dependent features are advertised.
-   - The intended initial PostgreSQL driver is `github.com/jackc/pgx/v5` with `pgxpool`; its exact version is pinned when the PostgreSQL backend is introduced. `database/sql` bridging is used only where required by the schema-reconciler SPI or an explicitly certified adapter boundary.
+   - The certified SQLite driver is `modernc.org/sqlite`; its exact version is pinned in `go.mod`. Driver capabilities common to both language bindings are verified before dependent features are advertised.
+   - The certified PostgreSQL driver is `github.com/jackc/pgx/v5` with `pgxpool`; its exact version is pinned in `go.mod`. `database/sql` bridging is used only where required by the schema-reconciler SPI or an explicitly certified adapter boundary.
+   - PostgreSQL SQL admission uses `github.com/pganalyze/pg_query_go/v6` inside the PostgreSQL backend boundary; zstd streaming support uses `github.com/klauspost/compress/zstd` outside `core`.
    - Other drivers are non-conforming until separately certified against the shared vectors.
 5. `schema-reconciler` integration uses `github.com/EpicQuest-Studios/schema-reconciler/go` at the immutable pseudo-version `v0.0.0-20261201183637-a04155fae900` (upstream commit `a04155fae900c3d4b7ea22ecdaf94fe0f278ee50`, the reviewed post-`v0.11.0` source containing the SQLite dialect). The upstream `v0.11.0` tag is a repository-root tag rather than the nested-module tag `go/v...` required by Go semantic import versioning, so `v0.11.0` cannot be fetched for this module through the default Go module proxy (`unknown revision go/v0.11.0`). The pseudo-version is cryptographically pinned in `go.sum`; no sibling checkout, `replace` directive, `go.work` file, or committed Go `vendor/` tree is required for the standalone repository build. Once upstream publishes a proper nested-module semantic-version tag, the dependency must move to that semver in one reviewed change.
 6. Kubernetes, orchestrator, etcd/Consul, and cloud-vendor SDKs are forbidden in portable packages. Optional adapters depend inward only and may become separate packages or nested modules when dependency weight justifies it.
@@ -32,7 +32,7 @@ This document is the Go language-binding contract for `SPEC.md`, `SPEC-SQLITE.md
 
 ## 2. Package structure and public API shape
 
-The Phase 0 package DAG is:
+The package DAG is:
 
 ```text
 core
@@ -50,19 +50,20 @@ core
 
 Packages currently present:
 
-| Package | Phase 0 content |
+| Package | Current public content |
 |---|---|
 | `core` | identifiers, canonical JSON, records/enums, errors, call/page types, `tdba1`/`tdbtar1`, SPI ports |
-| `sqlite` | skeleton only; no driver import |
-| `postgres` | skeleton only; no driver import |
-| `ownership` | skeleton only |
-| `placement` | skeleton only |
-| `transfer` | skeleton only |
-| `routing` | skeleton only |
-| `reconciler` | skeleton only |
-| `controlplane` | skeleton only |
+| `sqlite` | embedded SQLite engine, handle lifecycle, transactions, backup, provisioning, metadata, logical export, local registry |
+| `postgres` | PostgreSQL runtime/control/migrator adapters, RLS/SCHEMA enforcement, lifecycle/privacy/artifact operations, registry implementations |
+| `ownership` | ownership access validation and failover helpers |
+| `placement` | namespace geometry, hashing, and resolution |
+| `transfer` | local filesystem and S3-compatible artifact transports plus movement-state helpers |
+| `routing` | tenant routing and authenticated forwarding primitives |
+| `reconciler` | schema-reconciler integration hooks |
+| `controlplane` | standalone composition, lifecycle/archive/export/delete/restore/privacy, movement, redistribution, failover, registry recovery |
+| `k8s` | optional Kubernetes adapter; portable packages compile without it |
 | `tck` | shared-vector runner, fake clock, deterministic barriers, failure injection |
-| `conformance` | package-boundary tests |
+| `conformance` | package-boundary and security conformance tests |
 
 Public identifiers follow normal Go initialisms (`TenantID` aliases are provided), while the normative spec spellings such as `TenantId`, `DatabaseId`, and `ParseTenantId` remain available where needed for cross-language traceability. Canonical JSON field names remain exactly the camelCase names in `SPEC.md`; Go field names never alter wire names.
 
@@ -81,7 +82,7 @@ Public identifiers follow normal Go initialisms (`TenantID` aliases are provided
 5. `context.Canceled` maps to typed `CANCELLED`; `context.DeadlineExceeded` maps to typed `DEADLINE_EXCEEDED`. The latter is used only when the operation enforced its own time bound, not merely when a caller abandoned a result channel.
 6. Cancellation before start prevents side effects. Cancellation during execution is best-effort interruption; durable operation/placement/lifecycle records govern recovery. A committed control-plane CAS is never rolled back merely because the caller disappeared.
 7. Streaming artifact readers/writers check cancellation at chunk boundaries. Go cannot forcibly interrupt every third-party blocking `io.Reader`/`io.Writer`; adapters must therefore use cancellation-aware transports. Chunk-boundary cancellation is still mandatory and conformance-tested.
-8. Runtime lifecycle for phases that expose managers follows `SPEC.md` §7.3: construction is side-effect-light, `Start`/`Close` are idempotent, operations after close fail with `DATABASE_CLOSED` or the documented terminal error using that stable code, and close waits for scoped callbacks subject to a close deadline.
+8. Runtime lifecycle for implementations that expose managers follows `SPEC.md` §7.3: construction is side-effect-light, `Start`/`Close` are idempotent, operations after close fail with `DATABASE_CLOSED` or the documented terminal error using that stable code, and close waits for scoped callbacks subject to a close deadline.
 
 ---
 
@@ -130,7 +131,7 @@ The optional wire member `cause` is a nested typed-error object when the direct 
 {"code":"STALE_EPOCH","op":"ownership.cas","retryable":true,"message":"newer epoch exists"}
 ```
 
-Arbitrary untyped Go/application causes remain internal to `errors.Is`/`errors.As` traversal and are not wire-serialized, because unrestricted messages and object graphs can leak SQL, bind values, tenant data, or secrets. The original Phase 0 Go array-chain representation is not accepted when decoding; array-form `cause` values are rejected cleanly. Stable machine handling keys on top-level `code` and structured details.
+Arbitrary untyped Go/application causes remain internal to `errors.Is`/`errors.As` traversal and are not wire-serialized, because unrestricted messages and object graphs can leak SQL, bind values, tenant data, or secrets. The original early-draft Go array-chain representation is not accepted when decoding; array-form `cause` values are rejected cleanly. Stable machine handling keys on top-level `code` and structured details.
 
 ---
 
@@ -154,11 +155,11 @@ Arbitrary untyped Go/application causes remain internal to `errors.Is`/`errors.A
 
 ## 6. `database/sql`, drivers, pinning, and row scoping
 
-These rules are normative for Phase 1+ engine implementations.
+These rules are normative for the SQLite and PostgreSQL engine implementations.
 
 1. SQLite tenant databases use one correctness profile per logical database: `MaxOpenConns(1)` and `MaxIdleConns(1)` when accessed through `database/sql`, or an equivalent single-connection pinned executor. Multi-connection accidental write serialization is not a substitute for explicit transaction ownership.
 2. Operations requiring pinning use a scoped `*sql.Conn` or driver-native equivalent. A tenant operation never silently migrates between physical connections inside one transactional unit.
-3. PostgreSQL QUERY uses `pgxpool` acquisition plus a pinned connection for every tenant-scoped operation, including single-statement reads. Transaction-local tenant context is set and reset exactly as specified in `SPEC-PG.md`; pooled connections with dirty state are discarded rather than reused.
+3. PostgreSQL QUERY uses `pgxpool` acquisition plus a pinned connection for every tenant-scoped operation, including single-statement reads. Transaction-local tenant context is set and reset exactly as specified in `SPEC.md` §18; pooled connections with dirty state are discarded rather than reused.
 4. Rows/iterators are scoped values. They must be closed by the owning API before transaction completion or callback return. Close errors participate in operation outcome. No row object may escape the scoped callback unless explicitly documented as detached and fully materialized.
 5. Query construction never concatenates raw `TenantId` or tenant-controlled values into SQL. Identifiers are centrally validated/quoted. Bind values are forbidden in logs/traces/audit.
 6. Arbitrary raw SQL in SQLite QUERY mode is privileged trusted SQL only and must use a name that cannot be mistaken for tenant-safe scoped access. Tenant-safe access uses constrained repository/data-access methods that mechanically apply tenant predicates.
@@ -168,7 +169,7 @@ These rules are normative for Phase 1+ engine implementations.
 
 ## 7. Transactions, nesting, read-only operations, and raw SQL
 
-The exact engine implementation is introduced after Phase 0, but the binding rules are fixed now:
+The implemented SQLite and PostgreSQL engines follow these binding rules:
 
 1. Public transaction APIs accept context and serializable options. Options are not closures and must distinguish:
    - read-write versus explicitly read-only transactions;

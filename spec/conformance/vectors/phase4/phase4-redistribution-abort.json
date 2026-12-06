@@ -1,5 +1,5 @@
 {
-  "specRef": "SPEC.md \u00a75.10,11;SPEC-SQLITE.md \u00a710",
+  "specRef": "SPEC.md \u00a7\u00a75.10,11,17.10",
   "phase": "phase4",
   "capability": "sqlite-ownership-movement-redistribution",
   "mode": "embedded",

@@ -21,7 +21,7 @@ const (
 )
 
 // Config controls the embedded SQLite correctness profile. The defaults are
-// mandatory starting bounds from SPEC-SQLITE.md rather than tuning hints.
+// mandatory starting bounds from SPEC.md §17.5.3 rather than tuning hints.
 type Config struct {
 	StorageRoot             string
 	MaxOpenDatabases        int

@@ -65,7 +65,7 @@ type tenantAdmission struct {
 	schemaName          string
 }
 
-// admitStrict performs the mandatory SPEC-PG §2.3 sequence inside the already
+// admitStrict performs the mandatory SPEC.md §18.2.3 sequence inside the already
 // started transaction. The lock is transaction-scoped and therefore cannot be
 // released early by session-level pg_advisory_unlock_all().
 func admitStrict(ctx context.Context, tx pgx.Tx, key core.TenantKey, isolation core.IsolationMode) (*tenantAdmission, error) {

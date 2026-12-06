@@ -32,7 +32,7 @@ func (v BackupMethod) Validate() error {
 }
 
 // IntegrityLevel is the ordered artifact/restore validation level in
-// SPEC-SQLITE.md §9.6.
+// SPEC.md §17.9.6.
 type IntegrityLevel string
 
 const (

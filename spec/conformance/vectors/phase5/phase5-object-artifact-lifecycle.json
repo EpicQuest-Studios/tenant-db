@@ -1,6 +1,6 @@
 [
   {
-    "specRef": "SPEC.md \u00a7\u00a78.6-8.8,10.2-10.4,11.7;SPEC-SQLITE.md \u00a77;SPEC-PG.md distributed-registry requirements",
+    "specRef": "SPEC.md \u00a7\u00a78.2,8.6-8.8,10.2-10.4,11.7,13.3,17.7,18.2",
     "phase": "phase5",
     "capability": "multi-vm-portable",
     "mode": "embedded",

@@ -1,7 +1,7 @@
 [
   {
     "id": "TDB-SQL1-REC-001",
-    "specRef": "SPEC-SQLITE.md \u00a7\u00a73-9; SPEC.md \u00a7\u00a78,12",
+    "specRef": "SPEC.md \u00a7\u00a78,12,17.3-17.9",
     "phase": "sqlite-1",
     "capability": "sqlite-safety",
     "mode": "sqlite-database",
@@ -35,7 +35,7 @@
   },
   {
     "id": "TDB-SQL1-REC-002",
-    "specRef": "SPEC-SQLITE.md \u00a7\u00a73-9; SPEC.md \u00a7\u00a78,12",
+    "specRef": "SPEC.md \u00a7\u00a78,12,17.3-17.9",
     "phase": "sqlite-1",
     "capability": "sqlite-safety",
     "mode": "sqlite-database",
@@ -68,7 +68,7 @@
   },
   {
     "id": "TDB-SQL1-REC-003",
-    "specRef": "SPEC-SQLITE.md \u00a7\u00a73-9; SPEC.md \u00a7\u00a78,12",
+    "specRef": "SPEC.md \u00a7\u00a78,12,17.3-17.9",
     "phase": "sqlite-1",
     "capability": "sqlite-safety",
     "mode": "sqlite-database",
@@ -110,7 +110,7 @@
   },
   {
     "id": "TDB-SQL1-REC-004",
-    "specRef": "SPEC-SQLITE.md \u00a7\u00a73-9; SPEC.md \u00a7\u00a78,12",
+    "specRef": "SPEC.md \u00a7\u00a78,12,17.3-17.9",
     "phase": "sqlite-1",
     "capability": "sqlite-safety",
     "mode": "sqlite-database",
@@ -144,7 +144,7 @@
   },
   {
     "id": "TDB-SQL1-REC-005",
-    "specRef": "SPEC-SQLITE.md \u00a7\u00a73-9; SPEC.md \u00a7\u00a78,12",
+    "specRef": "SPEC.md \u00a7\u00a78,12,17.3-17.9",
     "phase": "sqlite-1",
     "capability": "sqlite-safety",
     "mode": "sqlite-database",

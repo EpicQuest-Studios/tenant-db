@@ -1,7 +1,7 @@
 [
   {
     "id": "TDB-SQL1-TX-001",
-    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "specRef": "SPEC.md §§8,12,17.3-17.9",
     "phase": "sqlite-1",
     "capability": "sqlite-safety",
     "mode": "sqlite-database",
@@ -36,7 +36,7 @@
   },
   {
     "id": "TDB-SQL1-TX-002",
-    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "specRef": "SPEC.md §§8,12,17.3-17.9",
     "phase": "sqlite-1",
     "capability": "sqlite-safety",
     "mode": "sqlite-database",
@@ -70,7 +70,7 @@
   },
   {
     "id": "TDB-SQL1-TX-003",
-    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "specRef": "SPEC.md §§8,12,17.3-17.9",
     "phase": "sqlite-1",
     "capability": "sqlite-safety",
     "mode": "sqlite-database",
@@ -104,7 +104,7 @@
   },
   {
     "id": "TDB-SQL1-TX-004",
-    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "specRef": "SPEC.md §§8,12,17.3-17.9",
     "phase": "sqlite-1",
     "capability": "sqlite-safety",
     "mode": "sqlite-database",
@@ -138,7 +138,7 @@
   },
   {
     "id": "TDB-SQL1-VAL-001",
-    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "specRef": "SPEC.md §§8,12,17.3-17.9",
     "phase": "sqlite-1",
     "capability": "sqlite-safety",
     "mode": "sqlite-database",
@@ -171,7 +171,7 @@
   },
   {
     "id": "TDB-SQL1-VAL-002",
-    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "specRef": "SPEC.md §§8,12,17.3-17.9",
     "phase": "sqlite-1",
     "capability": "sqlite-safety",
     "mode": "sqlite-database",

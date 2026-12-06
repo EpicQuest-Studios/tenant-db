@@ -90,7 +90,7 @@ type AcquireRequest struct {
 	Validator  AccessValidator
 }
 
-// DrainReport is the SPEC-SQLITE drain evidence shape.
+// DrainReport is the SPEC.md §17.5.2 drain evidence shape.
 type DrainReport struct {
 	DatabaseID          core.DatabaseId `json:"databaseId"`
 	Generation          int64           `json:"generation"`
@@ -106,7 +106,7 @@ type DrainReport struct {
 	ErrorCode           string          `json:"errorCode,omitempty"`
 }
 
-// CloseReport is the SPEC-SQLITE close verification evidence shape.
+// CloseReport is the SPEC.md §17.5.2 close verification evidence shape.
 type CloseReport struct {
 	DatabaseID          core.DatabaseId `json:"databaseId"`
 	Generation          int64           `json:"generation"`

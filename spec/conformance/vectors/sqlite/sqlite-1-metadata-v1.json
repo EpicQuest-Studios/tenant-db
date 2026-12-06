@@ -1,7 +1,7 @@
 [
   {
     "id": "TDB-SQL1-META-001",
-    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "specRef": "SPEC.md §§8,12,17.3-17.9",
     "phase": "sqlite-1",
     "capability": "sqlite-safety",
     "mode": "sqlite-database",
@@ -37,7 +37,7 @@
   },
   {
     "id": "TDB-SQL1-META-002",
-    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "specRef": "SPEC.md §§8,12,17.3-17.9",
     "phase": "sqlite-1",
     "capability": "sqlite-safety",
     "mode": "sqlite-database",
@@ -70,7 +70,7 @@
   },
   {
     "id": "TDB-SQL1-META-003",
-    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "specRef": "SPEC.md §§8,12,17.3-17.9",
     "phase": "sqlite-1",
     "capability": "sqlite-safety",
     "mode": "sqlite-database",
@@ -103,7 +103,7 @@
   },
   {
     "id": "TDB-SQL1-META-004",
-    "specRef": "SPEC-SQLITE.md §§3-9; SPEC.md §§8,12",
+    "specRef": "SPEC.md §§8,12,17.3-17.9",
     "phase": "sqlite-1",
     "capability": "sqlite-safety",
     "mode": "sqlite-database",

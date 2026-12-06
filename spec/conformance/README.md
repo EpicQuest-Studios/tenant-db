@@ -11,13 +11,12 @@ spec/conformance/
   report-schema.json
   traceability.md
   vectors/
-    core/       # backend-neutral core-0 vectors
-    sqlite/     # later SQLite engine phases
-    postgres/   # later PostgreSQL engine phases
-    ownership/  # later ownership/fencing phases
-    movement/   # later movement/redistribution phases
-    lifecycle/  # later lifecycle/archive/export phases
-    privacy/    # later privacy/erasure phases
+    core/       # backend-neutral core serialization/error/cancellation/artifact vectors
+    sqlite/     # sqlite-1 engine, metadata, handle, transaction, and reconciler vectors
+    sqlite2/    # sqlite-2 lifecycle, artifact, restore, crash-recovery, and privacy vectors
+    postgres/   # postgres-3 runtime/control/RLS/SCHEMA/lifecycle vectors
+    phase4/     # ownership, movement, and redistribution vectors
+    phase5/     # multi-machine registry, object-transport, failover, and recovery vectors
 ```
 
 A `.json` file may contain either one vector object or an array of vector objects. Arrays are used only to keep closely related vectors in one file; every vector still has its own stable `id` and independent applicability matrix. `vector-schema.json` is a JSON Schema 2020-12 document for that file shape.
@@ -30,7 +29,7 @@ Every vector has exactly these top-level fields:
 |---|---|
 | `id` | Stable test ID such as `TDB-CORE0-SER-001` |
 | `specRef` | Normative reference, for example `SPEC.md §7.2` |
-| `phase` | Phase/capability gate; currently `core-0` for the shared skeleton |
+| `phase` | Phase/evidence gate: `core-0`, `sqlite-1`, `sqlite-2`, `postgres-3`, `phase4`, or `phase5` |
 | `capability` | Fine-grained capability name used for reporting and selection |
 | `mode` | `not-applicable`, one isolation mode, or `all` |
 | `backend` | `backend-neutral`, `sqlite`, `postgres`, `registry`, `transport`, `replication`, or `all` |
@@ -64,7 +63,7 @@ A runner may skip a vector only when the matrix does not select that runner or w
 
 ## Operation vocabulary
 
-The core-0 TypeScript TCK implements these language-neutral operations:
+The core-0 portable serialization/error/cancellation/artifact vocabulary includes these language-neutral operations:
 
 | Operation | Purpose |
 |---|---|
@@ -87,7 +86,7 @@ The core-0 TypeScript TCK implements these language-neutral operations:
 
 Concurrency vectors must use deterministic barriers/gates and failure injection. They must not use sleeps, random scheduling, wall-clock timeouts, or hidden mutation shared between cases. Time-dependent behavior uses a fake clock with explicit advancement. Failure injection is ordered and count-based, so replaying the same vector produces exactly the same failure sequence.
 
-The TypeScript harness exposes `DeterministicBarrier`, `DeterministicGate`, `FakeClock`, and `FailureInjector` through `@epicquest-studios/tenant-db/testing`. The Go harness is required to provide the same semantics with language-idiomatic types.
+The TypeScript harness exposes `DeterministicBarrier`, `DeterministicGate`, `FakeClock`, and `FailureInjector` through `@epicquest-studios/tenant-db/testing`. The Go harness provides the same semantics with language-idiomatic types. Engine-specific suites add operation discriminators for provisioning, runtime admission, backup/export/restore, erasure, ownership, movement, object storage, failover, and recovery; the vector JSON files remain the authoritative operation inputs.
 
 ## Artifact goldens
 
@@ -115,8 +114,8 @@ Runners produce the normalized report contract defined exactly by `report-schema
   "reportVersion": 1,
   "phase": "core-0",
   "status": "pass",
-  "vectorCount": 84,
-  "passed": 84,
+  "vectorCount": 91,
+  "passed": 91,
   "failed": 0,
   "skipped": 0,
   "outcomes": []
@@ -129,4 +128,4 @@ Outcome comparison is canonical structural equality, not object key ordering. Re
 
 ## Traceability
 
-`traceability.md` maps specification sections to stable core-0 IDs. Every future vector PR must update that matrix in the same commit as the vector.
+`traceability.md` maps specification sections to stable IDs across every implemented phase. Every vector change must update that matrix in the same commit as the vector.
