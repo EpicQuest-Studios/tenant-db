@@ -1,0 +1,50 @@
+[
+  {
+    "specRef": "SPEC.md \u00a7\u00a75.8-5.10,8.3-8.5,10.2-10.4,11;SPEC-SQLITE.md \u00a7\u00a710,12",
+    "phase": "phase4",
+    "capability": "sqlite-ownership-movement-redistribution",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "local-multi-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "id": "TDB-PHASE4-EPOCH-FENCING-01",
+    "operations": [
+      {
+        "op": "ready"
+      },
+      {
+        "op": "validate-owner"
+      },
+      {
+        "op": "validate-stale-owner"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "durable": true
+          }
+        },
+        {
+          "status": "ok",
+          "value": {
+            "owner": true,
+            "epoch": 1
+          }
+        },
+        {
+          "status": "error",
+          "error": {
+            "code": "STALE_EPOCH"
+          }
+        }
+      ]
+    }
+  }
+]

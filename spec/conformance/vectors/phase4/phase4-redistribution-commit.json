@@ -1,0 +1,31 @@
+{
+  "specRef": "SPEC.md \u00a75.10,11;SPEC-SQLITE.md \u00a710",
+  "phase": "phase4",
+  "capability": "sqlite-ownership-movement-redistribution",
+  "mode": "embedded",
+  "backend": "sqlite",
+  "deploymentProfile": "local-multi-process",
+  "languages": [
+    "typescript",
+    "go"
+  ],
+  "setup": {},
+  "id": "TDB-PHASE4-BATCH-COMMIT-01",
+  "operations": [
+    {
+      "op": "redistribution-batch-commit"
+    }
+  ],
+  "expected": {
+    "results": [
+      {
+        "status": "ok",
+        "value": {
+          "state": "committed",
+          "owner": "instance-b",
+          "barrierCleared": true
+        }
+      }
+    ]
+  }
+}

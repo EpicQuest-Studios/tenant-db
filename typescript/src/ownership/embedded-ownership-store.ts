@@ -73,8 +73,9 @@ function cloneWithCodec<T>(codec: CodecLike<T>, record: T): T {
   return codec.deserialize(codec.serialize(record));
 }
 
-function materializePatchValue(current: unknown, value: unknown): unknown {
-  if (typeof current === "bigint") {
+const BIGINT_PATCH_FIELDS = new Set(["ownerEpoch", "writeFenceSequence", "generation", "assignmentGeneration", "bytesCopied"]);
+function materializePatchValue(current: unknown, value: unknown, key?: string): unknown {
+  if (typeof current === "bigint" || (key !== undefined && BIGINT_PATCH_FIELDS.has(key) && typeof value === "string")) {
     if (typeof value !== "string" || !/^(?:0|-?[1-9]\d*)$/.test(value)) {
       throw new TypeError("bigint transition patch values must use canonical decimal strings");
     }
@@ -113,7 +114,7 @@ function applyStoreTransition<T extends VersionedRecord>(
       if (value === null && key in mutable) {
         delete mutable[key];
       } else {
-        mutable[key] = materializePatchValue(mutable[key], value);
+        mutable[key] = materializePatchValue(mutable[key], value, key);
       }
     }
   }
@@ -550,101 +551,134 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
   }
 
   async commitMovement(commitRequest: MovementCommitRequest, options?: CallOptions): Promise<MovementCommitResult> {
-    assertOperationCanStart(options, "EmbeddedOwnershipStore.commitMovement");
-    const movement = this.movements.get(commitRequest.movementId);
-    if (movement === undefined) throw registryNotFound("EmbeddedOwnershipStore.commitMovement");
-    const placement = this.placements.get(movement.databaseId);
-    if (placement === undefined) throw registryNotFound("EmbeddedOwnershipStore.commitMovement");
-    if (movement.state === "completed") {
-      return {
-        movement: cloneWithCodec(movementRecordCodec, movement),
-        placement: cloneWithCodec(placementRecordCodec, placement),
-        terminal: true,
-        committedAt: movement.updatedAt,
+    const op = "EmbeddedOwnershipStore.commitMovement";
+    assertOperationCanStart(options, op);
+    return this.writeTransaction(() => {
+      const movement = this.movements.get(commitRequest.movementId);
+      if (movement === undefined) throw registryNotFound(op);
+      const placement = this.placements.get(movement.databaseId);
+      if (placement === undefined) throw registryNotFound(op);
+      if (movement.state === "completed") {
+        return { movement: cloneWithCodec(movementRecordCodec, movement), placement: cloneWithCodec(placementRecordCodec, placement), terminal: true, committedAt: movement.updatedAt };
+      }
+      if (movement.recordVersion !== commitRequest.expectedMovementRecordVersion
+          || placement.recordVersion !== commitRequest.expectedPlacementRecordVersion
+          || movement.state !== "switching") {
+        throw registryConflict(op, "movement commit preconditions were not met", movement.recordVersion);
+      }
+      if (placement.ownerInstanceId !== movement.sourceInstanceId || placement.ownerEpoch !== movement.sourceOwnerEpoch
+          || placement.targetInstanceId !== movement.targetInstanceId || placement.activeMovementId !== movement.movementId) {
+        throw registryConflict(op, "movement no longer owns the placement switch precondition", placement.recordVersion);
+      }
+      if (movement.schemaFreezeId === undefined || placement.schemaFreezeId !== movement.schemaFreezeId) {
+        throw registryConflict(op, "durable schema freeze evidence is missing or mismatched", movement.recordVersion);
+      }
+      if (movement.kind !== "restore-failover" && (movement.writeFenceId === undefined || placement.writeFenceId !== movement.writeFenceId)) {
+        throw registryConflict(op, "durable write fence evidence is missing or mismatched", movement.recordVersion);
+      }
+      if (movement.kind === "same-storage-handoff") {
+        const close = movement.evidence?.verifiedClose as JsonObject | undefined;
+        if (close?.closeVerified !== true && close?.outcome !== "verified-closed") {
+          throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "same-storage handoff requires verified-close evidence before commit" });
+        }
+      } else {
+        const finalArtifactId = commitRequest.finalArtifactId ?? movement.finalArtifactId;
+        if (finalArtifactId === undefined || finalArtifactId === movement.prefetchArtifactId) {
+          throw new TenantDbError("TRANSFER_FAILED", { op, backend: "registry", retryable: false, message: "prefetch or missing artifacts can never satisfy movement commit" });
+        }
+        if (movement.evidence?.finalArtifactCompletePostFreeze !== true || movement.evidence?.targetVerificationComplete !== true) {
+          throw new TenantDbError("TRANSFER_FAILED", { op, backend: "registry", retryable: false, message: "post-freeze artifact and target verification evidence must precede commit" });
+        }
+      }
+      const committedAt = nowTimestamp();
+      const nextMovement = cloneWithCodec(movementRecordCodec, {
+        ...movement,
+        state: "completed",
+        finalArtifactId: commitRequest.finalArtifactId ?? movement.finalArtifactId,
+        updatedAt: committedAt,
+        recordVersion: movement.recordVersion + 1n,
+      } as MovementRecord);
+      const patch: Record<string, unknown> = {
+        ...placement,
+        ownerInstanceId: movement.targetInstanceId,
+        ownerEpoch: placement.ownerEpoch + 1n,
+        state: commitRequest.targetState,
+        dataReadiness: commitRequest.targetDataReadiness,
+        updatedAt: committedAt,
+        recordVersion: placement.recordVersion + 1n,
       };
-    }
-    if (movement.recordVersion !== commitRequest.expectedMovementRecordVersion
-        || placement.recordVersion !== commitRequest.expectedPlacementRecordVersion
-        || movement.state !== "switching") {
-      throw registryConflict("EmbeddedOwnershipStore.commitMovement", "movement commit preconditions were not met", movement.recordVersion);
-    }
-    const committedAt = nowTimestamp();
-    const nextMovement = cloneWithCodec(movementRecordCodec, {
-      ...movement,
-      state: "completed",
-      finalArtifactId: commitRequest.finalArtifactId ?? movement.finalArtifactId,
-      updatedAt: committedAt,
-      recordVersion: movement.recordVersion + 1n,
-    } as MovementRecord);
-    const patch: Record<string, unknown> = {
-      ...placement,
-      ownerInstanceId: movement.targetInstanceId,
-      ownerEpoch: placement.ownerEpoch + 1n,
-      state: commitRequest.targetState,
-      dataReadiness: commitRequest.targetDataReadiness,
-      updatedAt: committedAt,
-      recordVersion: placement.recordVersion + 1n,
-    };
-    delete patch.targetInstanceId;
-    delete patch.activeMovementId;
-    delete patch.writeFenceId;
-    delete patch.writeFenceSequence;
-    delete patch.schemaFreezeId;
-    const nextPlacement = cloneWithCodec(placementRecordCodec, patch as unknown as PlacementRecord);
-    this.writeTransaction(() => {
-      this.updatePersistedRecordCas("movements", nextMovement.movementId, commitRequest.expectedMovementRecordVersion, movementRecordCodec, nextMovement, "EmbeddedOwnershipStore.commitMovement");
-      this.updatePersistedRecordCas("placements", nextPlacement.databaseId, commitRequest.expectedPlacementRecordVersion, placementRecordCodec, nextPlacement, "EmbeddedOwnershipStore.commitMovement");
+      delete patch.targetInstanceId;
+      delete patch.activeMovementId;
+      delete patch.writeFenceId;
+      delete patch.writeFenceSequence;
+      delete patch.schemaFreezeId;
+      delete patch.activationBarrierBatchId;
+      const nextPlacement = cloneWithCodec(placementRecordCodec, patch as unknown as PlacementRecord);
+      this.updatePersistedRecordCas("movements", nextMovement.movementId, commitRequest.expectedMovementRecordVersion, movementRecordCodec, nextMovement, op);
+      this.updatePersistedRecordCas("placements", nextPlacement.databaseId, commitRequest.expectedPlacementRecordVersion, placementRecordCodec, nextPlacement, op);
       this.movements.set(nextMovement.movementId, nextMovement);
       this.placements.set(nextPlacement.databaseId, nextPlacement);
+      return { movement: nextMovement, placement: nextPlacement, terminal: true, committedAt };
     });
-    return { movement: nextMovement, placement: nextPlacement, terminal: true, committedAt };
   }
 
   async commitShardBatch(batchCommitRequest: ShardBatchCommitRequest, options?: CallOptions): Promise<ShardBatchCommitResult> {
-    assertOperationCanStart(options, "EmbeddedOwnershipStore.commitShardBatch");
-    const batch = this.shardMovementBatches.get(batchCommitRequest.batchId);
-    if (batch === undefined) throw registryNotFound("EmbeddedOwnershipStore.commitShardBatch");
-    const assignmentKeyValue = assignmentKey("", batch.firstShardId);
-    void assignmentKeyValue;
-    if (batch.recordVersion !== batchCommitRequest.expectedBatchRecordVersion) {
-      throw registryConflict("EmbeddedOwnershipStore.commitShardBatch", "shard batch version did not match", batch.recordVersion);
-    }
-    let assignment: ShardAssignment | undefined;
-    for (const candidate of this.shardAssignments.values()) {
-      if (candidate.shardId === batch.firstShardId && candidate.generation === batch.assignmentGeneration) {
-        assignment = candidate;
-        break;
+    const op = "EmbeddedOwnershipStore.commitShardBatch";
+    assertOperationCanStart(options, op);
+    return this.writeTransaction(() => {
+      const batch = this.shardMovementBatches.get(batchCommitRequest.batchId);
+      if (batch === undefined) throw registryNotFound(op);
+      if (batch.state === "committed") {
+        const first = [...this.shardAssignments.values()].find((candidate) => candidate.shardId === batch.firstShardId);
+        if (first !== undefined) return { batch: cloneWithCodec(shardMovementBatchCodec, batch), assignment: cloneWithCodec(shardAssignmentCodec, first), committedAt: batch.updatedAt };
       }
-    }
-    if (assignment === undefined) throw registryNotFound("EmbeddedOwnershipStore.commitShardBatch");
-    if (assignment.recordVersion !== batchCommitRequest.expectedAssignmentRecordVersion) {
-      throw registryConflict("EmbeddedOwnershipStore.commitShardBatch", "shard assignment version did not match", assignment.recordVersion);
-    }
-    const committedAt = nowTimestamp();
-    const nextBatch = cloneWithCodec(shardMovementBatchCodec, {
-      ...batch,
-      state: "committed",
-      updatedAt: committedAt,
-      recordVersion: batch.recordVersion + 1n,
-    } as ShardMovementBatch);
-    const assignmentPatch: Record<string, unknown> = {
-      ...assignment,
-      ownerInstanceId: batch.targetInstanceId,
-      state: "active",
-      generation: assignment.generation + 1n,
-      updatedAt: committedAt,
-      recordVersion: assignment.recordVersion + 1n,
-    };
-    delete assignmentPatch.activeBatchId;
-    delete assignmentPatch.targetInstanceId;
-    const nextAssignment = cloneWithCodec(shardAssignmentCodec, assignmentPatch as unknown as ShardAssignment);
-    this.writeTransaction(() => {
-      this.updatePersistedRecordCas("shard_movement_batches", nextBatch.batchId, batchCommitRequest.expectedBatchRecordVersion, shardMovementBatchCodec, nextBatch, "EmbeddedOwnershipStore.commitShardBatch");
-      this.updatePersistedRecordCas("shard_assignments", assignmentKey(nextAssignment.namespaceId, nextAssignment.shardId), batchCommitRequest.expectedAssignmentRecordVersion, shardAssignmentCodec, nextAssignment, "EmbeddedOwnershipStore.commitShardBatch");
+      if (batch.recordVersion !== batchCommitRequest.expectedBatchRecordVersion || batch.state !== "completing") {
+        throw registryConflict(op, "shard batch commit requires the exact completing batch version", batch.recordVersion);
+      }
+      if (!batch.items.every((item) => item.directProvisioned || item.state === "completed")) {
+        throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: true, message: "shard batch cannot commit before every movement item completes" });
+      }
+      let namespaceId: string | undefined;
+      for (const candidate of this.shardAssignments.values()) if (candidate.shardId === batch.firstShardId) { namespaceId = candidate.namespaceId; break; }
+      if (namespaceId === undefined) throw registryNotFound(op);
+      const assignments: ShardAssignment[] = [];
+      for (let shard: number = batch.firstShardId; shard < batch.firstShardId + batch.shardCount; shard += 1) {
+        const shardId = shard as VirtualShardId;
+        const assignment = this.shardAssignments.get(assignmentKey(namespaceId, shardId));
+        if (assignment === undefined || assignment.generation !== batch.assignmentGeneration || assignment.activeBatchId !== batch.batchId || assignment.targetInstanceId !== batch.targetInstanceId) {
+          throw registryConflict(op, "shard assignment group no longer matches the batch commit precondition", assignment?.recordVersion);
+        }
+        assignments.push(assignment);
+      }
+      const firstAssignment = assignments[0];
+      if (firstAssignment === undefined || firstAssignment.recordVersion !== batchCommitRequest.expectedAssignmentRecordVersion) {
+        throw registryConflict(op, "first shard assignment version did not match", firstAssignment?.recordVersion);
+      }
+      const committedAt = nowTimestamp();
+      const nextBatch = cloneWithCodec(shardMovementBatchCodec, { ...batch, state: "committed", updatedAt: committedAt, recordVersion: batch.recordVersion + 1n } as ShardMovementBatch);
+      this.updatePersistedRecordCas("shard_movement_batches", nextBatch.batchId, batchCommitRequest.expectedBatchRecordVersion, shardMovementBatchCodec, nextBatch, op);
+      let nextFirst: ShardAssignment | undefined;
+      for (const assignment of assignments) {
+        const patch: Record<string, unknown> = { ...assignment, ownerInstanceId: batch.targetInstanceId, state: "active", generation: assignment.generation + 1n, updatedAt: committedAt, recordVersion: assignment.recordVersion + 1n };
+        delete patch.activeBatchId;
+        delete patch.targetInstanceId;
+        const nextAssignment = cloneWithCodec(shardAssignmentCodec, patch as unknown as ShardAssignment);
+        this.updatePersistedRecordCas("shard_assignments", assignmentKey(namespaceId, nextAssignment.shardId), assignment.recordVersion, shardAssignmentCodec, nextAssignment, op);
+        this.shardAssignments.set(assignmentKey(namespaceId, nextAssignment.shardId), nextAssignment);
+        if (nextAssignment.shardId === batch.firstShardId) nextFirst = nextAssignment;
+      }
+      for (const [databaseId, placement] of [...this.placements.entries()]) {
+        if (placement.activationBarrierBatchId !== batch.batchId) continue;
+        const patch: Record<string, unknown> = { ...placement, updatedAt: committedAt, recordVersion: placement.recordVersion + 1n };
+        delete patch.activationBarrierBatchId;
+        const nextPlacement = cloneWithCodec(placementRecordCodec, patch as unknown as PlacementRecord);
+        this.updatePersistedRecordCas("placements", databaseId, placement.recordVersion, placementRecordCodec, nextPlacement, op);
+        this.placements.set(databaseId, nextPlacement);
+      }
       this.shardMovementBatches.set(nextBatch.batchId, nextBatch);
-      this.shardAssignments.set(assignmentKey(nextAssignment.namespaceId, nextAssignment.shardId), nextAssignment);
+      if (nextFirst === undefined) throw registryNotFound(op);
+      return { batch: nextBatch, assignment: nextFirst, committedAt };
     });
-    return { batch: nextBatch, assignment: nextAssignment, committedAt };
   }
 
   private createIdempotent<T>(scope: string, key: string, recordTable: string, recordKey: string, create: () => T, lookup: (key: string) => T | undefined): T {

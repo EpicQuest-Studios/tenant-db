@@ -1,0 +1,264 @@
+import type { JsonObject } from "../core/canonical-json.js";
+import { TenantDbError } from "../core/errors.js";
+import { createUuidV7, type DatabaseId, type InstanceId, type TenantKey } from "../core/ids.js";
+import type { ArtifactCoverage, ArtifactPurpose, MovementKind, MovementRecord, MovementState, PlacementRecord } from "../core/records.js";
+import { epochMillisecondsToTimestamp, type UtcTimestamp } from "../core/timestamps.js";
+import type { DatabaseLifecyclePort, InstanceDirectory, OwnershipStore } from "../core/ports.js";
+import { assertFinalArtifactActivationEvidence, assertMovementTransition, assertPrefetchArtifactNonAuthoritative, hasNoCommitProof, isNonterminalMovementState } from "../transfer/movement-state.js";
+
+export interface MovementArtifactEvidence {
+  readonly artifactId: string;
+  readonly manifestSha256: string;
+  readonly payloadSha256?: string;
+  readonly byteLength: bigint;
+  readonly purpose: ArtifactPurpose;
+  readonly coverage: ArtifactCoverage;
+  readonly movementId: string;
+  readonly writeFenceId?: string;
+}
+
+export interface MovementDataPlane {
+  createArtifact(movement: MovementRecord, placement: PlacementRecord, coverage: "prefetch-nonauthoritative" | "complete-post-freeze"): Promise<MovementArtifactEvidence>;
+  stageTarget(movement: MovementRecord, artifact: MovementArtifactEvidence): Promise<JsonObject>;
+  verifyTarget(movement: MovementRecord, artifact: MovementArtifactEvidence, staging: JsonObject): Promise<JsonObject>;
+  cleanupTarget(movement: MovementRecord): Promise<void>;
+  quarantineSourceAfterCommit(movement: MovementRecord): Promise<void>;
+}
+
+export interface StartMovementRequest {
+  readonly movementId?: string;
+  readonly databaseId: DatabaseId;
+  readonly tenantKey: TenantKey;
+  readonly targetInstanceId: InstanceId;
+  readonly kind: MovementKind;
+  readonly reason: string;
+  readonly batchId?: string;
+  readonly skipPrefetch?: boolean;
+  readonly sourceParticipation?: "participating-source" | "attested-source-death";
+  readonly attestationEvidence?: JsonObject;
+}
+
+export interface MovementControllerOptions {
+  readonly ownershipStore: OwnershipStore;
+  readonly lifecycle: DatabaseLifecyclePort;
+  readonly dataPlane: MovementDataPlane;
+  readonly instanceDirectory?: InstanceDirectory;
+  readonly now?: () => UtcTimestamp;
+  readonly id?: () => string;
+}
+
+const opname = "controlplane.movement";
+function nowIso(): UtcTimestamp { return epochMillisecondsToTimestamp(Date.now()); }
+function movementError(message: string, retryable = false): TenantDbError { return new TenantDbError("MOVEMENT_BLOCKED", { op: opname, backend: "registry", retryable, message }); }
+function asEvidence(value: JsonObject | undefined): JsonObject { return value ?? {}; }
+
+/** Durable, crash-recoverable movement state machine. Registry CAS transitions are authoritative. */
+export class MovementController {
+  private readonly now: () => UtcTimestamp;
+  private readonly id: () => string;
+  constructor(private readonly options: MovementControllerOptions) {
+    this.now = options.now ?? nowIso;
+    this.id = options.id ?? createUuidV7;
+  }
+
+  async startMovement(request: StartMovementRequest, idempotencyKey: string): Promise<MovementRecord> {
+    const store = this.options.ownershipStore;
+    const placement = await store.resolvePlacement(request.databaseId);
+    if (placement.tenantKey !== request.tenantKey) throw movementError("tenant/database identity does not match placement");
+    if (placement.activeMovementId !== undefined) throw movementError("placement already has an active movement", true);
+    if (!["active", "moving-out"].includes(placement.state)) throw movementError(`placement state ${placement.state} cannot start movement`);
+    if (placement.activationBarrierBatchId !== undefined) throw movementError("activation-barred placement cannot move");
+    const participation = request.sourceParticipation ?? "participating-source";
+    if (participation === "attested-source-death" && request.attestationEvidence === undefined) {
+      throw movementError("restore failover requires explicit operator/orchestrator source-death attestation");
+    }
+    if (request.kind === "same-storage-handoff") {
+      if (this.options.instanceDirectory === undefined || !(await this.options.instanceDirectory.isStorageCompatible(placement.ownerInstanceId, request.targetInstanceId))) {
+        throw movementError("same-storage handoff requires exact same-storage attachment");
+      }
+    }
+    const created = this.now();
+    return store.createMovement({
+      movementId: request.movementId ?? this.id(), idempotencyKey, databaseId: request.databaseId, shardId: placement.shardId,
+      kind: request.kind, state: "planned", sourceInstanceId: placement.ownerInstanceId, targetInstanceId: request.targetInstanceId,
+      sourceOwnerEpoch: placement.ownerEpoch, sourceParticipation: participation,
+      evidence: request.skipPrefetch === true ? { prefetchSkipped: true } : {}, ...(request.batchId === undefined ? {} : { batchId: request.batchId }),
+      createdAt: created, updatedAt: created, recordVersion: 1n,
+    } as MovementRecord, idempotencyKey);
+  }
+
+  async runMovement(movementId: string): Promise<MovementRecord> {
+    for (let guard = 0; guard < 64; guard += 1) {
+      const movement = await this.options.ownershipStore.getMovement(movementId);
+      if (!isNonterminalMovementState(movement.state)) return movement;
+      await this.advanceMovement(movementId);
+    }
+    throw movementError("movement did not converge within the deterministic transition bound", true);
+  }
+
+  async advanceMovement(movementId: string): Promise<MovementRecord> {
+    const movement = await this.options.ownershipStore.getMovement(movementId);
+    switch (movement.state) {
+      case "planned": return this.casState(movement, "planned", { targetState: "initiated" }, async () => {
+        const placement = await this.options.ownershipStore.resolvePlacement(movement.databaseId);
+        await this.options.ownershipStore.compareAndSwapPlacement(movement.databaseId, placement.recordVersion, {
+          kind: "state-transition", actorRef: "movement-controller", reason: movement?.movementId ?? "movement", expectedState: placement.state, targetState: "moving-out",
+          patch: { activeMovementId: movement.movementId, targetInstanceId: movement.targetInstanceId } as JsonObject,
+        });
+      });
+      case "initiated": return this.freezeSchemaAndContinue(movement);
+      case "prefetching": return this.prefetch(movement);
+      case "quiescing": return this.quiesce(movement);
+      case "final-copying": return this.finalCopy(movement);
+      case "handoff-closing": return this.handoffClose(movement);
+      case "verifying": return this.verify(movement);
+      case "switching": return this.commit(movement);
+      case "aborting": return this.finishAbort(movement);
+      default: return movement;
+    }
+  }
+
+  private async casState(movement: MovementRecord, expected: MovementState, transition: { targetState: MovementState; patch?: JsonObject; evidence?: JsonObject }, before?: () => Promise<void>): Promise<MovementRecord> {
+    assertMovementTransition({ ...movement, state: expected } as MovementRecord, transition.targetState, opname);
+    if (before !== undefined) await before();
+    return this.options.ownershipStore.compareAndSwapMovement(movement.movementId, movement.recordVersion, {
+      kind: "state-transition", actorRef: "movement-controller", reason: movement?.movementId ?? "movement", expectedState: expected, targetState: transition.targetState,
+      ...(transition.patch === undefined ? {} : { patch: transition.patch }), ...(transition.evidence === undefined ? {} : { evidence: { ...asEvidence(movement.evidence), ...transition.evidence } }),
+    });
+  }
+
+  private async freezeSchemaAndContinue(movement: MovementRecord): Promise<MovementRecord> {
+    const placement = await this.options.ownershipStore.resolvePlacement(movement.databaseId);
+    const schemaFreezeId = movement.schemaFreezeId ?? this.id();
+    await this.options.ownershipStore.compareAndSwapPlacement(movement.databaseId, placement.recordVersion, {
+      kind: "state-transition", actorRef: "movement-controller", reason: movement?.movementId ?? "movement", expectedState: "moving-out", patch: { schemaFreezeId } as JsonObject,
+    });
+    const nextState = movement.kind === "same-storage-handoff" || movement.evidence?.prefetchSkipped === true ? "quiescing" : "prefetching";
+    return this.casState({ ...movement, state: "initiated", schemaFreezeId } as MovementRecord, "initiated", { targetState: nextState, patch: { schemaFreezeId } as JsonObject, evidence: { schemaFrozen: true } });
+  }
+
+  private async prefetch(movement: MovementRecord): Promise<MovementRecord> {
+    const placement = await this.options.ownershipStore.resolvePlacement(movement.databaseId);
+    const artifact = await this.options.dataPlane.createArtifact(movement, placement, "prefetch-nonauthoritative");
+    assertPrefetchArtifactNonAuthoritative(artifact, opname);
+    if (artifact.movementId !== movement.movementId) throw new TenantDbError("TRANSFER_FAILED", { op: opname, backend: "transport", retryable: false, message: "prefetch artifact movement binding mismatch" });
+    return this.casState(movement, "prefetching", {
+      targetState: "quiescing", patch: { prefetchArtifactId: artifact.artifactId, bytesCopied: artifact.byteLength.toString() } as JsonObject,
+      evidence: { prefetchArtifactComplete: true, prefetchArtifactSha256: artifact.manifestSha256 },
+    });
+  }
+
+  private async quiesce(movement: MovementRecord): Promise<MovementRecord> {
+    if (movement.sourceParticipation === "attested-source-death") throw movementError("copy movement cannot be quiesced through a dead source; use restore-failover evidence");
+    const placement = await this.options.ownershipStore.resolvePlacement(movement.databaseId);
+    const fence = await this.options.lifecycle.freezeWrites(movement.databaseId, movement.movementId);
+    if (fence.ownerEpoch !== placement.ownerEpoch) throw movementError("write fence ownership epoch evidence mismatch");
+    await this.options.ownershipStore.compareAndSwapPlacement(movement.databaseId, placement.recordVersion, {
+      kind: "state-transition", actorRef: "movement-controller", reason: movement.movementId, expectedState: "moving-out", targetState: "quiesced",
+      patch: { writeFenceId: fence.fenceId, writeFenceSequence: fence.fenceSequence.toString() } as JsonObject,
+    });
+    const drainToken = await this.options.lifecycle.beginDrain(movement.databaseId, "movement", 30_000);
+    const drain = await this.options.lifecycle.awaitDrain(drainToken);
+    await this.options.lifecycle.cancelExpiredLeases(drainToken);
+    const after = await this.options.lifecycle.awaitDrain(drainToken);
+    if (!after.zeroLeasesReached) throw movementError("drain evidence did not reach zero leases", true);
+    const checkpoint = await this.options.lifecycle.checkpointAfterDrain(movement.databaseId, "truncate");
+    if (!checkpoint.checkpointed) throw new TenantDbError("TRANSFER_FAILED", { op: opname, backend: "sqlite", retryable: true, message: "post-drain checkpoint did not complete" });
+    const targetState = movement.kind === "same-storage-handoff" ? "handoff-closing" : "final-copying";
+    return this.casState(movement, "quiescing", {
+      targetState, patch: { writeFenceId: fence.fenceId } as JsonObject,
+      evidence: { writeFenceAcquired: true, writeFenceSequence: fence.fenceSequence.toString(), drainReport: { ...drain, generation: drain.generation.toString(), durationMs: drain.durationMs.toString() } as unknown as JsonObject, checkpointComplete: true },
+    });
+  }
+
+  private async finalCopy(movement: MovementRecord): Promise<MovementRecord> {
+    const placement = await this.options.ownershipStore.resolvePlacement(movement.databaseId);
+    if (placement.writeFenceId !== movement.writeFenceId) throw movementError("source write fence disappeared before final copy");
+    const artifact = await this.options.dataPlane.createArtifact(movement, placement, "complete-post-freeze");
+    assertFinalArtifactActivationEvidence({ ...artifact, expectedMovementId: movement.movementId, ...(movement.writeFenceId === undefined ? {} : { expectedWriteFenceId: movement.writeFenceId }) }, opname);
+    const staging = await this.options.dataPlane.stageTarget(movement, artifact);
+    return this.casState(movement, "final-copying", {
+      targetState: "verifying", patch: { finalArtifactId: artifact.artifactId, bytesCopied: artifact.byteLength.toString() } as JsonObject,
+      evidence: { finalArtifactCompletePostFreeze: true, finalArtifactSha256: artifact.manifestSha256, targetStaging: staging },
+    });
+  }
+
+  private async handoffClose(movement: MovementRecord): Promise<MovementRecord> {
+    if (movement.writeFenceId === undefined) throw movementError("same-storage handoff cannot close before durable fencing");
+    const close = await this.options.lifecycle.closeAndVerify(movement.databaseId);
+    const verified = close.closeVerified === true && close.outcome === "verified-closed";
+    if (!verified) throw movementError("same-storage handoff close was not verified; target activation is forbidden");
+    return this.casState(movement, "handoff-closing", { targetState: "verifying", evidence: { verifiedClose: { ...close, generation: close.generation.toString() } as unknown as JsonObject } });
+  }
+
+  private async verify(movement: MovementRecord): Promise<MovementRecord> {
+    if (movement.kind === "same-storage-handoff") {
+      if ((movement.evidence?.verifiedClose as JsonObject | undefined)?.closeVerified !== true) throw movementError("verified close evidence missing");
+      return this.casState(movement, "verifying", { targetState: "switching", evidence: { targetVerificationComplete: true } });
+    }
+    const placement = await this.options.ownershipStore.resolvePlacement(movement.databaseId);
+    if (movement.finalArtifactId === undefined) throw movementError("final artifact missing");
+    const artifact = { artifactId: movement.finalArtifactId, manifestSha256: String(movement.evidence?.finalArtifactSha256 ?? ""), byteLength: movement.bytesCopied, purpose: "movement-final", coverage: "complete-post-freeze", movementId: movement.movementId, ...(movement.writeFenceId === undefined ? {} : { writeFenceId: movement.writeFenceId }) } as MovementArtifactEvidence;
+    const verification = await this.options.dataPlane.verifyTarget(movement, artifact, (movement.evidence?.targetStaging as JsonObject | undefined) ?? {});
+    if (verification.verified !== true) throw movementError("target verification evidence is not affirmative");
+    void placement;
+    return this.casState(movement, "verifying", { targetState: "switching", evidence: { targetVerificationComplete: true, targetVerification: verification } });
+  }
+
+  private async commit(movement: MovementRecord): Promise<MovementRecord> {
+    const placement = await this.options.ownershipStore.resolvePlacement(movement.databaseId);
+    const result = await this.options.ownershipStore.commitMovement({
+      movementId: movement.movementId,
+      expectedMovementRecordVersion: movement.recordVersion,
+      expectedPlacementRecordVersion: placement.recordVersion,
+      targetState: "active",
+      targetDataReadiness: movement.kind === "same-storage-handoff" ? "handoff-closed" : "copy-verified",
+      ...(movement.finalArtifactId === undefined ? {} : { finalArtifactId: movement.finalArtifactId }),
+      ...(movement.writeFenceId === undefined ? {} : { writeFenceId: movement.writeFenceId }),
+      ...(movement.schemaFreezeId === undefined ? {} : { schemaFreezeId: movement.schemaFreezeId }),
+      ...(movement.evidence?.verifiedClose === undefined ? {} : { handoffCloseEvidence: movement.evidence.verifiedClose as JsonObject }),
+    });
+    if (movement.kind !== "same-storage-handoff") await this.options.dataPlane.quarantineSourceAfterCommit(result.movement).catch(() => undefined);
+    return result.movement;
+  }
+
+  async abortMovement(movementId: string, reason: string): Promise<MovementRecord> {
+    const movement = await this.options.ownershipStore.getMovement(movementId);
+    if (!isNonterminalMovementState(movement.state)) return movement;
+    if (movement.state !== "aborting") {
+      return this.options.ownershipStore.compareAndSwapMovement(movementId, movement.recordVersion, { kind: "terminal", actorRef: "movement-controller", reason, targetState: "aborting", evidence: { ...asEvidence(movement.evidence), abortReason: reason } });
+    }
+    return movement;
+  }
+
+  /** Completes abort only after registry state proves the commit never landed; ambiguity blocks. */
+  async finishAbort(movement: MovementRecord): Promise<MovementRecord> {
+    const current = await this.options.ownershipStore.getMovement(movement.movementId);
+    const placement = await this.options.ownershipStore.resolvePlacement(movement.databaseId);
+    const proof = hasNoCommitProof({
+      movementState: current.state, placementOwnerInstanceId: placement.ownerInstanceId, sourceInstanceId: current.sourceInstanceId,
+      placementOwnerEpoch: placement.ownerEpoch, sourceOwnerEpoch: current.sourceOwnerEpoch,
+      ...(placement.activeMovementId === undefined ? {} : { activeMovementId: placement.activeMovementId }), movementId: current.movementId,
+    });
+    if (!proof) {
+      return this.options.ownershipStore.compareAndSwapMovement(current.movementId, current.recordVersion, { kind: "state-transition", actorRef: "movement-controller", reason: movement?.movementId ?? "movement", expectedState: "aborting", targetState: "blocked", evidence: { ...asEvidence(current.evidence), blockedReason: "commit outcome ambiguous; terminal lookup/operator resolution required" } });
+    }
+    if (current.writeFenceId !== undefined) await this.options.lifecycle.releaseWriteFence(current.writeFenceId, "movement abort after no-commit proof");
+    await this.options.dataPlane.cleanupTarget(current).catch(() => undefined);
+    await this.options.ownershipStore.compareAndSwapPlacement(current.databaseId, placement.recordVersion, {
+      kind: "state-transition", actorRef: "movement-controller", reason: movement?.movementId ?? "movement", expectedState: placement.state, targetState: "active",
+      patch: { activeMovementId: null, targetInstanceId: null, writeFenceId: null, writeFenceSequence: null, schemaFreezeId: null } as JsonObject,
+    });
+    const latest = await this.options.ownershipStore.getMovement(current.movementId);
+    return this.options.ownershipStore.compareAndSwapMovement(latest.movementId, latest.recordVersion, { kind: "state-transition", actorRef: "movement-controller", reason: movement?.movementId ?? "movement", expectedState: "aborting", targetState: "aborted", evidence: { ...asEvidence(latest.evidence), noCommitProof: true, fenceReleased: true } });
+  }
+
+  async recoverMovement(movementId: string): Promise<MovementRecord> {
+    const movement = await this.options.ownershipStore.getMovement(movementId);
+    if (movement.state === "switching" || movement.state === "verifying") {
+      const placement = await this.options.ownershipStore.resolvePlacement(movement.databaseId);
+      if (placement.ownerInstanceId === movement.targetInstanceId && placement.ownerEpoch > movement.sourceOwnerEpoch) return movement;
+    }
+    return this.advanceMovement(movementId);
+  }
+}

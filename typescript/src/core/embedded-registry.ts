@@ -15,7 +15,8 @@ export type EmbeddedRegistryTable =
   | "placements"
   | "movements"
   | "redistribution_plans"
-  | "shard_movement_batches";
+  | "shard_movement_batches"
+  | "instance_records";
 
 export interface EmbeddedRegistryIdempotencyEntry {
   readonly scope: string;

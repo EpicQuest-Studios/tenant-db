@@ -2,7 +2,7 @@
   "applicationId": "1414415426",
   "metadataSchemaSqlSha256": "758db5fe6a287536949ef6864b8539f454dd3f86b3928fd7e21e251cef7bebd7",
   "metadataUserVersion": "1",
-  "registrySchemaSqlSha256": "574aa3a5dbb9cd61486af32dee5f665e88515050f109855b2fcc2015a3b77ab2",
+  "registrySchemaSqlSha256": "443462c7a440a1949853d7ffd5c52daa5007ce1b7a8a85555fc01b2e87bc92d2",
   "registrySchemaVersion": "1",
   "registryUserVersion": "1",
   "metadataIdentityColumns": [
@@ -54,7 +54,8 @@
     "placements",
     "movements",
     "redistribution_plans",
-    "shard_movement_batches"
+    "shard_movement_batches",
+    "instance_records"
   ],
   "registryRecordColumns": [
     "record_key",

@@ -1,0 +1,34 @@
+[
+  {
+    "specRef": "SPEC.md \u00a7\u00a75.8-5.10,8.3-8.5,10.2-10.4,11;SPEC-SQLITE.md \u00a7\u00a710,12",
+    "phase": "phase4",
+    "capability": "sqlite-ownership-movement-redistribution",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "local-multi-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "id": "TDB-PHASE4-ABORT-NOCOMMIT-01",
+    "operations": [
+      {
+        "op": "abort-after-no-commit-proof"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "aborted",
+            "placementState": "active",
+            "fenceReleased": true,
+            "epoch": 1
+          }
+        }
+      ]
+    }
+  }
+]

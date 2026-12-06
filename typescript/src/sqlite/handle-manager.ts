@@ -3,7 +3,7 @@ import { type CallOptions, assertOperationCanStart } from "../core/call-options.
 import type { JsonObject } from "../core/canonical-json.js";
 import { TenantDbError } from "../core/errors.js";
 import type { DatabaseId } from "../core/ids.js";
-import type { CloseReport, DrainReport, DrainToken } from "../core/ports.js";
+import type { CheckpointReport, CloseReport, DrainReport, DrainToken, WriteFence } from "../core/ports.js";
 import { epochMillisecondsToTimestamp } from "../core/timestamps.js";
 import { sidecarState, type SqliteFileSetPaths } from "./path-safety.js";
 import type { PoolReport, SqliteBackend, SqliteCloseWorkerResult, SqliteHandleState, SqliteLeaseType, SqliteOpenDatabaseRequest, SqliteEngineOptions, HandleReport } from "./types.js";
@@ -53,6 +53,8 @@ interface HandleEntry {
   openCursors: number;
   closeAttempted: boolean;
   closeVerified: boolean;
+  activeFenceId?: string;
+  fenceSequence: bigint;
   zeroLeaseWaiters: (() => void)[];
   idleTimer?: NodeJS.Timeout;
 }
@@ -115,7 +117,7 @@ export class SqliteHandleManager {
     const entry: HandleEntry = {
       databaseId, generation, state: "opening", path, leases: new Map(), leasesByType: new Map(), openPromise,
       openResolve: resolveOpen, openReject: rejectOpen, createdAtMs: Date.now(), lastUsedAtMs: Date.now(),
-      ...(ownerEpoch === undefined ? {} : { ownerEpoch }), statementCacheEntries: 0, openCursors: 0, closeAttempted: false, closeVerified: false, zeroLeaseWaiters: [],
+      ...(ownerEpoch === undefined ? {} : { ownerEpoch }), statementCacheEntries: 0, openCursors: 0, closeAttempted: false, closeVerified: false, fenceSequence: 0n, zeroLeaseWaiters: [],
       ...(this.backend.workerIndexFor(databaseId) === undefined ? {} : { workerIndex: this.backend.workerIndexFor(databaseId)! }),
     };
     this.entries.set(databaseId, entry);
@@ -143,7 +145,7 @@ export class SqliteHandleManager {
   acquire(databaseId: DatabaseId, type: SqliteLeaseType, op: string, expectedGeneration?: bigint): SqliteLease {
     const entry = this.entries.get(databaseId);
     if (entry === undefined) throw leaseError(op, "closed");
-    if (entry.state !== "active") throw leaseError(op, entry.state);
+    if (entry.state !== "active" && !(entry.state === "fenced" && type === "backup")) throw leaseError(op, entry.state);
     if (expectedGeneration !== undefined && entry.generation !== expectedGeneration) throw leaseError(op, "closed");
     const lease = new SqliteLease(randomUUID(), type, databaseId, entry.generation, (released) => this.release(entry, released));
     entry.leases.set(lease.id, lease);
@@ -233,6 +235,46 @@ export class SqliteHandleManager {
     }
     const report = this.drainReport(entry, token, started, undefined);
     return { ...report, cancelledLeaseCount: report.cancelledLeaseCount + cancelled };
+  }
+
+
+  /** Freeze new tenant-visible work for a movement. Protocol-owned backup leases remain admitted. */
+  async freezeWrites(databaseId: DatabaseId, movementId?: string, options?: CallOptions): Promise<WriteFence> {
+    assertOperationCanStart(options, "sqlite.handle.freezeWrites");
+    const entry = this.entries.get(databaseId);
+    if (entry === undefined) throw leaseError("sqlite.handle.freezeWrites", "closed");
+    if (entry.state !== "active" && entry.state !== "draining" && entry.state !== "fenced") throw leaseError("sqlite.handle.freezeWrites", entry.state);
+    if (entry.activeFenceId !== undefined && entry.state === "fenced") {
+      const existing = this.entries.get(databaseId);
+      return { fenceId: entry.activeFenceId, databaseId, ownerEpoch: existing?.ownerEpoch ?? entry.ownerEpoch ?? 0n, ...(movementId === undefined ? {} : { movementId }), fenceSequence: entry.fenceSequence, scope: "application-writes-and-tenantdb-content", state: "active", createdAt: nowIso() };
+    }
+    entry.state = "fenced";
+    entry.fenceSequence += 1n;
+    entry.activeFenceId = randomUUID();
+    if (entry.idleTimer !== undefined) clearTimeout(entry.idleTimer);
+    return { fenceId: entry.activeFenceId, databaseId, ownerEpoch: entry.ownerEpoch ?? 0n, ...(movementId === undefined ? {} : { movementId }), fenceSequence: entry.fenceSequence, scope: "application-writes-and-tenantdb-content", state: "active", createdAt: nowIso() };
+  }
+
+  async releaseWriteFence(writeFenceId: string, reason: string, options?: CallOptions): Promise<WriteFence> {
+    assertOperationCanStart(options, "sqlite.handle.releaseWriteFence");
+    void reason;
+    const entry = [...this.entries.values()].find((candidate) => candidate.activeFenceId === writeFenceId);
+    if (entry === undefined) throw leaseError("sqlite.handle.releaseWriteFence", "closed");
+    const fence: WriteFence = { fenceId: writeFenceId, databaseId: entry.databaseId, ownerEpoch: entry.ownerEpoch ?? 0n, fenceSequence: entry.fenceSequence, scope: "application-writes-and-tenantdb-content", state: "released", createdAt: nowIso(), releasedAt: nowIso() };
+    delete entry.activeFenceId;
+    if (entry.state === "fenced") {
+      entry.state = "active";
+      if (entry.leases.size === 0) this.scheduleIdleClose(entry);
+    }
+    return fence;
+  }
+
+  async checkpointAfterDrain(databaseId: DatabaseId, mode: string, options?: CallOptions): Promise<CheckpointReport> {
+    assertOperationCanStart(options, "sqlite.handle.checkpointAfterDrain");
+    const entry = this.entries.get(databaseId);
+    if (entry === undefined) return { databaseId, mode, checkpointed: true, evidence: { absentHandle: true } };
+    const result = await this.backend.invoke<{ busy: boolean; walFrames?: bigint; checkpointedFrames?: bigint }>({ kind: "checkpoint", databaseId, generation: entry.generation, mode: mode === "truncate" ? "truncate" : "full" });
+    return { databaseId, mode, checkpointed: result.busy !== true, evidence: { ...(result.walFrames === undefined ? {} : { walFrames: result.walFrames.toString() }), ...(result.checkpointedFrames === undefined ? {} : { checkpointedFrames: result.checkpointedFrames.toString() }) } };
   }
 
   async closeAndVerify(databaseId: DatabaseId, options?: CallOptions): Promise<CloseReport> {

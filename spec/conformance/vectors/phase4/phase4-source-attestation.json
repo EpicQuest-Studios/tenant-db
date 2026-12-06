@@ -1,0 +1,31 @@
+[
+  {
+    "specRef": "SPEC.md \u00a7\u00a75.8-5.10,8.3-8.5,10.2-10.4,11;SPEC-SQLITE.md \u00a7\u00a710,12",
+    "phase": "phase4",
+    "capability": "sqlite-ownership-movement-redistribution",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "local-multi-process",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "id": "TDB-PHASE4-SOURCE-ATTESTATION-01",
+    "operations": [
+      {
+        "op": "source-death-requires-attestation"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "error",
+          "error": {
+            "code": "MOVEMENT_BLOCKED"
+          }
+        }
+      ]
+    }
+  }
+]
