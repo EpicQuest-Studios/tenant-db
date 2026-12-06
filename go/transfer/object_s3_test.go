@@ -67,6 +67,12 @@ func (f *fakeS3) handler(t *testing.T) http.Handler {
 			w.WriteHeader(200)
 			return
 		}
+		if r.Method == http.MethodPut && r.Header.Get("x-amz-copy-source") == "" && !r.URL.Query().Has("partNumber") && !r.URL.Query().Has("uploadId") {
+			body, _ := io.ReadAll(r.Body)
+			f.objects[key] = append([]byte(nil), body...)
+			w.WriteHeader(200)
+			return
+		}
 		if r.Method == http.MethodPut && r.Header.Get("x-amz-copy-source") != "" {
 			source := strings.TrimPrefix(strings.TrimPrefix(r.Header.Get("x-amz-copy-source"), "/bucket"), "/")
 			body, ok := f.objects[source]

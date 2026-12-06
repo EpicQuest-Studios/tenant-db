@@ -94,6 +94,12 @@ func objectKey(id core.ArtifactId) (string, error) {
 	}
 	return "artifacts/" + string(id) + ".tdba", nil
 }
+func manifestKey(id core.ArtifactId) (string, error) {
+	if err := id.Validate(); err != nil {
+		return "", err
+	}
+	return "artifacts/" + string(id) + ".manifest.json", nil
+}
 func stagingPrefix(id core.ArtifactId) string { return "staging/" + string(id) + "/" }
 
 func locatorString(loc core.ArtifactLocator, key string) string {
@@ -101,10 +107,16 @@ func locatorString(loc core.ArtifactLocator, key string) string {
 	return v
 }
 
-func (t *ObjectTransport) locator(id core.ArtifactId, key string, version *ObjectVersion) core.ArtifactLocator {
+func (t *ObjectTransport) locator(id core.ArtifactId, key string, version *ObjectVersion, manifestVersion *ObjectVersion) core.ArtifactLocator {
 	out := core.ArtifactLocator{"transport": "object-storage", "backend": t.backend.Name(), "artifactId": string(id), "key": key}
+	if sidecar, err := manifestKey(id); err == nil {
+		out["manifestKey"] = sidecar
+	}
 	if version != nil && version.VersionId != "" {
 		out["versionId"] = version.VersionId
+	}
+	if manifestVersion != nil && manifestVersion.VersionId != "" {
+		out["manifestVersionId"] = manifestVersion.VersionId
 	}
 	return out
 }
@@ -124,6 +136,12 @@ func (t *ObjectTransport) keyForLocator(locator core.ArtifactLocator) (string, s
 	}
 	if key != expected {
 		return "", "", "", fmt.Errorf("object artifact key does not match artifact id")
+	}
+	if supplied := locatorString(locator, "manifestKey"); supplied != "" {
+		expectedManifest, err := manifestKey(id)
+		if err != nil || supplied != expectedManifest {
+			return "", "", "", fmt.Errorf("object manifest key does not match artifact id")
+		}
 	}
 	return key, locatorString(locator, "versionId"), id, nil
 }
@@ -266,8 +284,53 @@ func (t *ObjectTransport) PutArtifact(ctx context.Context, manifest core.TenantA
 	if finalDigest != digest || finalLen != total {
 		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, "transfer.object.put", "published artifact independent verification failed", false)
 	}
+	// Publish the canonical manifest sidecar beside the flat envelope object.
+	// It is canonical JSON, measured from the round-tripped manifest supplied by
+	// the envelope writer, and copied create-only through the same collision-safe
+	// staging discipline as the artifact bytes.
+	manifestBytes, err := core.MarshalCanonical(manifest)
+	if err != nil {
+		return nil, err
+	}
+	sidecarKey, err := manifestKey(manifest.ArtifactId)
+	if err != nil {
+		return nil, err
+	}
+	stagingManifestKey := stagingPrefix(manifest.ArtifactId) + "manifest.json"
+	if _, err := t.backend.PutObject(ctx, stagingManifestKey, manifestBytes); err != nil {
+		return nil, err
+	}
+	var publishedManifest *ObjectVersion
+	if existing, headErr := t.backend.HeadObject(ctx, sidecarKey, ""); headErr == nil {
+		publishedManifest = existing
+	} else if errors.Is(headErr, core.ErrRecordNotFound) {
+		publishedManifest, err = t.backend.CopyObject(ctx, stagingManifestKey, sidecarKey, true)
+		if err != nil && !core.IsCode(err, core.ErrorCodeRegistryConflict) {
+			return nil, err
+		}
+		if publishedManifest == nil {
+			publishedManifest, err = t.backend.HeadObject(ctx, sidecarKey, "")
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		return nil, headErr
+	}
+	mr, _, err := t.backend.GetObject(ctx, sidecarKey, publishedManifest.VersionId)
+	if err != nil {
+		return nil, err
+	}
+	publishedManifestBytes, readErr := io.ReadAll(mr)
+	closeErr = mr.Close()
+	if err := errors.Join(readErr, closeErr); err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(publishedManifestBytes, manifestBytes) {
+		return nil, core.NewError(core.ErrorCodeArtifactCorrupt, "transfer.object.put", "published manifest sidecar does not match canonical manifest", false)
+	}
 	_ = t.deleteAllVersions(ctx, stagingPrefix(manifest.ArtifactId))
-	return t.locator(manifest.ArtifactId, finalKey, published), nil
+	return t.locator(manifest.ArtifactId, finalKey, published, publishedManifest), nil
 }
 
 func readErrIfNotEOF(err error) error {
@@ -290,6 +353,25 @@ func (t *ObjectTransport) GetArtifact(ctx context.Context, locator core.Artifact
 	closeErr := probe.Close()
 	if readErr != nil {
 		return nil, nil, errors.Join(readErr, closeErr)
+	}
+	if sidecar := locatorString(locator, "manifestKey"); sidecar != "" {
+		mr, _, sidecarErr := t.backend.GetObject(ctx, sidecar, locatorString(locator, "manifestVersionId"))
+		if sidecarErr == nil {
+			data, readErr := io.ReadAll(mr)
+			closeErr := mr.Close()
+			if err := errors.Join(readErr, closeErr); err != nil {
+				return nil, nil, err
+			}
+			var sidecarManifest core.TenantArtifactManifest
+			if err := core.UnmarshalCanonical(data, &sidecarManifest); err != nil {
+				return nil, nil, core.NewError(core.ErrorCodeArtifactCorrupt, "transfer.object.get", "manifest sidecar is not canonical artifact manifest JSON", false).WithCause(err)
+			}
+			if sidecarManifest.ArtifactId != manifest.ArtifactId || sidecarManifest.FormatVersion != manifest.FormatVersion || sidecarManifest.Envelope != manifest.Envelope || sidecarManifest.Purpose != manifest.Purpose || sidecarManifest.Coverage != manifest.Coverage {
+				return nil, nil, core.NewError(core.ErrorCodeArtifactCorrupt, "transfer.object.get", "manifest sidecar identity does not match immutable envelope header", false)
+			}
+		} else if !errors.Is(sidecarErr, core.ErrRecordNotFound) {
+			return nil, nil, sidecarErr
+		}
 	}
 	stream, _, err := t.backend.GetObject(ctx, key, version)
 	if err != nil {
@@ -364,6 +446,13 @@ func (t *ObjectTransport) DeleteArtifact(ctx context.Context, locator core.Artif
 	versions, err := t.backend.ListObjectVersions(ctx, key)
 	if err != nil {
 		return nil, err
+	}
+	if sidecar := locatorString(locator, "manifestKey"); sidecar != "" {
+		manifestVersions, err := t.backend.ListObjectVersions(ctx, sidecar)
+		if err != nil {
+			return nil, err
+		}
+		versions = append(versions, manifestVersions...)
 	}
 	staging, err := t.backend.ListObjectVersions(ctx, stagingPrefix(id))
 	if err != nil {

@@ -219,6 +219,18 @@ func (w *RegistryRecoveryWorkflow) RebuildRegistry(ctx context.Context) (*Regist
 				if _, err := w.OwnershipStore.CompareAndSwapPlacement(ctx, databaseID, placement.RecordVersion, core.Transition{ActorRef: "registry-recovery-workflow", Reason: "registry rebuild " + rebuildID, ExpectedState: string(placement.State), TargetState: string(core.PlacementQuarantined), Evidence: patch}); err != nil {
 					return nil, err
 				}
+			} else {
+				if authoritative.TenantKey == nil {
+					return nil, recoveryConflict("ambiguous scan evidence cannot create quarantine placement without tenant identity")
+				}
+				// Registry loss must still leave a durable fail-closed authority
+				// row. The claimant identity is recovery lineage, not serving
+				// authority: quarantined/unknown readiness prevents use until an
+				// operator resolves the immutable ambiguity evidence.
+				record := core.PlacementRecord{DatabaseId: databaseID, TenantKey: authoritative.TenantKey, ShardId: authoritative.ShardId, OwnerInstanceId: authoritative.InstanceId, OwnerEpoch: safeEpoch, PlacementGeneration: &safeGeneration, State: core.PlacementQuarantined, DataReadiness: core.DataReadinessUnknown, StorageUri: authoritative.StorageUri, SchemaFingerprint: authoritative.SchemaFingerprint, UpdatedAt: w.now(), RecordVersion: 1}
+				if _, err := w.OwnershipStore.CreatePlacement(ctx, record, "registry-rebuild-ambiguous:"+rebuildID+":"+string(databaseID)); err != nil {
+					return nil, err
+				}
 			}
 			quarantined++
 			actions = append(actions, action)

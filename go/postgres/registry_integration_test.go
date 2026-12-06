@@ -86,7 +86,7 @@ func createActivePlacement(t *testing.T, ctx context.Context, s *Registry, datab
 func TestPostgreSQLRegistryInstanceAndTenantDirectory(t *testing.T) {
 	ctx := context.Background()
 	store := openRegistryIntegrationStore(t)
-	first := registerRegistryInstance(t, ctx, store, "instance-a", "volume-a")
+	first := registerRegistryInstance(t, ctx, store, "instance-a", "file://"+t.TempDir())
 	if first.RecordVersion != 1 {
 		t.Fatalf("unexpected first instance version: %d", first.RecordVersion)
 	}
@@ -163,6 +163,11 @@ func prepareCommittedMovementFixture(t *testing.T, ctx context.Context, store *R
 			t.Fatalf("fence movement: %v", err)
 		}
 		current, placementVersion, fenceSequence = fenced, fencedPlacement.RecordVersion, fencedPlacement.WriteFenceSequence
+		artifact.Locator["metadata"] = map[string]any{"purpose": string(artifact.Purpose), "coverage": string(artifact.Coverage), "movementId": string(movementID), "writeFenceId": string(writeFence), "writeFenceSequence": *fenceSequence}
+		artifact.RecordVersion = 2
+		if _, err := store.PutArtifactRecord(ctx, artifact); err != nil {
+			t.Fatalf("catalog post-fence artifact lineage: %v", err)
+		}
 	} else {
 		placementNow, err := store.GetPlacement(ctx, databaseID)
 		if err != nil {
@@ -475,5 +480,57 @@ func TestPostgreSQLRegistryNotFoundIsDistinctFromStoreFailure(t *testing.T) {
 	store := openRegistryIntegrationStore(t)
 	if _, err := store.GetSchemaUnit(ctx, core.SchemaUnitId("sqlite-db/missing")); !core.IsRecordNotFound(err) {
 		t.Fatalf("missing schema unit error=%v", err)
+	}
+}
+
+func TestPostgreSQLCanonicalRecordsAndObjectLocatorInterop(t *testing.T) {
+	ctx := context.Background()
+	store := openRegistryIntegrationStore(t)
+	for _, table := range []string{"registry_meta", "canonical_records", "idempotency_keys"} {
+		var exists bool
+		if err := store.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema='tenantdb_registry' AND table_name=$1)`, table).Scan(&exists); err != nil || !exists {
+			t.Fatalf("canonical table %s exists=%v err=%v", table, exists, err)
+		}
+	}
+	tenantID := core.TenantId("tenant-cross-language")
+	tenantKey := registryUUID[core.TenantKey](t)
+	databaseID, err := core.NewSQLiteDatabaseId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	tenant := core.TenantRecord{TenantKey: tenantKey, TenantId: &tenantID, DatabaseId: &databaseID, Isolation: core.IsolationSQLiteDatabase, State: core.TenantActive, CreatedAt: now, UpdatedAt: now, RecordVersion: 1}
+	document, err := core.MarshalCanonical(tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.pool.Exec(ctx, `INSERT INTO tenantdb_registry.canonical_records(record_table,record_key,document,record_version) VALUES('tenant_records',$1,$2::jsonb,1)`, string(tenantKey), string(document)); err != nil {
+		t.Fatalf("insert canonical tenant row: %v", err)
+	}
+	loaded, err := store.GetTenantByKey(ctx, tenantKey)
+	if err != nil || loaded.TenantKey != tenantKey {
+		t.Fatalf("Go did not read canonical tenant row: %+v %v", loaded, err)
+	}
+	var recordVersionJSON string
+	if err := store.pool.QueryRow(ctx, `SELECT document->>'recordVersion' FROM tenantdb_registry.canonical_records WHERE record_table='tenant_records' AND record_key=$1`, string(tenantKey)).Scan(&recordVersionJSON); err != nil || recordVersionJSON != "1" {
+		t.Fatalf("canonical bigint JSON representation=%q err=%v", recordVersionJSON, err)
+	}
+
+	artifactID := registryUUID[core.ArtifactId](t)
+	locator := core.ArtifactLocator{"transport": "object-storage", "artifactId": string(artifactID), "key": "artifacts/" + string(artifactID) + ".tdba", "versionId": "artifact-version", "manifestKey": "artifacts/" + string(artifactID) + ".manifest.json", "manifestVersionId": "manifest-version"}
+	artifact := core.ArtifactRecord{ArtifactId: artifactID, DatabaseId: &databaseID, Purpose: core.ArtifactPurposeBackup, Coverage: core.ArtifactCoverageConsistentSnapshot, State: core.ArtifactStateAvailable, Locator: locator, ManifestSha256: strings.Repeat("a", 64), StoredByteLength: 1, StoredSha256: strings.Repeat("b", 64), RetentionClass: "test", CreatedAt: now, RecordVersion: 1}
+	artifactDocument, err := core.MarshalCanonical(artifact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.pool.Exec(ctx, `INSERT INTO tenantdb_registry.canonical_records(record_table,record_key,document,record_version) VALUES('artifact_records',$1,$2::jsonb,1)`, string(artifactID), string(artifactDocument)); err != nil {
+		t.Fatalf("insert canonical artifact row: %v", err)
+	}
+	loadedArtifact, err := store.GetArtifactRecord(ctx, artifactID)
+	if err != nil {
+		t.Fatalf("Go did not read canonical artifact row: %v", err)
+	}
+	if loadedArtifact.Locator["transport"] != "object-storage" || loadedArtifact.Locator["key"] != locator["key"] || loadedArtifact.Locator["manifestKey"] != locator["manifestKey"] {
+		t.Fatalf("canonical object-storage locator did not round-trip: %v", loadedArtifact.Locator)
 	}
 }

@@ -204,6 +204,17 @@ func (s *S3Backend) PutObject(ctx context.Context, key string, body []byte) (*Ob
 	}
 	return &ObjectVersion{Key: key, VersionId: header.Get("x-amz-version-id"), ByteLength: int64(len(body)), Sha256: sha256Hex(body), LastModified: time.Now().UTC()}, nil
 }
+
+// CopyObject uses a create-only target when the backend exposes atomic target
+// conditional-copy support. The portable S3 CopyObject API has no standard
+// If-None-Match precondition for the destination, so on plain S3 requireAbsent
+// is necessarily a checked-before-copy collision guard rather than a single
+// atomic compare-and-create operation. Collision resistance therefore comes
+// from immutable UUID artifact identities plus staging, digest verification,
+// and create-only-capable backends (the in-memory backend is atomic). Operators
+// requiring a stronger backend-specific primitive may wrap ObjectStoreBackend;
+// the transport still treats an existing divergent artifact as corruption and
+// never blindly overwrites it.
 func (s *S3Backend) CopyObject(ctx context.Context, sourceKey, targetKey string, requireAbsent bool) (*ObjectVersion, error) {
 	if requireAbsent {
 		if _, err := s.HeadObject(ctx, targetKey, ""); err == nil {

@@ -208,7 +208,7 @@ func (s *Registry) CompareAndSwapShardMovementBatch(ctx context.Context, id core
 
 func loadConnRecord[T any](ctx context.Context, conn *registryConn, table, key string) (*T, error) {
 	var data []byte
-	err := conn.QueryRowContext(ctx, "SELECT record_json FROM "+table+" WHERE record_key=? FOR UPDATE", key).Scan(&data)
+	err := conn.QueryRowContext(ctx, "SELECT document FROM tenantdb_registry.canonical_records WHERE record_table=? AND record_key=? FOR UPDATE", table, key).Scan(&data)
 	if err != nil {
 		return nil, err
 	}
@@ -220,12 +220,7 @@ func loadConnRecord[T any](ctx context.Context, conn *registryConn, table, key s
 }
 
 func putConnRecord(ctx context.Context, conn *registryConn, table, key string, record any) error {
-	encoded, err := encodeRecord(record)
-	if err != nil {
-		return err
-	}
-	_, err = conn.ExecContext(ctx, upsertSQL(table), key, encoded, recordVersionOf(record), stateOf(record))
-	return err
+	return putRegistryTxRecord(ctx, conn.tx, table, key, record)
 }
 
 // CommitMovement atomically completes movement and advances the placement owner
@@ -364,6 +359,50 @@ func sameOptionalString[T ~string](label string, a, b *T) error {
 	return nil
 }
 
+func artifactLocatorEvidence(locator core.ArtifactLocator) core.JSONObject {
+	out := core.JSONObject{}
+	for _, key := range []string{"purpose", "coverage", "movementId", "writeFenceId", "writeFenceSequence"} {
+		if value, ok := locator[key]; ok {
+			out[key] = value
+		}
+	}
+	if nested, ok := locator["metadata"]; ok {
+		switch object := nested.(type) {
+		case map[string]any:
+			for key, value := range object {
+				out[key] = value
+			}
+		case core.JSONObject:
+			for key, value := range object {
+				out[key] = value
+			}
+		}
+	}
+	return out
+}
+
+func evidenceString(obj core.JSONObject, key string) (string, bool) {
+	value, ok := obj[key].(string)
+	return value, ok && value != ""
+}
+
+func artifactEvidenceInt64(obj core.JSONObject, key string) (int64, bool) {
+	switch value := obj[key].(type) {
+	case string:
+		n, err := strconv.ParseInt(value, 10, 64)
+		return n, err == nil
+	case int64:
+		return value, true
+	case int:
+		return int64(value), true
+	case float64:
+		if value >= -9223372036854775808 && value <= 9223372036854775807 && value == float64(int64(value)) {
+			return int64(value), true
+		}
+	}
+	return 0, false
+}
+
 func validateMovementCommitEvidence(ctx context.Context, conn *registryConn, req core.MovementCommitRequest, movement *core.MovementRecord, placement *core.PlacementRecord) error {
 	op := "postgres.registry.commitMovement"
 	blocked := func(message string) error {
@@ -466,6 +505,28 @@ func validateMovementCommitEvidence(ctx context.Context, conn *registryConn, req
 	}
 	if artifact.DatabaseId == nil || *artifact.DatabaseId != movement.DatabaseId {
 		return blocked("final artifact database lineage does not match movement")
+	}
+	artifactEvidence := artifactLocatorEvidence(artifact.Locator)
+	if !restoreFailover {
+		// Cataloged artifact lineage is part of the commit proof. A digest alone
+		// cannot prove that these bytes were produced after this movement's write
+		// fence; require the same movement/fence lineage TypeScript validates.
+		coverage, coverageOK := evidenceString(artifactEvidence, "coverage")
+		if !coverageOK || coverage != string(core.ArtifactCoverageCompletePostFreeze) {
+			return blocked("final artifact catalog coverage evidence is not complete-post-freeze")
+		}
+		artifactMovement, movementOK := evidenceString(artifactEvidence, "movementId")
+		if !movementOK || artifactMovement != string(movement.MovementId) {
+			return blocked("final artifact movement lineage does not match the committing movement")
+		}
+		artifactFence, fenceOK := evidenceString(artifactEvidence, "writeFenceId")
+		if !fenceOK || movement.WriteFenceId == nil || artifactFence != string(*movement.WriteFenceId) {
+			return blocked("final artifact write-fence lineage does not match the committing fence")
+		}
+		artifactFenceSeq, seqOK := artifactEvidenceInt64(artifactEvidence, "writeFenceSequence")
+		if !seqOK || req.WriteFenceSequence == nil || artifactFenceSeq != *req.WriteFenceSequence {
+			return blocked("final artifact write-fence sequence lineage does not match the committing fence")
+		}
 	}
 	if req.FinalManifestSha256 == nil || artifact.ManifestSha256 == "" || artifact.ManifestSha256 != *req.FinalManifestSha256 {
 		return blocked("final artifact manifest digest is absent or does not match catalog evidence")
@@ -570,7 +631,7 @@ func (s *Registry) CreateDirectProvisionedPlacement(ctx context.Context, record 
 		}
 		scope := "direct-placement:" + string(record.DatabaseId)
 		var existingTable, existingKey string
-		idemErr := conn.QueryRowContext(ctx, "SELECT record_table,record_key FROM _tenant_registry_idempotency WHERE scope=? AND idempotency_key=?", scope, idempotencyKey).Scan(&existingTable, &existingKey)
+		idemErr := conn.QueryRowContext(ctx, "SELECT record_table,record_key FROM tenantdb_registry.idempotency_keys WHERE scope=? AND idempotency_key=?", scope, idempotencyKey).Scan(&existingTable, &existingKey)
 		if idemErr == nil {
 			if existingTable != "placements" {
 				return blocked("direct-provision idempotency key resolved to a different record table", record.RecordVersion)
@@ -604,7 +665,7 @@ func (s *Registry) CreateDirectProvisionedPlacement(ctx context.Context, record 
 		if err != nil {
 			return err
 		}
-		if _, err := conn.ExecContext(ctx, "INSERT INTO placements(record_key,record_json,record_version,state,updated_at) VALUES(?,?,?,?,now())", string(record.DatabaseId), placementJSON, recordVersionOf(&record), stateOf(&record)); err != nil {
+		if err := insertRegistryTxRecord(ctx, conn.tx, "placements", string(record.DatabaseId), placementJSON, &record, op); err != nil {
 			return err
 		}
 
@@ -616,14 +677,10 @@ func (s *Registry) CreateDirectProvisionedPlacement(ctx context.Context, record 
 		if err != nil {
 			return err
 		}
-		update, err := conn.ExecContext(ctx, "UPDATE shard_movement_batches SET record_json=?,record_version=?,state=?,updated_at=now() WHERE record_key=? AND record_version=?", batchJSON, recordVersionOf(batch), stateOf(batch), string(batch.BatchId), oldBatchVersion)
-		if err != nil {
+		if err := updateRegistryTxRecordCas(ctx, conn.tx, "shard_movement_batches", string(batch.BatchId), oldBatchVersion, batchJSON, batch, op); err != nil {
 			return err
 		}
-		if rows := update.RowsAffected(); rows != 1 {
-			return casConflict(op, oldBatchVersion)
-		}
-		if _, err := conn.ExecContext(ctx, "INSERT INTO _tenant_registry_idempotency(scope,idempotency_key,record_table,record_key,created_at) VALUES(?,?,?,?,now())", scope, idempotencyKey, "placements", string(record.DatabaseId)); err != nil {
+		if _, err := conn.ExecContext(ctx, "INSERT INTO tenantdb_registry.idempotency_keys(scope,idempotency_key,record_table,record_key,created_at_unix_ms) VALUES(?,?,?,?,?)", scope, idempotencyKey, "placements", string(record.DatabaseId), time.Now().UnixMilli()); err != nil {
 			return err
 		}
 		result = &core.DirectProvisionedPlacementResult{Placement: record, Batch: *batch}
@@ -767,7 +824,7 @@ func loadBatchAssignments(ctx context.Context, conn *registryConn, batch *core.S
 }
 
 func scanConnRecords[T any](ctx context.Context, conn *registryConn, table string) ([]T, error) {
-	rows, err := conn.QueryContext(ctx, "SELECT record_json FROM "+table+" ORDER BY record_key FOR UPDATE")
+	rows, err := conn.QueryContext(ctx, "SELECT document FROM tenantdb_registry.canonical_records WHERE record_table=? ORDER BY record_key FOR UPDATE", table)
 	if err != nil {
 		return nil, err
 	}

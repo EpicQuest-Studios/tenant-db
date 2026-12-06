@@ -127,17 +127,23 @@ func TestDistributedCopyMovementUsesFencesAndPostCommitActivation(t *testing.T) 
 	}
 	createPlacement(t, store, databaseID, "i-source")
 	artifact := distributedArtifact(t, ctx, store, databaseID)
-	artifact.Purpose = core.ArtifactPurposeMovementFinal
-	artifact.Coverage = core.ArtifactCoverageCompletePostFreeze
-	if _, err := store.PutArtifactRecord(ctx, artifact); err != nil {
-		t.Fatal(err)
-	}
 	fenceOrder := []string{}
 	activated := false
 	controller := &DistributedMovementController{Store: store, Instances: store, Hooks: DistributedMovementHooks{
 		FenceSource: func(context.Context, core.MovementRecord) (core.FenceId, core.FenceId, error) {
 			fenceOrder = append(fenceOrder, "fence")
 			return core.FenceId(newUUID(t)), core.FenceId(newUUID(t)), nil
+		},
+		CreateArtifact: func(ctx context.Context, movement core.MovementRecord, placement core.PlacementRecord) (core.ArtifactRecord, error) {
+			fenceOrder = append(fenceOrder, "artifact")
+			artifact.Purpose = core.ArtifactPurposeMovementFinal
+			artifact.Coverage = core.ArtifactCoverageCompletePostFreeze
+			artifact.Locator["metadata"] = map[string]any{"purpose": string(artifact.Purpose), "coverage": string(artifact.Coverage), "movementId": string(movement.MovementId), "writeFenceId": string(*movement.WriteFenceId), "writeFenceSequence": placement.WriteFenceSequence}
+			out, err := store.PutArtifactRecord(ctx, artifact)
+			if err != nil {
+				return core.ArtifactRecord{}, err
+			}
+			return *out, nil
 		},
 		PrepareTarget: func(context.Context, core.MovementRecord, core.ArtifactRecord) error {
 			fenceOrder = append(fenceOrder, "prepare")
@@ -157,14 +163,14 @@ func TestDistributedCopyMovementUsesFencesAndPostCommitActivation(t *testing.T) 
 			return nil
 		},
 	}}
-	result, err := controller.Execute(ctx, DistributedMovementRequest{DatabaseId: databaseID, SourceInstanceId: "i-source", TargetInstanceId: "i-target", Kind: core.MovementKindOperatorMove, FinalArtifactId: artifact.ArtifactId, ActorRef: "operator-test"})
+	result, err := controller.Execute(ctx, DistributedMovementRequest{DatabaseId: databaseID, SourceInstanceId: "i-source", TargetInstanceId: "i-target", Kind: core.MovementKindOperatorMove, ActorRef: "operator-test"})
 	if err != nil {
 		t.Fatalf("distributed copy movement: %v", err)
 	}
 	if result.Placement.OwnerInstanceId != "i-target" || result.Placement.OwnerEpoch != 2 || result.Placement.DataReadiness != core.DataReadinessCopyVerified {
 		t.Fatalf("copy authority: %+v", result.Placement)
 	}
-	want := []string{"fence", "prepare", "validate", "activate", "cleanup"}
+	want := []string{"fence", "artifact", "prepare", "validate", "activate", "cleanup"}
 	if len(fenceOrder) != len(want) {
 		t.Fatalf("hook order %v", fenceOrder)
 	}

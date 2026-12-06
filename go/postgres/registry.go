@@ -18,9 +18,9 @@ import (
 )
 
 // RegistrySchemaVersion is the canonical multi-machine control-plane registry
-// schema contract. The logical table names and record JSON shapes intentionally
-// match the local SQLite registry; PostgreSQL adds transactional row locking and
-// jsonb indexing while keeping one cross-language authority model.
+// schema contract shared byte-for-byte at the PostgreSQL storage boundary with
+// the TypeScript reference implementation. Logical record types live in
+// canonical_records; row locks plus SQL CAS provide cross-language atomicity.
 const RegistrySchemaVersion int64 = 1
 const RegistrySchemaName = "tenantdb_registry"
 
@@ -32,42 +32,47 @@ var registryTableNames = []string{
 }
 
 func registrySchemaDDL() []string {
-	statements := []string{
+	return []string{
 		`CREATE SCHEMA IF NOT EXISTS tenantdb_registry`,
-		`CREATE TABLE IF NOT EXISTS tenantdb_registry.registry_metadata (
-			singleton boolean PRIMARY KEY CHECK (singleton),
-			registry_schema_version bigint NOT NULL CHECK (registry_schema_version = 1),
-			created_at timestamptz NOT NULL DEFAULT now()
+		`CREATE TABLE IF NOT EXISTS tenantdb_registry.registry_meta (
+			singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+			schema_version integer NOT NULL,
+			created_at timestamptz NOT NULL DEFAULT now(),
+			updated_at timestamptz NOT NULL DEFAULT now()
 		)`,
-		`INSERT INTO tenantdb_registry.registry_metadata(singleton,registry_schema_version)
-			VALUES(true,1) ON CONFLICT (singleton) DO NOTHING`,
-		`CREATE TABLE IF NOT EXISTS tenantdb_registry._tenant_registry_idempotency (
+		`INSERT INTO tenantdb_registry.registry_meta(singleton,schema_version) VALUES(true,1)
+			ON CONFLICT (singleton) DO NOTHING`,
+		`CREATE TABLE IF NOT EXISTS tenantdb_registry.canonical_records (
+			record_table text NOT NULL,
+			record_key text NOT NULL,
+			document jsonb NOT NULL,
+			record_version bigint NOT NULL CHECK (record_version > 0),
+			created_at timestamptz NOT NULL DEFAULT now(),
+			updated_at timestamptz NOT NULL DEFAULT now(),
+			PRIMARY KEY(record_table,record_key)
+		)`,
+		`CREATE TABLE IF NOT EXISTS tenantdb_registry.idempotency_keys (
 			scope text NOT NULL,
 			idempotency_key text NOT NULL,
 			record_table text NOT NULL,
 			record_key text NOT NULL,
+			created_at_unix_ms bigint NOT NULL,
 			created_at timestamptz NOT NULL DEFAULT now(),
-			PRIMARY KEY (scope, idempotency_key)
+			PRIMARY KEY(scope,idempotency_key)
 		)`,
+		// One tenantId may have many historical purged/erased incarnations, but at
+		// most one nonterminal incarnation. This partial unique index is part of
+		// the canonical cross-language registry contract, not a Go-local detail.
+		`CREATE UNIQUE INDEX IF NOT EXISTS canonical_records_tenant_incarnation_idx
+			ON tenantdb_registry.canonical_records ((document->>'tenantId'))
+			WHERE record_table = 'tenant_records' AND document->>'tenantId' IS NOT NULL AND document->>'state' NOT IN ('purged','erased')`,
+		`CREATE INDEX IF NOT EXISTS canonical_records_placements_barrier_idx
+			ON tenantdb_registry.canonical_records ((document->>'activationBarrierBatchId'))
+			WHERE record_table = 'placements' AND document->>'activationBarrierBatchId' IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS canonical_records_movements_database_idx
+			ON tenantdb_registry.canonical_records ((document->>'databaseId'))
+			WHERE record_table = 'movements' AND document->>'databaseId' IS NOT NULL`,
 	}
-	for _, table := range registryTableNames {
-		statements = append(statements,
-			`CREATE TABLE IF NOT EXISTS tenantdb_registry.`+table+` (
-				record_key text PRIMARY KEY,
-				record_json jsonb NOT NULL,
-				record_version bigint NOT NULL CHECK (record_version >= 1),
-				state text NOT NULL,
-				updated_at timestamptz NOT NULL DEFAULT now()
-			)`,
-			`CREATE INDEX IF NOT EXISTS idx_`+table+`_state ON tenantdb_registry.`+table+`(state, record_key)`,
-		)
-	}
-	statements = append(statements,
-		`CREATE INDEX IF NOT EXISTS idx_tenant_records_tenant_id ON tenantdb_registry.tenant_records((record_json->>'tenantId'))`,
-		`CREATE INDEX IF NOT EXISTS idx_placements_barrier ON tenantdb_registry.placements((record_json->>'activationBarrierBatchId'))`,
-		`CREATE INDEX IF NOT EXISTS idx_movements_database ON tenantdb_registry.movements((record_json->>'databaseId'))`,
-	)
-	return statements
 }
 
 // InstallRegistrySchema installs the canonical registry schema. It is safe to
@@ -88,9 +93,28 @@ func InstallRegistrySchema(ctx context.Context, connURL string) error {
 			_ = tx.Rollback(context.Background())
 		}
 	}()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, RegistrySchemaName); err != nil {
+		return classifyPGError("postgres.registry.schema.lock", err)
+	}
 	for _, statement := range registrySchemaDDL() {
 		if _, err := tx.Exec(ctx, statement); err != nil {
 			return classifyPGError("postgres.registry.schema.install", err)
+		}
+	}
+	// PostgreSQL treats IF NOT EXISTS as a no-op even when an older non-unique
+	// index with the same name exists. Canonical schema installation repairs
+	// that narrow drift under the advisory lock; it never drops user records.
+	var uniqueIndex bool
+	err = tx.QueryRow(ctx, `SELECT i.indisunique FROM pg_class c JOIN pg_index i ON i.indexrelid=c.oid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2`, RegistrySchemaName, "canonical_records_tenant_incarnation_idx").Scan(&uniqueIndex)
+	if err != nil {
+		return classifyPGError("postgres.registry.schema.index.inspect", err)
+	}
+	if !uniqueIndex {
+		if _, err := tx.Exec(ctx, `DROP INDEX tenantdb_registry.canonical_records_tenant_incarnation_idx`); err != nil {
+			return classifyPGError("postgres.registry.schema.index.drop", err)
+		}
+		if _, err := tx.Exec(ctx, `CREATE UNIQUE INDEX canonical_records_tenant_incarnation_idx ON tenantdb_registry.canonical_records ((document->>'tenantId')) WHERE record_table = 'tenant_records' AND document->>'tenantId' IS NOT NULL AND document->>'state' NOT IN ('purged','erased')`); err != nil {
+			return classifyPGError("postgres.registry.schema.index.create", err)
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -157,7 +181,7 @@ func OpenRegistry(ctx context.Context, cfg RegistryConfig) (*Registry, error) {
 
 func (s *Registry) validateSchemaVersion(ctx context.Context) error {
 	var version int64
-	err := s.pool.QueryRow(ctx, `SELECT registry_schema_version FROM tenantdb_registry.registry_metadata WHERE singleton=true`).Scan(&version)
+	err := s.pool.QueryRow(ctx, `SELECT schema_version FROM tenantdb_registry.registry_meta WHERE singleton=true`).Scan(&version)
 	if err != nil {
 		return classifyPGError("postgres.registry.schema.version", err)
 	}
@@ -333,18 +357,8 @@ func registryDecodeRecord[T any](data []byte) (*T, error) {
 type registryConn struct{ tx pgx.Tx }
 
 func pgPlaceholders(query string) string {
-	// The canonical authority implementation uses logical unqualified table
-	// names and unix-ms column names shared with SQLite. Resolve them to the
-	// PostgreSQL registry schema/timestamptz columns here so the validation
-	// control flow remains identical across registry backends.
-	for _, table := range append(append([]string{}, registryTableNames...), "_tenant_registry_idempotency") {
-		query = strings.ReplaceAll(query, "FROM "+table, "FROM tenantdb_registry."+table)
-		query = strings.ReplaceAll(query, "INSERT INTO "+table, "INSERT INTO tenantdb_registry."+table)
-		query = strings.ReplaceAll(query, "UPDATE "+table+" ", "UPDATE tenantdb_registry."+table+" ")
-		query = strings.ReplaceAll(query, "JOIN "+table, "JOIN tenantdb_registry."+table)
-	}
-	query = strings.ReplaceAll(query, "updated_at_unix_ms", "updated_at")
-	query = strings.ReplaceAll(query, "created_at_unix_ms", "created_at")
+	// Shared authority code uses database-neutral positional placeholders. The
+	// SQL itself already addresses the canonical PostgreSQL tables.
 	var b strings.Builder
 	b.Grow(len(query) + 8)
 	ordinal := 1
@@ -433,25 +447,83 @@ func (s *Registry) writeTxOnce(ctx context.Context, fn any) error {
 	return nil
 }
 
-func loadRegistryTxRecord[T any](ctx context.Context, tx pgx.Tx, table, key string) (*T, error) {
+func loadRegistryTxRecordRow[T any](ctx context.Context, tx pgx.Tx, table, key string) (*T, int64, error) {
 	var data []byte
-	err := tx.QueryRow(ctx, `SELECT record_json FROM tenantdb_registry.`+table+` WHERE record_key=$1 FOR UPDATE`, key).Scan(&data)
+	var rowVersion int64
+	err := tx.QueryRow(ctx, `SELECT document,record_version FROM tenantdb_registry.canonical_records WHERE record_table=$1 AND record_key=$2 FOR UPDATE`, table, key).Scan(&data, &rowVersion)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return registryDecodeRecord[T](data)
+	record, err := registryDecodeRecord[T](data)
+	if err != nil {
+		return nil, 0, err
+	}
+	return record, rowVersion, nil
 }
 
+func loadRegistryTxRecord[T any](ctx context.Context, tx pgx.Tx, table, key string) (*T, error) {
+	record, _, err := loadRegistryTxRecordRow[T](ctx, tx, table, key)
+	return record, err
+}
+
+func insertRegistryTxRecord(ctx context.Context, tx pgx.Tx, table, key string, encoded []byte, record any, op string) error {
+	version := registryRecordVersionOf(record)
+	if version < 1 {
+		return fmt.Errorf("canonical registry record version must be positive")
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO tenantdb_registry.canonical_records(record_table,record_key,document,record_version) VALUES($1,$2,$3,$4)`,
+		table, key, encoded, version)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return registryCASConflict(op, version)
+		}
+	}
+	return err
+}
+
+func updateRegistryTxRecordCas(ctx context.Context, tx pgx.Tx, table, key string, expected int64, encoded []byte, record any, op string) error {
+	version := registryRecordVersionOf(record)
+	if version != expected+1 {
+		return registryCASConflict(op, version)
+	}
+	tag, err := tx.Exec(ctx, `UPDATE tenantdb_registry.canonical_records SET document=$3,record_version=$4,updated_at=now() WHERE record_table=$1 AND record_key=$2 AND record_version=$5`,
+		table, key, encoded, version, expected)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return registryCASConflict(op, expected)
+	}
+	return nil
+}
+
+// putRegistryTxRecord is the canonical optimistic upsert primitive. Inserts
+// start at version one; updates must advance the durable row version by exactly
+// one and are protected by a SQL CAS. Blind overwrite upserts are deliberately
+// impossible because Go and TypeScript share this database authority.
 func putRegistryTxRecord(ctx context.Context, tx pgx.Tx, table, key string, record any) error {
+	op := "postgres.registry.put"
 	encoded, err := registryEncodeRecord(record)
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO tenantdb_registry.`+table+`(record_key,record_json,record_version,state,updated_at)
-		VALUES($1,$2,$3,$4,now())
-		ON CONFLICT(record_key) DO UPDATE SET record_json=excluded.record_json,record_version=excluded.record_version,state=excluded.state,updated_at=excluded.updated_at`,
-		key, encoded, registryRecordVersionOf(record), registryStateOf(record))
-	return err
+	version := registryRecordVersionOf(record)
+	if version < 1 {
+		return fmt.Errorf("canonical registry record version must be positive")
+	}
+	var existingVersion int64
+	err = tx.QueryRow(ctx, `SELECT record_version FROM tenantdb_registry.canonical_records WHERE record_table=$1 AND record_key=$2 FOR UPDATE`, table, key).Scan(&existingVersion)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return insertRegistryTxRecord(ctx, tx, table, key, encoded, record, op)
+	}
+	if err != nil {
+		return err
+	}
+	if version != existingVersion+1 {
+		return registryCASConflict(op, existingVersion)
+	}
+	return updateRegistryTxRecordCas(ctx, tx, table, key, existingVersion, encoded, record, op)
 }
 
 func scanRegistryRows[T any](rows pgx.Rows, out *[]T) error {
@@ -471,7 +543,7 @@ func scanRegistryRows[T any](rows pgx.Rows, out *[]T) error {
 }
 
 func scanRegistryTxRecords[T any](ctx context.Context, tx pgx.Tx, table string) ([]T, error) {
-	rows, err := tx.Query(ctx, `SELECT record_json FROM tenantdb_registry.`+table+` ORDER BY record_key`)
+	rows, err := tx.Query(ctx, `SELECT document FROM tenantdb_registry.canonical_records WHERE record_table=$1 ORDER BY record_key`, table)
 	if err != nil {
 		return nil, err
 	}
@@ -485,7 +557,7 @@ func scanRegistryTxRecords[T any](ctx context.Context, tx pgx.Tx, table string) 
 func loadRegistryRecord[T any](ctx context.Context, pool *pgxpool.Pool, table, key string, notFound core.ErrorCode) (*T, error) {
 	op := "postgres.registry.load"
 	var data []byte
-	err := pool.QueryRow(ctx, `SELECT record_json FROM tenantdb_registry.`+table+` WHERE record_key=$1`, key).Scan(&data)
+	err := pool.QueryRow(ctx, `SELECT document FROM tenantdb_registry.canonical_records WHERE record_table=$1 AND record_key=$2`, table, key).Scan(&data)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, registryTypedNotFound(notFound, op, "registry record not found")
 	}
@@ -509,10 +581,10 @@ func createRegistryRecord[T any](ctx context.Context, s *Registry, table, key, s
 	var result *T
 	err = s.writeTx(ctx, func(tx pgx.Tx) error {
 		var existingTable, existingKey string
-		err := tx.QueryRow(ctx, `SELECT record_table,record_key FROM tenantdb_registry._tenant_registry_idempotency WHERE scope=$1 AND idempotency_key=$2`, scope, idempotencyKey).Scan(&existingTable, &existingKey)
+		err := tx.QueryRow(ctx, `SELECT record_table,record_key FROM tenantdb_registry.idempotency_keys WHERE scope=$1 AND idempotency_key=$2`, scope, idempotencyKey).Scan(&existingTable, &existingKey)
 		if err == nil {
 			var data []byte
-			if err := tx.QueryRow(ctx, `SELECT record_json FROM tenantdb_registry.`+existingTable+` WHERE record_key=$1`, existingKey).Scan(&data); err != nil {
+			if err := tx.QueryRow(ctx, `SELECT document FROM tenantdb_registry.canonical_records WHERE record_table=$1 AND record_key=$2`, existingTable, existingKey).Scan(&data); err != nil {
 				return err
 			}
 			existing, err := registryDecodeRecord[T](data)
@@ -530,12 +602,11 @@ func createRegistryRecord[T any](ctx context.Context, s *Registry, table, key, s
 				return err
 			}
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO tenantdb_registry.`+table+`(record_key,record_json,record_version,state,updated_at) VALUES($1,$2,$3,$4,now())`,
-			key, encoded, registryRecordVersionOf(record), registryStateOf(record)); err != nil {
+		if err := insertRegistryTxRecord(ctx, tx, table, key, encoded, record, "postgres.registry.create"); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO tenantdb_registry._tenant_registry_idempotency(scope,idempotency_key,record_table,record_key,created_at) VALUES($1,$2,$3,$4,now())`,
-			scope, idempotencyKey, table, key)
+		_, err = tx.Exec(ctx, `INSERT INTO tenantdb_registry.idempotency_keys(scope,idempotency_key,record_table,record_key,created_at_unix_ms) VALUES($1,$2,$3,$4,$5)`,
+			scope, idempotencyKey, table, key, time.Now().UnixMilli())
 		return err
 	})
 	if errors.Is(err, errRegistryIdempotentHit) {
@@ -587,13 +658,8 @@ func casRegistryRecordWithValidation[T any](ctx context.Context, s *Registry, ta
 		if err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `UPDATE tenantdb_registry.`+table+` SET record_json=$1,record_version=$2,state=$3,updated_at=now() WHERE record_key=$4 AND record_version=$5`,
-			encoded, registryRecordVersionOf(record), registryStateOf(record), key, expected)
-		if err != nil {
+		if err := updateRegistryTxRecordCas(ctx, tx, table, key, expected, encoded, record, "postgres.registry.cas"); err != nil {
 			return err
-		}
-		if tag.RowsAffected() != 1 {
-			return registryCASConflict("postgres.registry.cas", expected)
 		}
 		updated = record
 		return nil
@@ -609,14 +675,14 @@ func listRegistryRecords[T any](ctx context.Context, pool *pgxpool.Pool, table s
 	if err != nil {
 		return nil, err
 	}
-	query := `SELECT record_json FROM tenantdb_registry.` + table + ` ORDER BY record_key`
-	args := []any{}
+	query := `SELECT document FROM tenantdb_registry.canonical_records WHERE record_table=$1 ORDER BY record_key`
+	args := []any{table}
 	if page.Cursor != "" {
 		cursor, err := base64.RawURLEncoding.DecodeString(page.Cursor)
 		if err != nil {
 			return nil, fmt.Errorf("invalid opaque page cursor")
 		}
-		query = `SELECT record_json FROM tenantdb_registry.` + table + ` WHERE record_key > $1 ORDER BY record_key`
+		query = `SELECT document FROM tenantdb_registry.canonical_records WHERE record_table=$1 AND record_key > $2 ORDER BY record_key`
 		args = append(args, string(cursor))
 	}
 	rows, err := pool.Query(ctx, query, args...)
@@ -748,17 +814,12 @@ func recordVersionOf(record any) int64                 { return registryRecordVe
 func stateOf(record any) string                        { return registryStateOf(record) }
 func setRecordDefaults(record any)                     { registrySetRecordDefaults(record) }
 func matchStrings[T ~string](value T, values []T) bool { return registryMatchStrings(value, values) }
-func upsertSQL(table string) string {
-	return "INSERT INTO tenantdb_registry." + table + "(record_key,record_json,record_version,state,updated_at) VALUES(?,?,?,?,now()) " +
-		"ON CONFLICT(record_key) DO UPDATE SET record_json=excluded.record_json,record_version=excluded.record_version,state=excluded.state,updated_at=excluded.updated_at"
-}
-
-func scanRecord[T any](rows pgx.Rows, out *[]T) error { return scanRegistryRows(rows, out) }
+func scanRecord[T any](rows pgx.Rows, out *[]T) error  { return scanRegistryRows(rows, out) }
 
 // --- TenantDirectory -------------------------------------------------------
 
 func (s *Registry) GetTenantByID(ctx context.Context, tenantID core.TenantId) (*core.TenantRecord, error) {
-	rows, err := s.pool.Query(ctx, `SELECT record_json FROM tenantdb_registry.tenant_records WHERE record_json->>'tenantId'=$1 ORDER BY record_key`, string(tenantID))
+	rows, err := s.pool.Query(ctx, `SELECT document FROM tenantdb_registry.canonical_records WHERE record_table='tenant_records' AND document->>'tenantId'=$1 AND document->>'state' NOT IN ('purged','erased') ORDER BY record_key`, string(tenantID))
 	if err != nil {
 		return nil, classifyPGError("postgres.registry.tenant.get", err)
 	}
@@ -790,7 +851,7 @@ func (s *Registry) CreateTenant(ctx context.Context, record core.TenantRecord, i
 		if candidate.TenantId == nil {
 			return fmt.Errorf("tenantId is required")
 		}
-		rows, err := tx.Query(ctx, `SELECT record_json FROM tenantdb_registry.tenant_records WHERE record_json->>'tenantId'=$1 FOR UPDATE`, string(*candidate.TenantId))
+		rows, err := tx.Query(ctx, `SELECT document FROM tenantdb_registry.canonical_records WHERE record_table='tenant_records' AND document->>'tenantId'=$1 AND document->>'state' NOT IN ('purged','erased') FOR UPDATE`, string(*candidate.TenantId))
 		if err != nil {
 			return err
 		}
