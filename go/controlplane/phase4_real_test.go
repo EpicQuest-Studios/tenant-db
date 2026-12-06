@@ -14,7 +14,7 @@ import (
 	"github.com/EpicQuest-Studios/tenant-db/go/sqlite"
 )
 
-func openRealLifecycle(t *testing.T, root string, dbid core.DatabaseId, shard uint32) (*sqlite.Manager, core.DatabaseLifecyclePort) {
+func openRealLifecycle(t testing.TB, root string, dbid core.DatabaseId, shard uint32) (*sqlite.Manager, core.DatabaseLifecyclePort) {
 	t.Helper()
 	manager := sqlite.NewManager(sqlite.DefaultConfig(root))
 	lease, err := manager.Acquire(context.Background(), sqlite.AcquireRequest{DatabaseID: dbid, ShardID: shard, Type: sqlite.LeaseOperation, OwnerEpoch: 1})

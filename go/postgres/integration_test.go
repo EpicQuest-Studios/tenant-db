@@ -73,7 +73,7 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-func testPGURL(t *testing.T) string {
+func testPGURL(t testing.TB) string {
 	t.Helper()
 	value := os.Getenv("TENANTDB_PG_URL")
 	if value == "" {
@@ -90,7 +90,7 @@ func isLoopbackPostgresHost(host string) bool {
 	return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
 }
 
-func roleURL(t *testing.T, base, user, password string) string {
+func roleURL(t testing.TB, base, user, password string) string {
 	t.Helper()
 	u, err := url.Parse(base)
 	if err != nil {
@@ -102,7 +102,7 @@ func roleURL(t *testing.T, base, user, password string) string {
 
 var bootstrapOnce sync.Once
 
-func bootstrapPostgresTestCluster(t *testing.T) {
+func bootstrapPostgresTestCluster(t testing.TB) {
 	t.Helper()
 	base := testPGURL(t)
 	bootstrapOnce.Do(func() {
@@ -162,12 +162,12 @@ func bootstrapPostgresTestCluster(t *testing.T) {
 	})
 }
 
-func openTestCluster(t *testing.T, isolation core.IsolationMode) *Cluster {
+func openTestCluster(t testing.TB, isolation core.IsolationMode) *Cluster {
 	t.Helper()
 	return openTestClusterWithBootstrap(t, isolation, true)
 }
 
-func openTestClusterWithBootstrap(t *testing.T, isolation core.IsolationMode, bootstrap bool) *Cluster {
+func openTestClusterWithBootstrap(t testing.TB, isolation core.IsolationMode, bootstrap bool) *Cluster {
 	t.Helper()
 	base := testPGURL(t)
 	if bootstrap {
@@ -203,7 +203,7 @@ func queryTestInventory() core.TenantDataInventory {
 	}}}
 }
 
-func provisionQueryTenant(t *testing.T, cluster *Cluster, tenantID core.TenantId) *Tenant {
+func provisionQueryTenant(t testing.TB, cluster *Cluster, tenantID core.TenantId) *Tenant {
 	t.Helper()
 	inventory := queryTestInventory()
 	tenant, err := cluster.ControlPlane().ProvisionTenant(context.Background(), ProvisionRequest{
@@ -226,7 +226,7 @@ func provisionQueryTenant(t *testing.T, cluster *Cluster, tenantID core.TenantId
 	return tenant
 }
 
-func reconcileSharedQuerySchema(t *testing.T, cluster *Cluster) {
+func reconcileSharedQuerySchema(t testing.TB, cluster *Cluster) {
 	t.Helper()
 	inventory := queryTestInventory()
 	_, err := cluster.ControlPlane().ReconcileSchemaUnit(context.Background(), SchemaReconcileRequest{
