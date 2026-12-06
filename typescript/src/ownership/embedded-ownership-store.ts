@@ -76,7 +76,7 @@ function cloneWithCodec<T>(codec: CodecLike<T>, record: T): T {
   return codec.deserialize(codec.serialize(record));
 }
 
-const BIGINT_PATCH_FIELDS = new Set(["ownerEpoch", "writeFenceSequence", "generation", "assignmentGeneration", "bytesCopied"]);
+const BIGINT_PATCH_FIELDS = new Set(["ownerEpoch", "placementGeneration", "writeFenceSequence", "generation", "assignmentGeneration", "bytesCopied"]);
 function materializePatchValue(current: unknown, value: unknown, key?: string): unknown {
   if (typeof current === "bigint" || (key !== undefined && BIGINT_PATCH_FIELDS.has(key) && typeof value === "string")) {
     if (typeof value !== "string" || !/^(?:0|-?[1-9]\d*)$/.test(value)) {
@@ -581,6 +581,16 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
       const placement = this.placements.get(movement.databaseId);
       if (placement === undefined) throw registryNotFound(op);
       if (movement.state === "completed") {
+        if (commitRequest.finalArtifactId !== undefined && commitRequest.finalArtifactId !== movement.finalArtifactId
+            || commitRequest.schemaFreezeId !== undefined && commitRequest.schemaFreezeId !== movement.schemaFreezeId
+            || commitRequest.writeFenceId !== undefined && commitRequest.writeFenceId !== movement.writeFenceId
+            || commitRequest.targetDataReadiness !== placement.dataReadiness
+            || commitRequest.targetState !== placement.state) {
+          throw registryConflict(op, "completed movement retry does not match the original terminal commit evidence", movement.recordVersion);
+        }
+        if (commitRequest.finalManifestSha256 !== undefined && typeof movement.evidence?.finalArtifactSha256 === "string" && commitRequest.finalManifestSha256 !== movement.evidence.finalArtifactSha256) {
+          throw registryConflict(op, "completed movement retry manifest digest does not match terminal evidence", movement.recordVersion);
+        }
         if (placement.ownerInstanceId === movement.targetInstanceId && placement.ownerEpoch > movement.sourceOwnerEpoch) {
           return { movement: cloneWithCodec(movementRecordCodec, movement), placement: cloneWithCodec(placementRecordCodec, placement), terminal: true, committedAt: movement.updatedAt };
         }
@@ -621,15 +631,18 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
           throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "same-storage handoff requires verified-close evidence before commit" });
         }
       } else {
-        if (commitRequest.targetDataReadiness !== "copy-verified" && commitRequest.targetDataReadiness !== "restore-verified") {
-          throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "copy movement requires copy-verified or restore-verified readiness" });
+        if (movement.kind === "restore-failover" ? commitRequest.targetDataReadiness !== "restore-verified" : commitRequest.targetDataReadiness !== "copy-verified" && commitRequest.targetDataReadiness !== "restore-verified") {
+          throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: movement.kind === "restore-failover" ? "restore failover requires restore-verified readiness" : "copy movement requires copy-verified or restore-verified readiness" });
         }
         const finalArtifactId = commitRequest.finalArtifactId ?? movement.finalArtifactId;
         if (finalArtifactId === undefined || finalArtifactId !== movement.finalArtifactId || finalArtifactId === movement.prefetchArtifactId) {
           throw new TenantDbError("TRANSFER_FAILED", { op, backend: "registry", retryable: false, message: "prefetch, missing, or inconsistent artifacts can never satisfy movement commit" });
         }
-        if (movement.evidence?.finalArtifactCompletePostFreeze !== true || movement.evidence?.targetVerificationComplete !== true) {
+        if (movement.kind !== "restore-failover" && (movement.evidence?.finalArtifactCompletePostFreeze !== true || movement.evidence?.targetVerificationComplete !== true)) {
           throw new TenantDbError("TRANSFER_FAILED", { op, backend: "registry", retryable: false, message: "post-freeze artifact and target verification evidence must precede commit" });
+        }
+        if (movement.kind === "restore-failover" && movement.evidence?.targetVerificationComplete !== true) {
+          throw new TenantDbError("TRANSFER_FAILED", { op, backend: "registry", retryable: false, message: "restored target verification evidence must precede failover commit" });
         }
         const artifact = this.artifactRecordForCommit(finalArtifactId);
         if (artifact === undefined) {
@@ -638,7 +651,11 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
         if (artifact.purpose === "movement-prefetch") {
           throw new TenantDbError("TRANSFER_FAILED", { op, backend: "registry", retryable: false, message: "prefetch artifacts are non-authoritative and can never activate a target" });
         }
-        if (artifact.purpose !== "movement-final") {
+        if (movement.kind === "restore-failover") {
+          if (!["backup", "archive", "movement-final"].includes(artifact.purpose)) {
+            throw new TenantDbError("TRANSFER_FAILED", { op, backend: "registry", retryable: false, message: "restore failover artifact purpose is not restorable backup/archive/final lineage" });
+          }
+        } else if (artifact.purpose !== "movement-final") {
           throw new TenantDbError("TRANSFER_FAILED", { op, backend: "registry", retryable: false, message: "commit artifact is not a movement-final artifact" });
         }
         if (artifact.state !== "available") {
@@ -652,7 +669,18 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
           throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "final artifact manifest digest does not match catalog evidence" });
         }
         const metadata = artifact.locator.metadata ?? {};
-        if (metadata.coverage !== "complete-post-freeze" || metadata.movementId !== movement.movementId || metadata.writeFenceId !== movement.writeFenceId) {
+        if (movement.kind === "restore-failover") {
+          if (!["consistent-snapshot", "archive-point", "complete-post-freeze"].includes(String(metadata.coverage ?? ""))) {
+            throw new TenantDbError("TRANSFER_FAILED", { op, backend: "registry", retryable: false, message: "restore failover artifact coverage is not a validated restorable consistency point" });
+          }
+          const rpo = movement.evidence?.rpoEvidence as JsonObject | undefined;
+          if (rpo?.artifactId !== artifact.artifactId || rpo.accepted !== true || typeof rpo.acceptedRpo !== "object" || rpo.acceptedRpo === null) {
+            throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "restore failover lacks explicit accepted-RPO lineage evidence for the final artifact" });
+          }
+          if (artifact.purpose === "movement-final" && metadata.movementId !== undefined && metadata.movementId !== movement.movementId) {
+            throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "restore failover movement-final artifact lineage belongs to another movement" });
+          }
+        } else if (metadata.coverage !== "complete-post-freeze" || metadata.movementId !== movement.movementId || metadata.writeFenceId !== movement.writeFenceId) {
           throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "final artifact catalog evidence is not complete-post-freeze lineage for this movement and fence" });
         }
       }
@@ -668,6 +696,7 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
         ...placement,
         ownerInstanceId: movement.targetInstanceId,
         ownerEpoch: placement.ownerEpoch + 1n,
+        placementGeneration: (placement.placementGeneration ?? placement.ownerEpoch) + 1n,
         state: commitRequest.targetState,
         dataReadiness: commitRequest.targetDataReadiness,
         updatedAt: committedAt,

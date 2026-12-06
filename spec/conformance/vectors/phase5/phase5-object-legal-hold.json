@@ -1,0 +1,32 @@
+[
+  {
+    "specRef": "SPEC.md \u00a7\u00a78.6-8.8,10.2-10.4,11.7;SPEC-SQLITE.md \u00a77;SPEC-PG.md distributed-registry requirements",
+    "phase": "phase5",
+    "capability": "multi-vm-portable",
+    "mode": "embedded",
+    "backend": "sqlite",
+    "deploymentProfile": "multi-vm-portable",
+    "languages": [
+      "typescript",
+      "go"
+    ],
+    "setup": {},
+    "id": "TDB-PHASE5-OBJECT-LEGALHOLD-01",
+    "operations": [
+      {
+        "op": "object-artifact-legal-hold-blocked"
+      }
+    ],
+    "expected": {
+      "results": [
+        {
+          "status": "ok",
+          "value": {
+            "state": "blocked",
+            "versionsRemain": 1
+          }
+        }
+      ]
+    }
+  }
+]

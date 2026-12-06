@@ -4,6 +4,7 @@ import type { InstanceId } from "../core/ids.js";
 import type { AttestationEvidence, InstanceRecord } from "../core/records.js";
 import type { InstanceDirectory, OwnershipStore } from "../core/ports.js";
 import type { RedistributionController } from "./redistribution.js";
+import { OperatorFailoverPolicy } from "./failover-policy.js";
 import { listAllPlacements, listAllShardAssignments } from "./redistribution.js";
 import type { MovementController } from "./movement-controller.js";
 
@@ -12,6 +13,7 @@ export interface InstanceDrainControllerOptions {
   readonly instanceDirectory: InstanceDirectory;
   readonly redistribution: RedistributionController;
   readonly movementController: MovementController;
+  readonly failoverPolicy?: OperatorFailoverPolicy;
 }
 
 async function collectPages<T>(first: Promise<{ items: readonly T[]; nextCursor?: string }>, next: (cursor: string) => Promise<{ items: readonly T[]; nextCursor?: string }>): Promise<T[]> {
@@ -47,7 +49,8 @@ export class InstanceDrainController {
   }
 
   async decommission(instanceId: InstanceId, evidence: AttestationEvidence): Promise<InstanceRecord> {
-    await this.finishDrainIfEmpty(instanceId);
+    const instance = await this.finishDrainIfEmpty(instanceId);
+    (this.options.failoverPolicy ?? new OperatorFailoverPolicy()).assertDecommissionPermitted(instance, evidence, "instance.decommission");
     return this.options.instanceDirectory.attestDecommissioned(instanceId, evidence);
   }
 

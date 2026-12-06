@@ -569,6 +569,8 @@ export interface PlacementRecord {
   readonly physicalShardIndex?: PhysicalShardIndex;
   readonly ownerInstanceId: InstanceId;
   readonly ownerEpoch: bigint;
+  /** Monotonic placement-authority generation assigned by ownership/redistribution/rebuild workflows. */
+  readonly placementGeneration?: bigint;
   readonly state: PlacementState;
   readonly dataReadiness: DataReadiness;
   readonly targetInstanceId?: InstanceId;
@@ -1638,6 +1640,7 @@ export const placementRecordCodec = createRecordCodec<PlacementRecord>(
     physicalShardIndex: physicalShardIndexField,
     ownerInstanceId: stringField,
     ownerEpoch: bigintField,
+    placementGeneration: bigintField,
     state: enumSpec(PLACEMENT_STATES),
     dataReadiness: enumSpec(DATA_READINESS_STATES),
     targetInstanceId: stringField,

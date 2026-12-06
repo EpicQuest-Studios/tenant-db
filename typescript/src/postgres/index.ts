@@ -13,3 +13,8 @@ export * from "./migration.js";
 export * from "./artifacts.js";
 export * from "./erasure.js";
 export * from "./schema-artifacts.js";
+export * from "./registry-core.js";
+export * from "./tenant-directory.js";
+export * from "./ownership-store.js";
+export * from "./instance-directory.js";
+export * from "./control-plane-registry.js";
