@@ -45,7 +45,7 @@
         },
         "phase": {
           "type": "string",
-          "pattern": "^(?:core-0|sqlite-[0-9]+|postgres-[0-9]+|ownership-[0-9]+|movement-[0-9]+|lifecycle-[0-9]+|privacy-[0-9]+)$",
+          "pattern": "^(?:core-0|sqlite-[0-9]+|postgres-[0-9]+|phase[0-9]+)$",
           "description": "Implementation/conformance phase at which the vector becomes mandatory."
         },
         "capability": {
@@ -57,6 +57,7 @@
           "type": "string",
           "enum": [
             "not-applicable",
+            "embedded",
             "sqlite-query",
             "sqlite-database",
             "postgres-query",
@@ -83,6 +84,7 @@
             "standalone-single-process",
             "local-multi-process",
             "multi-vm-portable",
+            "shared-cluster",
             "docker-compose",
             "kubernetes",
             "all"

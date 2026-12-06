@@ -29,15 +29,17 @@ Every vector has exactly these top-level fields:
 |---|---|
 | `id` | Stable test ID such as `TDB-CORE0-SER-001` |
 | `specRef` | Normative reference, for example `SPEC.md §7.2` |
-| `phase` | Phase/evidence gate: `core-0`, `sqlite-1`, `sqlite-2`, `postgres-3`, `phase4`, or `phase5` |
+| `phase` | Phase/evidence gate in the schema taxonomy (`core-0`, a numbered `sqlite-N`/`postgres-N` gate, or a numbered `phaseN` gate); current vectors use `core-0`, `sqlite-1`, `sqlite-2`, `postgres-3`, `phase4`, or `phase5` |
 | `capability` | Fine-grained capability name used for reporting and selection |
-| `mode` | `not-applicable`, one isolation mode, or `all` |
+| `mode` | `not-applicable`, `embedded`, `sqlite-query`, `sqlite-database`, `postgres-query`, `postgres-schema`, or `all` |
 | `backend` | `backend-neutral`, `sqlite`, `postgres`, `registry`, `transport`, `replication`, or `all` |
-| `deploymentProfile` | `profile-neutral`, one SPEC.md §13 profile, or `all` |
+| `deploymentProfile` | `profile-neutral`, one SPEC.md §13 profile, `shared-cluster`, or `all` |
 | `languages` | Languages required to execute the vector (`typescript`, `go`, or both) |
 | `setup` | Deterministic language-neutral fixture state |
 | `operations` | Ordered operation objects. Every object has an `op` discriminator; remaining fields are operation-specific |
 | `expected` | `results`, aligned by index with `operations` |
+
+`embedded` selects embedded SQLite execution/control-plane vectors that are not specific to one SQLite tenant isolation mode. `shared-cluster` is the PostgreSQL shared-cluster conformance topology; it is backend-specific evidence rather than one of the portable deployment profiles defined in SPEC.md §13.
 
 Expected results use one of two forms:
 
@@ -54,9 +56,9 @@ File location is organizational only. Runners must select vectors using the expl
 
 1. `phase` decides when the vector becomes mandatory.
 2. `capability` identifies the feature being certified.
-3. `mode` selects the tenant isolation mode (`sqlite-query`, `sqlite-database`, `postgres-query`, `postgres-schema`) or declares mode neutrality.
+3. `mode` selects embedded SQLite/control-plane behavior (`embedded`), selects a tenant isolation mode (`sqlite-query`, `sqlite-database`, `postgres-query`, `postgres-schema`), or declares mode neutrality.
 4. `backend` selects the implementation backend/port domain.
-5. `deploymentProfile` selects the deployment topology.
+5. `deploymentProfile` selects the deployment topology or PostgreSQL shared-cluster backend evidence.
 6. `languages` states which language bindings must pass the vector.
 
 A runner may skip a vector only when the matrix does not select that runner or when a backend explicitly does not implement a vector's declared optional capability. Skips must be counted and machine-reported. Silent absence is a conformance failure.

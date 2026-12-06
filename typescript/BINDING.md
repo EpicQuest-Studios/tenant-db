@@ -29,7 +29,7 @@ One npm package is published as `@epicquest-studios/tenant-db` with these canoni
 | `@epicquest-studios/tenant-db/placement` | Placement namespace geometry and resolution primitives |
 | `@epicquest-studios/tenant-db/transfer` | Artifact transfer/staging implementations, key-provider utilities, local filesystem transport, and S3-compatible object transport |
 | `@epicquest-studios/tenant-db/routing` | Tenant/owner routing, authenticated forwarding markers, replay protection, and forwarding adapters |
-| `@epicquest-studios/tenant-db/reconciler` | schema-reconciler integration hooks and portable scheduling contracts |
+| `@epicquest-studios/tenant-db/reconciler` | `RECONCILER_MODULE`, the contracts-only schema-reconciler integration boundary marker; concrete SQLite and PostgreSQL schema reconcilers/executors live in `/sqlite` and `/postgres` |
 | `@epicquest-studios/tenant-db/controlplane` | Control-plane composition roots, lifecycle/movement/redistribution/failover/registry-recovery services, and the standalone SQLite runtime |
 | `@epicquest-studios/tenant-db/testing` | Shared-vector TCK runner, deterministic barriers/gates, fake clock, failure injection, fixture utilities |
 | `@epicquest-studios/tenant-db/k8s` | Optional Kubernetes deployment adapter; never required by embedded use |
@@ -170,7 +170,7 @@ Callbacks may return `void`/`T` or `Promise<void>`/`Promise<T>`, but are always 
 
 ## 6. Runtime lifecycle
 
-Top-level runtimes implement `TenantDbRuntime`:
+Runtimes with an explicit start phase implement `TenantDbRuntime`:
 
 ```typescript
 interface TenantDbRuntime {
@@ -181,7 +181,9 @@ interface TenantDbRuntime {
 }
 ```
 
-Normative lifecycle:
+`SqliteTenantRuntime` implements this interface. It exposes public readonly `started`/`closed` accessors, and its `start()` method is idempotent and safe to race with itself. Tenant operations also invoke `start()` internally as a guard, but that convenience does not remove the explicit lifecycle contract. Construction performs validation and object wiring only; database files, workers, and storage are not opened before start/acquisition.
+
+Normative lifecycle for `TenantDbRuntime` implementations:
 
 1. Construction performs validation only; it does not open network sockets, database files, workers, or storage unless explicitly documented.
 2. `start()` is idempotent and safe to race with itself.
@@ -189,6 +191,8 @@ Normative lifecycle:
 4. `close()` is idempotent, stops new acquisitions, wakes queued work, applies a close deadline, drains or cancels controllers, closes engine handles outside global locks, closes workers/adapters, and waits for scoped callbacks according to their owner contracts.
 5. Operations after close fail `DATABASE_CLOSED`.
 6. Close failure is reported and leaves resources accounted/quarantined. Close is never silently successful when release is unverified.
+
+`PostgresTenantRuntime` is intentionally different. `createPostgresTenantRuntime(options)` validates the runtime/pool configuration and returns a runtime that is already active for tenant operations; there is no separate `start()` method. PostgreSQL connections are still established lazily by the underlying pool rather than eagerly during construction. `PostgresTenantRuntime` does not implement `TenantDbRuntime`, does not expose public `started` or `closed` properties, and keeps its closed state private. Its only public lifecycle operation is `close()`: the first call records closure privately and ends the pool, later calls are no-ops, and subsequent tenant operations fail with `DATABASE_CLOSED`.
 
 ## 7. Tenant and transaction API contract
 

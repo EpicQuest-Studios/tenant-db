@@ -1189,7 +1189,7 @@ Metrics/logging interfaces remain small implementation-injected ports. Raw tenan
 
 ## 9. Tenant runtime API contract
 
-Closure/scoped APIs are the default in both languages. Illustrative shapes remain as in the proposal, but bindings define exact syntax.
+Closure/scoped APIs are the default in both languages. This section defines language-neutral behavioral requirements rather than concrete syntax; `typescript/BINDING.md` §§6-7 and `go/BINDING.md` §§6-7 define the exact TypeScript and Go runtime API shapes.
 
 Required semantics:
 

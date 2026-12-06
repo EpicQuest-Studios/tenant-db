@@ -91,7 +91,17 @@ Important defaults include `maxOpenDatabases: 128`, idle close after five minute
 PostgreSQL is independent of SQLite ownership and movement. Every tenant-scoped operation — including a single-statement read — executes inside a transaction on a pinned connection with strict lifecycle admission and transaction-local tenant context.
 
 ```typescript
+import { parseTenantId, type TenantKey } from "@epicquest-studios/tenant-db";
 import { createPostgresTenantRuntime } from "@epicquest-studios/tenant-db/postgres";
+
+// Provisioning is control-plane work completed before this data-plane example.
+declare const provision: {
+  readonly tenant: {
+    readonly tenantKey: TenantKey;
+  };
+};
+
+const tenantId = parseTenantId("tenant-alpha");
 
 const pg = createPostgresTenantRuntime({
   connection: {
@@ -107,8 +117,8 @@ const pg = createPostgresTenantRuntime({
 
 try {
   await pg.withTenant({
-    tenantId: "tenant-alpha",
-    tenantKey: provisionedTenantKey, // canonical UUIDv7 TenantKey from control-plane provisioning
+    tenantId,
+    tenantKey: provision.tenant.tenantKey, // canonical UUIDv7 TenantKey from control-plane provisioning
     authenticatedPrincipalRef: "user-or-service-principal",
   }, async (db) => {
     await db.execute(
@@ -121,7 +131,7 @@ try {
 }
 ```
 
-This snippet shows the data-plane shape after the PostgreSQL control schema, roles, tenant lifecycle row, RLS policy, and schema migration have been provisioned. PostgreSQL operational requirements are substantial and normative: role/grant separation, `FORCE ROW LEVEL SECURITY`, strict lifecycle admission, session reset discipline, pooler compatibility, connection budgeting, schema-state scheduling, and privacy controls. Read `SPEC.md` §18 before composing a production deployment.
+The `provision` declaration represents an already completed application/control-plane provisioning result; it is not a shortcut past PostgreSQL provisioning. This snippet shows the data-plane shape after the PostgreSQL control schema, roles, tenant lifecycle row, RLS policy, and schema migration have been provisioned. PostgreSQL operational requirements are substantial and normative: role/grant separation, `FORCE ROW LEVEL SECURITY`, strict lifecycle admission, session reset discipline, pooler compatibility, connection budgeting, schema-state scheduling, and privacy controls. Read `SPEC.md` §18 before composing a production deployment.
 
 Strong isolation is the default. Weakening SQL admission or reset behavior requires explicit unsafe configuration and is outside the strong-isolation conformance profile.
 
