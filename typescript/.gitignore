@@ -1,5 +1,6 @@
-node_modules/
-dist/
-.test-dist/
+node_modules
+dist
+.test-dist
 *.tsbuildinfo
-benchmark-artifacts/
+benchmark-artifacts
+epicquest-studios-tenant-db-*.tgz

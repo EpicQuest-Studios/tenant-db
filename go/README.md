@@ -19,6 +19,16 @@ The behavioral source of truth is [`../SPEC.md`](../SPEC.md). The normative Go A
 
 `core` itself uses only the Go standard library. Database drivers, schema-reconciler packages, compression, and optional adapters remain behind their module boundaries.
 
+## Installation
+
+Go releases use the repository submodule tag convention `go/vX.Y.Z`; the version query itself omits the `go/` prefix:
+
+```bash
+go get github.com/EpicQuest-Studios/tenant-db/go@v0.2.0-alpha.0
+```
+
+Pin exact pre-release versions. The Go module is pre-1.0 and does not yet make a compatibility promise.
+
 ## Package layout
 
 - `core` — identifiers, canonical JSON, records, typed errors, call/page types, artifact envelopes, SPI/ports;

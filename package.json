@@ -1,0 +1,19 @@
+{
+  "name": "tenant-db-repository",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Repository-level documentation and release tooling for tenant-db",
+  "engines": {
+    "node": ">=24.15.0"
+  },
+  "scripts": {
+    "docs:build": "node scripts/build-pages.mjs --out .pages-dist",
+    "docs:preview": "node scripts/build-pages.mjs --out /tmp/tenantdb-pages-preview",
+    "docs:check": "node scripts/check-markdown-links.mjs && node scripts/build-pages.mjs --out .pages-dist"
+  },
+  "devDependencies": {
+    "markdown-it": "14.1.0"
+  }
+}

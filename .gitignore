@@ -1,0 +1,17 @@
+# Dependencies and generated JavaScript output
+node_modules
+dist
+.test-dist
+*.tsbuildinfo
+
+# Local documentation-site output
+.pages-dist
+
+# npm packages produced by local pack runs
+epicquest-studios-tenant-db-*.tgz
+
+# Local environment and OS noise
+.env
+.env.*
+!.env.example
+.DS_Store

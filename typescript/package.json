@@ -2,6 +2,7 @@
   "name": "@epicquest-studios/tenant-db",
   "version": "0.2.0-alpha.0",
   "description": "Tenant isolation, lifecycle, ownership, placement, and artifact control plane",
+  "license": "Apache-2.0",
   "type": "module",
   "sideEffects": false,
   "engines": {
@@ -59,36 +60,50 @@
     "./package.json": "./package.json"
   },
   "files": [
-    "dist/core",
-    "dist/sqlite",
-    "dist/postgres",
-    "dist/ownership",
-    "dist/placement",
-    "dist/transfer",
-    "dist/routing",
-    "dist/reconciler",
-    "dist/controlplane",
-    "dist/testing",
-    "dist/k8s",
-    "dist/adapters/litestream",
+    "dist",
     "BINDING.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node scripts/bundle-schema-reconciler.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && tsc -p tsconfig.test.json && node --test '.test-dist/test/**/*.test.js'",
     "check:boundaries": "node ../scripts/check-module-dag.mjs",
-    "bench": "npm run build && node benchmarks/core-bench.ts && node bench/run-all-benchmarks.mjs"
+    "bench": "npm run build && node benchmarks/core-bench.ts && node bench/run-all-benchmarks.mjs",
+    "verify:package": "node scripts/verify-package.mjs",
+    "prepack": "npm run build"
   },
   "devDependencies": {
+    "@epicquest-studios/schema-reconciler-core": "0.11.0",
+    "@epicquest-studios/schema-reconciler-postgresql": "0.11.0",
+    "@epicquest-studios/schema-reconciler-sqlite": "0.11.0",
     "@types/node": "26.6.6",
     "typescript": "7.0.2"
   },
   "dependencies": {
-    "@epicquest-studios/schema-reconciler-core": "file:./vendor/schema-reconciler-core-0.11.0.tgz",
-    "@epicquest-studios/schema-reconciler-postgresql": "file:./vendor/schema-reconciler-postgresql-0.11.0.tgz",
-    "@epicquest-studios/schema-reconciler-sqlite": "file:./vendor/schema-reconciler-sqlite-0.11.0.tgz",
     "@pgsql/parser": "1.6.6",
     "postgres": "4.1.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/EpicQuest-Studios/tenant-db.git",
+    "directory": "typescript"
+  },
+  "bugs": "https://github.com/EpicQuest-Studios/tenant-db/issues",
+  "keywords": [
+    "multi-tenant",
+    "tenancy",
+    "tenant-isolation",
+    "sqlite",
+    "postgresql",
+    "schema-reconciliation",
+    "control-plane",
+    "artifacts",
+    "privacy",
+    "gdpr"
+  ],
+  "homepage": "https://epicquest-studios.github.io/tenant-db/",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   }
 }

@@ -1,5 +1,11 @@
 # tenant-db
 
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![CI](https://github.com/EpicQuest-Studios/tenant-db/actions/workflows/ci.yml/badge.svg)](https://github.com/EpicQuest-Studios/tenant-db/actions/workflows/ci.yml)
+[![Docs](https://github.com/EpicQuest-Studios/tenant-db/actions/workflows/pages.yml/badge.svg)](https://epicquest-studios.github.io/tenant-db/)
+[![npm](https://img.shields.io/npm/v/%40epicquest-studios%2Ftenant-db?label=npm)](https://www.npmjs.com/package/@epicquest-studios/tenant-db)
+[![Go module](https://pkg.go.dev/badge/github.com/EpicQuest-Studios/tenant-db/go.svg)](https://pkg.go.dev/github.com/EpicQuest-Studios/tenant-db/go)
+
 `tenant-db` is a multi-tenant database runtime with native TypeScript and Go implementations. It combines embedded SQLite tenant databases, PostgreSQL tenant isolation modes, schema reconciliation, lifecycle/artifact management, ownership and movement control, privacy workflows, and shared cross-language conformance evidence.
 
 The repository is pre-1.0 alpha software. It is useful for evaluation and integration work, but APIs and formats must not be treated as stable compatibility promises yet.
@@ -63,6 +69,14 @@ Architectural invariants are specified rather than implied:
 The authoritative contract is [`SPEC.md`](SPEC.md). Its final section also preserves the architectural evidence and build-versus-reuse rationale behind these decisions.
 
 ## Quick start
+
+Install exact pre-release versions while the project is pre-1.0:
+
+```bash
+npm install @epicquest-studios/tenant-db@0.2.0-alpha.0
+# or
+go get github.com/EpicQuest-Studios/tenant-db/go@v0.2.0-alpha.0
+```
 
 ### TypeScript: standalone SQLite tenant
 
@@ -198,6 +212,10 @@ Examples are executable reference shapes, not production certification. Producti
 - [`docs/residual-risks.md`](docs/residual-risks.md) — risks that remain even when conformance is green.
 - [`docs/traceability-matrix.md`](docs/traceability-matrix.md) — implementation-to-conformance evidence summary.
 - [`docs/runbooks/`](docs/runbooks/standalone.md) — deployment-specific operational runbooks.
+- [`CHANGELOG.md`](CHANGELOG.md) — release notes and compatibility-relevant changes.
+- [`docs/RELEASING.md`](docs/RELEASING.md) — exact npm, Go module, GitHub Release, and documentation-site release procedure.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — development setup, verification expectations, and repository invariants.
+- [`SECURITY.md`](SECURITY.md) — private vulnerability reporting and supported-version policy.
 
 ## Repository layout
 
@@ -206,7 +224,7 @@ SPEC.md                  authoritative shared specification
 typescript/              TypeScript implementation, tests, benchmarks, binding docs
 go/                      Go implementation, tests, benchmarks, binding docs
 spec/conformance/        shared vector schemas, vectors, and traceability
-scripts/                 repository-wide module-boundary checker
+scripts/                 repository-wide module-boundary, markdown, documentation, and release checks
 examples/                deployment-profile examples
 docs/                    operations, capacity, privacy, risks, versioning, benchmarks
 ```
@@ -278,3 +296,9 @@ tenant-db minimizes observability data by design: raw tenant IDs, SQL text, bind
 ## Release status
 
 This is Draft/alpha software (`0.2.0-alpha.0` in TypeScript, pre-1.0 in Go). Kubernetes is optional and is not required by core or embedded artifacts. Deployment, compatibility, capacity, privacy, and failover claims require the executable evidence cited in the documentation; examples are not production certification.
+
+Releases use synchronized primary `vX.Y.Z` tags and Go submodule `go/vX.Y.Z` tags. See [`CHANGELOG.md`](CHANGELOG.md) for release notes and [`docs/RELEASING.md`](docs/RELEASING.md) for the complete publication and verification procedure.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

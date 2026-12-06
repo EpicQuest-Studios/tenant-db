@@ -1,0 +1,258 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without the leading v (for example 0.2.0-alpha.0)"
+        required: true
+        type: string
+      publish_npm:
+        description: "Publish to npm and create the GitHub Release (leave false for a rehearsal)"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  metadata:
+    name: Release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      publish_npm: ${{ steps.meta.outputs.publish_npm }}
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            version="${{ inputs.version }}"
+            publish_npm="${{ inputs.publish_npm }}"
+          else
+            version="${GITHUB_REF_NAME#v}"
+            publish_npm="true"
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          printf 'publish_npm=%s\n' "$publish_npm" >> "$GITHUB_OUTPUT"
+
+  verify:
+    name: Full verification
+    needs: metadata
+    runs-on: ubuntu-latest
+    services:
+      postgres-ts:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: tenantdb
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d tenantdb"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      postgres-go:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: tenantdb
+        ports:
+          - 55433:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d tenantdb"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            typescript/package-lock.json
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache-dependency-path: go/go.sum
+
+      - name: Install root documentation dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Install TypeScript dependencies
+        working-directory: typescript
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Validate release metadata and tags
+        env:
+          RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
+          PUBLISH_NPM: ${{ needs.metadata.outputs.publish_npm }}
+        run: |
+          set -euo pipefail
+          if [ "$PUBLISH_NPM" = "true" ]; then
+            node scripts/check-release-version.mjs --version "$RELEASE_VERSION"
+          else
+            node scripts/check-release-version.mjs --version "$RELEASE_VERSION" --skip-tags
+          fi
+
+      - name: Repository checks
+        run: |
+          set -euo pipefail
+          node scripts/check-module-dag.mjs
+          node scripts/check-markdown-links.mjs
+          node scripts/build-pages.mjs --out /tmp/tenantdb-pages-release-check
+
+      - name: TypeScript typecheck and tests
+        working-directory: typescript
+        env:
+          TENANTDB_PG_URL: postgres://postgres:postgres@127.0.0.1:55432/tenantdb
+        run: |
+          set -euo pipefail
+          npm run typecheck
+          npm run build
+          npm test
+
+      - name: TypeScript package tarball and clean-consumer verification
+        working-directory: typescript
+        run: npm run verify:package
+
+      - name: Go build, vet, and race-enabled tests
+        working-directory: go
+        env:
+          TENANTDB_PG_URL: postgres://postgres:postgres@127.0.0.1:55433/tenantdb
+        run: |
+          set -euo pipefail
+          go build ./...
+          go vet ./...
+          go test -race -count=1 ./...
+
+  publish:
+    name: Publish npm package and GitHub Release
+    needs: [metadata, verify]
+    if: needs.metadata.outputs.publish_npm == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+
+      - name: Install and build TypeScript package
+        working-directory: typescript
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+
+      - name: Re-verify release metadata, package version, and Go companion tag
+        env:
+          RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
+        run: node scripts/check-release-version.mjs --version "$RELEASE_VERSION"
+
+      - name: Pack release tarball
+        working-directory: typescript
+        env:
+          RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/tenantdb-release-artifacts
+          npm pack --pack-destination /tmp/tenantdb-release-artifacts >/tmp/tenantdb-npm-pack.txt
+          tarball="/tmp/tenantdb-release-artifacts/epicquest-studios-tenant-db-${RELEASE_VERSION}.tgz"
+          test -f "$tarball"
+          printf 'tarball=%s\n' "$tarball" >> "$GITHUB_OUTPUT"
+          cat /tmp/tenantdb-npm-pack.txt
+        id: pack
+
+      - name: Guard against republishing an existing npm version
+        env:
+          RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          package="@epicquest-studios/tenant-db@${RELEASE_VERSION}"
+          set +e
+          npm view "$package" version --registry=https://registry.npmjs.org/ >/tmp/tenantdb-npm-view.txt 2>/dev/null
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "$package is already published; refusing to overwrite an immutable release" >&2
+            exit 1
+          fi
+
+      - name: Publish to npm with provenance
+        working-directory: typescript
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "Using the NPM_TOKEN secret for npm authentication."
+            umask 077
+            printf '//registry.npmjs.org/:_authToken=%s\n' "$NODE_AUTH_TOKEN" >> "$HOME/.npmrc"
+          else
+            echo "NPM_TOKEN is not configured; using npm Trusted Publisher OIDC."
+            echo "If trusted publishing is not configured for this package and workflow, npm publish will fail closed."
+          fi
+          dist_tag="latest"
+          if [[ "${RELEASE_VERSION}" == *-* ]]; then
+            dist_tag="${RELEASE_VERSION#*-}"
+            dist_tag="${dist_tag%%.*}"
+          fi
+          echo "Using npm dist-tag ${dist_tag}."
+          # The repository .npmrc exists only so development can resolve the
+          # schema-reconciler build-time dependency from its static registry.
+          # It must not influence publication of tenant-db itself.
+          rm -f .npmrc
+          npm publish --registry=https://registry.npmjs.org/ --access public --provenance --tag "$dist_tag"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v${RELEASE_VERSION}"
+          node scripts/extract-release-notes.mjs --version "$RELEASE_VERSION" --out /tmp/tenantdb-release-notes.md
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "GitHub Release $tag already exists; leaving it unchanged"
+          else
+            gh release create "$tag" \
+              --title "tenant-db v${RELEASE_VERSION}" \
+              --notes-file /tmp/tenantdb-release-notes.md \
+              --verify-tag \
+              "$TARBALL"
+          fi

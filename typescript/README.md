@@ -19,6 +19,14 @@ The behavioral source of truth is [`../SPEC.md`](../SPEC.md). The normative Type
 
 Do not use a production PostgreSQL database for tests. Use a disposable PostgreSQL 18 instance.
 
+## Installation
+
+```bash
+npm install @epicquest-studios/tenant-db@0.2.0-alpha.0
+```
+
+Pin exact pre-release versions. The package is standards ESM and includes type declarations. Its SQLite/PostgreSQL migration paths embed the pinned schema-reconciler `0.11.0` runtime in `dist/vendor/schema-reconciler/`, so consumers do not need to configure the schema-reconciler static registry. The remaining runtime dependencies are ordinary npm packages pinned in `package.json`.
+
 ## Package layout
 
 Canonical subpath exports are:
@@ -178,3 +186,5 @@ The two output paths must be distinct. Results are single-environment measuremen
 - Conformance vectors and report contract: [`../spec/conformance/README.md`](../spec/conformance/README.md)
 - TypeScript benchmark harness notes: [`benchmarks/README.md`](benchmarks/README.md)
 - Deployment examples: [`../examples/`](../examples/standalone/README.md)
+- Release procedure: [`../docs/RELEASING.md`](../docs/RELEASING.md)
+- License: [`LICENSE`](LICENSE)
