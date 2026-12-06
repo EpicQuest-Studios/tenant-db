@@ -290,10 +290,15 @@ export type RouteDecision =
   | { readonly kind: "control-plane-only" }
   | { readonly kind: "error"; readonly errorCode: string; readonly retryable: boolean };
 
+export interface ForwardingBinding {
+  readonly tenantContext?: TenantContext;
+  readonly targetEndpoint?: string;
+}
+
 export interface Router {
   routeRequest(tenantContext: TenantContext, requestMeta: RequestMeta, options?: CallOptions): Promise<RouteDecision>;
   validateOwner(tenantContext: TenantContext, presentedOwnerEpoch: bigint, options?: CallOptions): Promise<void>;
-  markForwarded(requestMeta: RequestMeta): RequestMeta;
+  markForwarded(requestMeta: RequestMeta, binding?: ForwardingBinding): RequestMeta;
 }
 
 export interface ForwardingRequest {

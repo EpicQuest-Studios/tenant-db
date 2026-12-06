@@ -306,6 +306,10 @@ Raw data keys are `Uint8Array` values confined to `KeyProvider`/artifact codec b
 
 `AuditSink` receives structured append-oriented `AuditEvent` values. Metrics/logging ports are small injected interfaces (`MetricsSink`, `Logger`) and do not hard-wire a vendor. Raw tenant IDs are forbidden as default metric labels. Logs, metrics, traces, and audit events never include row payloads, bind values, raw SQL text, export/backup bytes, or secret key material.
 
+### 10.4 Forwarding authentication
+
+Phase 6 forwarding evidence is HMAC-SHA256 domain-separated as `tenant-db-forward-v1` and is bound to the tenant key, target endpoint, request ID, channel, and canonical request metadata. `InProcessForwardingAdapter` consumes a marker at most once per endpoint and rejects missing, invalid, or insufficiently bound evidence before invoking the deployment `authenticate` hook. Unbound legacy markers are rejected by default; `allowLegacyUnboundMarkers` is a compatibility-only escape hatch and must not be enabled for new deployments. Internal authentication secrets must be at least 16 bytes in this in-process reference adapter and should be much longer randomly generated values in production.
+
 ## 11. schema-reconciler integration dependency
 
 The required integration baseline is schema-reconciler `v0.11.0` as stated in SPEC.md §12. When the reconciler module is implemented, the TypeScript dependency form is a direct or peer dependency on the exact organizational packages `@epicquest-studios/schema-reconciler-core`, `@epicquest-studios/schema-reconciler-sqlite`, and `@epicquest-studios/schema-reconciler-postgresql` within the compatibility range pinned at that phase. The portable `reconciler` module may depend on schema-reconciler SPI/API packages, but never imports concrete tenant-db `sqlite` or `postgres` modules. Backend packages supply narrow `ReconciliationExecutor` implementations.
@@ -326,7 +330,7 @@ npm run typecheck
 npm run build
 npm test
 npm run check:boundaries
-npm run bench
+npm run bench # includes bench/run-benchmarks.mjs measured evidence harness
 node ../scripts/check-module-dag.mjs
 ```
 

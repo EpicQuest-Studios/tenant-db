@@ -230,7 +230,8 @@ test("minimal scale-out and drain redistribution execute real movements and dire
 test("forwarding requires internal auth, valid tamper-evident marker, and consumes markers at most once", async () => {
   const secret = "phase4-forwarding-secret";
   const router = new OwnershipRouter({ resolver: {} as never, forwardingSecret: secret });
-  const meta = router.markForwarded({ requestId: "req-1", channel: "control" });
+  const tenant = { tenantId: "tenant-forwarding", tenantKey: "018cc251-f400-7000-8000-0000000000ff", authenticatedPrincipalRef: "test" } as never;
+  const meta = router.markForwardedForRequest(tenant, "local", { requestId: "req-1", channel: "control" });
   assert.equal(meta.forwarded, true);
   let authenticated = 0;
   const adapter = new InProcessForwardingAdapter({
@@ -238,7 +239,7 @@ test("forwarding requires internal auth, valid tamper-evident marker, and consum
     authenticate: () => { authenticated += 1; },
     handlers: { local: async () => ({ status: 200, metadata: {} }) },
   });
-  const tenantContext = { tenantId: parseTenantId("tenant-forward"), tenantKey: createUuidV7() as TenantKey, authenticatedPrincipalRef: "test" };
+  const tenantContext = tenant;
   const request = { targetEndpoint: "local", tenantContext, requestMeta: meta };
   const response = await adapter.forwardOnce(request as never);
   assert.equal(response.status, 200);
