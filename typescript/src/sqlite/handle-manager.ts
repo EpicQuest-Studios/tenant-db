@@ -67,7 +67,7 @@ function leaseError(op: string, state: SqliteHandleState): TenantDbError {
 }
 
 function ownerUnreachable(op: string, databaseId: DatabaseId): TenantDbError {
-  return new TenantDbError("OWNER_UNREACHABLE", { op, backend: "sqlite", retryable: true, message: `no live owner handle is reachable for ${databaseId}` });
+  return new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "sqlite", retryable: true, message: `no live owner handle is reachable for ${databaseId}` });
 }
 
 export class SqliteHandleManager {
@@ -176,7 +176,7 @@ export class SqliteHandleManager {
 
   async fence(databaseId: DatabaseId, reason: string, deadlineMs: number, deleting = false, options?: CallOptions): Promise<CloseReport> {
     const entry = this.entries.get(databaseId);
-    if (entry === undefined) throw ownerUnreachable("sqlite.handle.fence", databaseId);
+    if (entry === undefined) return syntheticClosedReport(databaseId, 0n, "unknown");
     entry.state = deleting ? "deleting" : "fenced";
     for (const lease of entry.leases.values()) lease.cancel();
     const token = await this.beginDrain(databaseId, reason, deadlineMs, options);

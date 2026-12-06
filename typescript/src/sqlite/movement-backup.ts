@@ -39,7 +39,7 @@ export class SqliteOwnerOnlineBackupPort implements SqliteOnlineBackupPort {
     mkdirSync(path.dirname(request.destinationPath), { recursive: true, mode: 0o700 });
     const generation = this.handles.generation(request.databaseId);
     if (generation === undefined) {
-      throw new TenantDbError("OWNER_UNREACHABLE", { op, backend: "sqlite", retryable: true, message: "source owner handle is not reachable for Online Backup" });
+      throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "sqlite", retryable: true, message: "source owner handle is not reachable for Online Backup" });
     }
     const lease = this.handles.acquire(request.databaseId, "backup", op, generation);
     try {

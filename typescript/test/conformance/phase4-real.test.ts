@@ -96,7 +96,7 @@ test("unreachable source owner blocks movement instead of fabricating quiescence
     const close = await c.runtime.handles.closeAndVerify(c.databaseId);
     assert.equal(close.closeVerified, true);
     const movement = await c.movements.startMovement({ databaseId: c.databaseId, tenantKey: before.tenantKey!, targetInstanceId: "instance-b" as InstanceId, kind: "operator-move", reason: "source unavailable" }, "real-unreachable");
-    await assert.rejects(c.movements.runMovement(movement.movementId), (error: unknown) => error instanceof TenantDbError && ["OWNER_UNREACHABLE", "MOVEMENT_BLOCKED", "TRANSFER_FAILED"].includes(error.code));
+    await assert.rejects(c.movements.runMovement(movement.movementId), (error: unknown) => error instanceof TenantDbError && ["MOVEMENT_BLOCKED", "TRANSFER_FAILED"].includes(error.code));
     const after = await c.store.resolvePlacement(c.databaseId);
     assert.equal(after.ownerInstanceId, "instance-a");
     assert.equal(after.ownerEpoch, 1n);
