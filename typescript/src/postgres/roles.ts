@@ -30,6 +30,7 @@ ALTER ROLE ${quotePostgresIdentifier(name)} WITH ${attrs}${password === undefine
     role("tenantdb_auditor", "LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION INHERIT", passwords.tenantdbAuditor),
     `GRANT tenantdb_owner TO tenantdb_migrator`,
     `GRANT pg_signal_backend TO tenantdb_control`,
+    `GRANT pg_read_all_stats TO tenantdb_admin`,
     `REVOKE tenantdb_owner FROM tenantdb_runtime`,
     `REVOKE tenantdb_migrator FROM tenantdb_runtime`,
     `REVOKE tenantdb_control FROM tenantdb_runtime`,
@@ -163,6 +164,34 @@ export async function verifyPostgresRoleMatrix(connection: PostgresLowLevelConne
   } catch (error) { throw mapPostgresError(error, op); }
 }
 
+const TENANTDB_CONTROL_SCHEMA = "tenantdb_control";
+const REVIEWED_CONNECTION_UTILIZATION_FUNCTION = "tenantdb_control.observed_connection_utilization()";
+
+function governanceFunctionName(row: Record<string, unknown>): string {
+  return `${String(row.schema_name)}.${String(row.function_name)}(${String(row.args ?? "")})`;
+}
+
+function normalizedSearchPathConfig(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  for (const entry of value.split("\n")) {
+    const trimmed = entry.trim();
+    if (!trimmed.startsWith("search_path=")) continue;
+    return trimmed.slice("search_path=".length).split(",").map((part) => part.trim()).filter((part) => part.length !== 0).join(",");
+  }
+  return undefined;
+}
+
+function expectCanonicalConnectionUtilizationFunction(row: Record<string, unknown>, name: string, findings: string[]): void {
+  if (row.owner !== "tenantdb_admin") findings.push(`security-definer-owner:${name}:${String(row.owner)}`);
+  if (row.security_definer !== true) findings.push(`security-definer-not-definer:${name}`);
+  const searchPath = normalizedSearchPathConfig(row.config);
+  if (searchPath !== "tenantdb_control,pg_catalog") findings.push(`security-definer-search-path:${name}:${searchPath ?? "absent"}`);
+  if (row.language !== "sql" || row.volatility !== "s") findings.push(`security-definer-shape:${name}:${String(row.language)}:${String(row.volatility)}`);
+  if (row.runtime_execute !== true || row.control_execute !== true || row.migrator_execute !== true || row.auditor_execute === true || row.public_execute === true) {
+    findings.push(`security-definer-grants:${name}`);
+  }
+}
+
 export async function verifyPostgresObjectGovernance(
   connection: PostgresLowLevelConnection,
   input: { readonly schemaNames?: readonly string[]; readonly securityDefinerAllowlist?: readonly string[] } = {},
@@ -173,49 +202,72 @@ export async function verifyPostgresObjectGovernance(
        has_table_privilege('tenantdb_runtime',c.oid,'TRUNCATE') AS runtime_truncate,
        has_table_privilege('tenantdb_control',c.oid,'TRUNCATE') AS control_truncate
      FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-     WHERE c.relkind IN ('r','p') AND n.nspname NOT IN ('pg_catalog','information_schema','tenantdb_control')
-       AND (cardinality($1::text[])=0 OR n.nspname=ANY($1::text[]))`, [schemas]);
+     WHERE c.relkind IN ('r','p') AND n.nspname NOT IN ('pg_catalog','information_schema')
+       AND (n.nspname='tenantdb_control' OR cardinality($1::text[])=0 OR n.nspname=ANY($1::text[]))`, [schemas]);
   const functions = await connection.query<Record<string, unknown>>(
-    `SELECT n.nspname AS schema_name,p.proname AS function_name,pg_get_function_identity_arguments(p.oid) AS args
-     FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-     WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog','information_schema','tenantdb_control')
-       AND (cardinality($1::text[])=0 OR n.nspname=ANY($1::text[]))`, [schemas]);
+    `SELECT n.nspname AS schema_name,p.proname AS function_name,pg_get_function_identity_arguments(p.oid) AS args,
+       pg_get_userbyid(p.proowner) AS owner,p.prosecdef AS security_definer,array_to_string(p.proconfig,E'\n') AS config,
+       l.lanname AS language,p.provolatile::text AS volatility,
+       has_function_privilege('tenantdb_runtime',p.oid,'EXECUTE') AS runtime_execute,
+       has_function_privilege('tenantdb_control',p.oid,'EXECUTE') AS control_execute,
+       has_function_privilege('tenantdb_migrator',p.oid,'EXECUTE') AS migrator_execute,
+       has_function_privilege('tenantdb_auditor',p.oid,'EXECUTE') AS auditor_execute,
+       (p.proacl IS NULL OR EXISTS(SELECT 1 FROM aclexplode(p.proacl) acl WHERE acl.grantee=0 AND acl.privilege_type='EXECUTE')) AS public_execute
+     FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace JOIN pg_language l ON l.oid=p.prolang
+     WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog','information_schema')`);
   const defaults = await connection.query<{ present: boolean }>(
     `SELECT EXISTS(SELECT 1 FROM pg_default_acl d JOIN pg_roles r ON r.oid=d.defaclrole JOIN pg_namespace n ON n.oid=d.defaclnamespace
       WHERE r.rolname='tenantdb_owner' AND (cardinality($1::text[])=0 OR n.nspname=ANY($1::text[]))) AS present`, [schemas]);
   const findings: string[] = [];
   const ownerViolations: string[] = [];
   for (const row of rows) {
-    const object = `${String(row.schema_name)}.${String(row.object_name)}`;
-    if (row.owner !== "tenantdb_owner") { ownerViolations.push(object); findings.push(`owner:${object}`); }
+    const schemaName = String(row.schema_name);
+    const object = `${schemaName}.${String(row.object_name)}`;
+    const expectedOwner = schemaName === TENANTDB_CONTROL_SCHEMA ? "tenantdb_admin" : "tenantdb_owner";
+    if (row.owner !== expectedOwner) { ownerViolations.push(object); findings.push(`owner:${object}:${String(row.owner)}`); }
     if (row.runtime_truncate === true) findings.push(`runtime-truncate:${object}`);
     if (row.control_truncate === true) findings.push(`control-truncate:${object}`);
   }
   const allow = new Set(input.securityDefinerAllowlist ?? []);
-  const securityDefinerFunctions = functions.map((row) => `${String(row.schema_name)}.${String(row.function_name)}(${String(row.args ?? "")})`);
-  for (const name of securityDefinerFunctions) if (!allow.has(name)) findings.push(`security-definer:${name}`);
+  allow.add(REVIEWED_CONNECTION_UTILIZATION_FUNCTION);
+  const securityDefinerFunctions = functions.map(governanceFunctionName);
+  let canonicalUtilizationSeen = false;
+  for (const row of functions) {
+    const name = governanceFunctionName(row);
+    if (name === REVIEWED_CONNECTION_UTILIZATION_FUNCTION) {
+      canonicalUtilizationSeen = true;
+      expectCanonicalConnectionUtilizationFunction(row, name, findings);
+    } else if (!allow.has(name)) {
+      findings.push(`security-definer:${name}`);
+    }
+  }
+  if (!canonicalUtilizationSeen) findings.push(`security-definer-missing:${REVIEWED_CONNECTION_UTILIZATION_FUNCTION}`);
   const sequences = await connection.query<Record<string, unknown>>(
     `SELECT n.nspname AS schema_name,c.relname AS object_name,pg_get_userbyid(c.relowner) AS owner,
        has_sequence_privilege('tenantdb_runtime',c.oid,'USAGE') AS runtime_usage,
        has_sequence_privilege('tenantdb_control',c.oid,'USAGE') AS control_usage,
        has_sequence_privilege('tenantdb_control',c.oid,'UPDATE') AS control_update
      FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-     WHERE c.relkind='S' AND n.nspname NOT IN ('pg_catalog','information_schema','tenantdb_control')
-       AND (cardinality($1::text[])=0 OR n.nspname=ANY($1::text[]))`, [schemas]);
+     WHERE c.relkind='S' AND n.nspname NOT IN ('pg_catalog','information_schema')
+       AND (n.nspname='tenantdb_control' OR cardinality($1::text[])=0 OR n.nspname=ANY($1::text[]))`, [schemas]);
   for (const row of sequences) {
-    const object = `${String(row.schema_name)}.${String(row.object_name)}`;
-    if (row.owner !== "tenantdb_owner") { ownerViolations.push(object); findings.push(`sequence-owner:${object}`); }
-    if (row.runtime_usage !== true) findings.push(`runtime-sequence-usage-missing:${object}`);
-    if (row.control_usage !== true || row.control_update !== true) findings.push(`control-sequence-privileges-missing:${object}`);
+    const schemaName = String(row.schema_name);
+    const object = `${schemaName}.${String(row.object_name)}`;
+    const expectedOwner = schemaName === TENANTDB_CONTROL_SCHEMA ? "tenantdb_admin" : "tenantdb_owner";
+    if (row.owner !== expectedOwner) { ownerViolations.push(object); findings.push(`sequence-owner:${object}:${String(row.owner)}`); }
+    if (schemaName !== TENANTDB_CONTROL_SCHEMA) {
+      if (row.runtime_usage !== true) findings.push(`runtime-sequence-usage-missing:${object}`);
+      if (row.control_usage !== true || row.control_update !== true) findings.push(`control-sequence-privileges-missing:${object}`);
+    }
   }
   const executable = await connection.query<Record<string, unknown>>(
     `SELECT n.nspname AS schema_name,p.proname AS function_name,pg_get_function_identity_arguments(p.oid) AS args,
        has_function_privilege('tenantdb_runtime',p.oid,'EXECUTE') AS runtime_execute
      FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-     WHERE n.nspname NOT IN ('pg_catalog','information_schema','tenantdb_control')
-       AND (cardinality($1::text[])=0 OR n.nspname=ANY($1::text[]))`, [schemas]);
+     WHERE n.nspname NOT IN ('pg_catalog','information_schema')
+       AND (n.nspname='tenantdb_control' OR cardinality($1::text[])=0 OR n.nspname=ANY($1::text[]))`, [schemas]);
   for (const row of executable) {
-    const name = `${String(row.schema_name)}.${String(row.function_name)}(${String(row.args ?? "")})`;
+    const name = governanceFunctionName(row);
     if (row.runtime_execute === true && !allow.has(name)) findings.push(`runtime-function-execute-unapproved:${name}`);
   }
   const extensionRows = await connection.query<Record<string, unknown>>(

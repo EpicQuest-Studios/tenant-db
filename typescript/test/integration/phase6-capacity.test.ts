@@ -34,23 +34,24 @@ test("phase6 sqlite open-handle budget is enforced and repeated open/close does 
     await provision(standalone.runtime, "capacity-b");
 
     let releaseFirst!: () => void;
-    const firstEntered = new Promise<void>((resolve) => {
-      void standalone.runtime.withTenant("capacity-a" as TenantId, async (db) => db.transaction(async (tx) => {
-        resolve();
-        await new Promise<void>((release) => { releaseFirst = release; });
-        return tx.query("SELECT count(*) AS count FROM items");
-      }));
-    });
+    let firstEnteredResolve!: () => void;
+    const firstEntered = new Promise<void>((resolve) => { firstEnteredResolve = resolve; });
+    const firstOperation = standalone.runtime.withTenant("capacity-a" as TenantId, async (db) => db.transaction(async (tx) => {
+      firstEnteredResolve();
+      await new Promise<void>((release) => { releaseFirst = release; });
+      return tx.query("SELECT count(*) AS count FROM items");
+    }));
     await firstEntered;
     await assert.rejects(
       standalone.runtime.withTenant("capacity-b" as TenantId, (db) => db.query("SELECT 1")),
       (error) => error instanceof TenantDbError && error.code === "HANDLE_EXHAUSTED",
     );
     releaseFirst();
+    await firstOperation;
 
     const baselineFds = fdCount();
     const baselineMemory = process.memoryUsage();
-    for (let iteration = 0; iteration < 20; iteration += 1) {
+    for (let iteration = 0; iteration < 100; iteration += 1) {
       await standalone.runtime.withTenant("capacity-a" as TenantId, (db) => db.transaction(async (tx) => {
         await tx.execute("INSERT INTO items(id,payload) VALUES(?,?)", [iteration + 1, "x".repeat(128)]);
         await tx.execute("DELETE FROM items WHERE id=?", [iteration + 1]);
@@ -59,9 +60,9 @@ test("phase6 sqlite open-handle budget is enforced and repeated open/close does 
     const afterFds = fdCount();
     const afterMemory = process.memoryUsage();
     if (baselineFds !== undefined && afterFds !== undefined) {
-      assert.ok(afterFds <= baselineFds + 3, `SQLite descriptor count grew beyond close noise: ${baselineFds} -> ${afterFds}`);
+      assert.ok(afterFds <= baselineFds + 1, `SQLite descriptor count grew beyond close noise: ${baselineFds} -> ${afterFds}`);
     }
-    assert.ok(afterMemory.heapUsed - baselineMemory.heapUsed < 64 * 1024 * 1024, `heap growth was not bounded for repeated tiny operations: ${baselineMemory.heapUsed} -> ${afterMemory.heapUsed}`);
+    assert.ok(afterMemory.heapUsed - baselineMemory.heapUsed < 16 * 1024 * 1024, `heap growth was not bounded for repeated tiny operations: ${baselineMemory.heapUsed} -> ${afterMemory.heapUsed}`);
   } finally {
     await standalone.runtime.close().catch(() => undefined);
     rmSync(root, { recursive: true, force: true });
@@ -91,6 +92,22 @@ test("phase6 PostgreSQL fleet connection budgeting accounts for pools, migrators
   const invalid = evaluatePostgresConnectionBudget({ ...declaration, applications: [{ name: "api", instances: 10, pools: [{ name: "runtime", maxServerConnections: 10 }] }] });
   assert.equal(invalid.valid, false);
   assert.ok(invalid.findings.some((finding) => finding.includes("exceeds the server connection budget")));
+
+  const negativePool = evaluatePostgresConnectionBudget({ ...declaration, applications: [{ name: "api", instances: 1, pools: [{ name: "runtime", maxServerConnections: -1 }] }] });
+  assert.equal(negativePool.valid, false);
+  assert.ok(negativePool.findings.some((finding) => finding.includes("maxServerConnections")));
+  const negativeReconcile = evaluatePostgresConnectionBudget({ ...declaration, connectionsPerReconcile: -1 });
+  assert.equal(negativeReconcile.valid, false);
+  assert.ok(negativeReconcile.findings.some((finding) => finding.includes("connectionsPerReconcile")));
+  for (const badNumber of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 1.5]) {
+    const invalidPoolNumber = evaluatePostgresConnectionBudget({ ...declaration, applications: [{ name: "api", instances: 1, pools: [{ name: "runtime", maxServerConnections: badNumber }] }] });
+    assert.equal(invalidPoolNumber.valid, false);
+    assert.ok(invalidPoolNumber.findings.some((finding) => finding.includes("maxServerConnections")));
+  }
+  assert.throws(
+    () => assertPostgresConnectionBudget({ ...declaration, connectionsPerReconcile: -1 }),
+    (error) => error instanceof TenantDbError && error.code === "RESOURCE_EXHAUSTED",
+  );
 
   const databaseUrl = process.env.TENANTDB_PG_URL;
   if (databaseUrl === undefined) {

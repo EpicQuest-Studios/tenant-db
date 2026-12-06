@@ -1,6 +1,6 @@
 # Phase 6 benchmark evidence
 
-This page records measurements produced by `typescript/bench/run-benchmarks.mjs`. They are observations from one benchmark execution, not service-level objectives and not cross-machine claims.
+This page records measurements produced by `typescript/bench/run-benchmarks.mjs` (Phase 6). Phase 1 SQLite evidence is written separately through `TENANTDB_BENCHMARK_JSON_OUT`; Phase 6 evidence uses `TENANTDB_PHASE6_BENCHMARK_JSON_OUT`, so one run never overwrites the other. They are observations from one benchmark execution, not service-level objectives and not cross-machine claims.
 
 ## Method
 
@@ -10,8 +10,9 @@ Run:
 cd typescript
 npm run build
 TENANTDB_PG_URL=postgres://postgres:postgres@127.0.0.1:55432/tenantdb \
-  TENANTDB_BENCHMARK_JSON_OUT=/tmp/tenantdb-phase6-benchmark.json \
-  node bench/run-benchmarks.mjs
+  TENANTDB_BENCHMARK_JSON_OUT=/tmp/tenantdb-sqlite-phase1-benchmark.json \
+  TENANTDB_PHASE6_BENCHMARK_JSON_OUT=/tmp/tenantdb-phase6-benchmark.json \
+  npm run bench
 ```
 
 The suite uses real SQLite databases, the real movement state machine and data plane, real local artifact publication, and a real PostgreSQL 18 server when `TENANTDB_PG_URL` is set. SQLite uses direct execution and multiple independent runtime instances with disjoint storage roots in one benchmark process. The noisy-neighbor case therefore measures in-process queue/event-loop/IO interference, not cgroup or multi-host isolation. Output JSON contains workload, hardware, runtime, and limitation metadata.

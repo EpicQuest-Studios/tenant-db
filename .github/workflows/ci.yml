@@ -36,17 +36,22 @@ jobs:
       - name: Test
         working-directory: typescript
         run: npm test
-      - name: Benchmarks
+      - name: TypeScript Phase 1 and Phase 6 benchmarks
         working-directory: typescript
         run: |
-          TENANTDB_BENCHMARK_JSON_OUT=../benchmark-artifacts/typescript-sqlite-phase1-benchmark.json npm run bench
-          node --input-type=module -e "import { readFileSync } from 'node:fs'; JSON.parse(readFileSync('../benchmark-artifacts/typescript-sqlite-phase1-benchmark.json', 'utf8'));"
-      - name: Upload benchmark artifact
+          mkdir -p ../benchmark-artifacts
+          TENANTDB_BENCHMARK_JSON_OUT=../benchmark-artifacts/typescript-sqlite-phase1-benchmark.json \
+            TENANTDB_PHASE6_BENCHMARK_JSON_OUT=../benchmark-artifacts/typescript-phase6-benchmark.json \
+            npm run bench
+          node --input-type=module -e "import { readFileSync } from 'node:fs'; for (const file of ['../benchmark-artifacts/typescript-sqlite-phase1-benchmark.json', '../benchmark-artifacts/typescript-phase6-benchmark.json']) JSON.parse(readFileSync(file, 'utf8'));"
+      - name: Upload TypeScript benchmark artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: typescript-benchmarks-node-${{ matrix.node }}
-          path: benchmark-artifacts/typescript-sqlite-phase1-benchmark.json
+          path: |
+            benchmark-artifacts/typescript-sqlite-phase1-benchmark.json
+            benchmark-artifacts/typescript-phase6-benchmark.json
           if-no-files-found: error
       - name: TypeScript module boundaries
         working-directory: typescript
@@ -79,7 +84,7 @@ jobs:
       - name: Race-enabled tests
         working-directory: go
         run: go test -race -count=1 ./...
-      - name: Benchmarks (20 samples per measurement)
+      - name: Go Phase 1 benchmarks (20 samples per measurement)
         working-directory: go
         shell: bash
         run: |
@@ -90,12 +95,24 @@ jobs:
           set -e
           node ../.github/scripts/extract-go-benchmark-report.mjs /tmp/go-benchmark-output.txt ../benchmark-artifacts/go-sqlite-phase1-benchmarks.json
           exit "${benchmark_status}"
-      - name: Upload benchmark artifact
+      - name: Go Phase 6 benchmarks
+        working-directory: go
+        shell: bash
+        run: |
+          mkdir -p ../benchmark-artifacts
+          set +e
+          go test ./sqlite ./controlplane ./routing -run '^$' -bench . -benchmem 2>&1 | tee ../benchmark-artifacts/go-phase6-benchmarks.txt
+          benchmark_status="${PIPESTATUS[0]}"
+          set -e
+          exit "${benchmark_status}"
+      - name: Upload Go benchmark artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: go-benchmarks-go-${{ matrix.go }}
-          path: benchmark-artifacts/go-sqlite-phase1-benchmarks.json
+          path: |
+            benchmark-artifacts/go-sqlite-phase1-benchmarks.json
+            benchmark-artifacts/go-phase6-benchmarks.txt
           if-no-files-found: error
 
   core0-cross-language-tck:

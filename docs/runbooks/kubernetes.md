@@ -1,15 +1,65 @@
 # Runbook: optional Kubernetes deployment
 
-Kubernetes is optional. Core, embedded, SQLite, PostgreSQL, routing, movement, and artifact functionality do not require Kubernetes. The `k8s` module is an adapter boundary only.
+Reference manifest: `examples/kubernetes/tenantdb-statefulset.yaml`. Kubernetes is optional; no core or embedded artifact depends on it.
 
-When Kubernetes is used:
+## Startup order
 
-1. Use one stable instance identity per logical tenant-db instance; do not let pod names silently redefine logical identity.
-2. Use RWO volumes with verified exclusive attachment for SQLite ownership. The adapter validates RWOP/exclusive-storage evidence; do not weaken that check.
-3. Configure termination/sidecar or orchestrator evidence carefully. Pod deletion is not automatically high-assurance death evidence for data authority.
-4. Use Secrets or an external KMS for keys and forwarding/internal authentication material. Never commit them.
-5. Set resource requests/limits for memory, CPU, ephemeral storage, and process counts; align them with `maxOpenDatabases`, artifact staging, and PostgreSQL pool budgets.
-6. Use PodDisruptionBudgets and ordered rollout only as availability controls. They are not correctness fencing.
-7. Before upgrade/drain, stop admissions, complete/abort movements, drain leases, close runtime handles, and verify shutdown evidence.
+1. Provision external PostgreSQL and S3-compatible object storage first.
+2. Create the deployment `ConfigMap` and `Secret` exactly as shown in `examples/kubernetes/README.md`; use real secret management outside demos.
+3. Build and load/push the image under test.
+4. Validate and apply the headless Service/StatefulSet.
+5. Wait for ordered rollout and inspect per-pod registry/object-store initialization logs.
+6. Confirm stable pod identity, endpoint DNS, RWOP PVC binding, and instance registration before admissions.
 
-A Kubernetes deployment claim is valid only for the exact manifests/helm values tested. The core portable modules must remain free of Kubernetes dependencies, enforced by `node scripts/check-module-dag.mjs`.
+Exact validation/install commands:
+
+```sh
+cd examples/kubernetes
+kubectl apply --dry-run=client --validate=false -f tenantdb-statefulset.yaml
+kubectl apply -f tenantdb-statefulset.yaml
+kubectl rollout status statefulset/tenantdb
+kubectl get pods,pvc -l app.kubernetes.io/name=tenantdb
+```
+
+## Configuration shape
+
+Important pod environment values are:
+
+- `POD_NAME` from the downward API;
+- `TENANTDB_INSTANCE_ID=$(POD_NAME)` for stable logical instance identity;
+- `TENANTDB_STORAGE_PATH=/var/lib/tenantdb/data` on that pod's exclusive PVC;
+- `TENANTDB_PG_URL` and `TENANTDB_REGISTRY_SCHEMA` for shared control-plane authority;
+- object endpoint/bucket/region/access credentials for artifact transport;
+- `TENANTDB_AGENT_PORT=8080` behind the headless service.
+
+Production deployments must additionally configure authenticated/TLS target-agent communication and forwarding secrets through Kubernetes Secrets/external KMS.
+
+## Health/readiness criteria
+
+1. `kubectl rollout status statefulset/tenantdb` succeeds.
+2. Every pod is Ready; TCP readiness means the process is listening, but operators must also inspect logs for registry and object-store initialization.
+3. `kubectl get pvc` shows one Bound PVC per pod; access mode is exactly `ReadWriteOncePod`.
+4. `tenantdb-N.tenantdb-headless` resolves inside the cluster.
+5. No two pods register the same logical instance/storage identity.
+
+## Recovery decision tree
+
+1. Pod crash/restart: Kubernetes restarts same pod identity/PVC. The process must use a fresh incarnation and runtime recovery before admissions.
+2. Pod deletion: allow StatefulSet recreation. Do not manually attach its PVC elsewhere.
+3. Node loss: RWOP prevents concurrent attachment, but blockage is preferable to unsafe failover. Follow Kubernetes storage/orchestrator evidence and only then use accepted death attestation workflows.
+4. PVC Pending: inspect storage class/capacity with `kubectl describe pvc`; do not weaken RWOP to RWX to force startup.
+5. Registry or object store unavailable: stop admissions/movements; correctness decisions fail closed until authority is restored.
+6. Ambiguous movement outcome: block for operator resolution using recorded movement/no-commit evidence. Pod disappearance alone never proves no-commit.
+
+## Rollback checkpoints
+
+Before image upgrade: stop admissions, complete/abort movements, record image digest, registry version/backup, object versions, owner epochs, placement generations, PVC names, and artifact IDs. Use rolling update only after the first canary pod passes readiness and validation. Rollback to the prior image digest with writes stopped if control-plane schema compatibility is not explicitly forward/backward certified.
+
+## Validation commands
+
+```sh
+kubectl apply --dry-run=client --validate=false -f examples/kubernetes/tenantdb-statefulset.yaml
+kubectl get statefulset/tenantdb -o yaml
+kubectl get pvc tenant-data-tenantdb-0 -o jsonpath='{.spec.accessModes}{"\n"}'
+kubectl logs tenantdb-0 --tail=100
+```

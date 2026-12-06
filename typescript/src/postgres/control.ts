@@ -37,13 +37,14 @@ export const POSTGRES_CONTROL_SCHEMA_SQL = [
    LANGUAGE sql
    SECURITY DEFINER
    STABLE
-   SET search_path = pg_catalog
+   SET search_path = tenantdb_control, pg_catalog
    AS $$
      SELECT coalesce(usename,'')::text, coalesce(application_name,'')::text, coalesce(state,'')::text, count(*)::bigint
      FROM pg_catalog.pg_stat_activity
      WHERE backend_type = 'client backend'
      GROUP BY 1,2,3
    $$`,
+  `ALTER FUNCTION tenantdb_control.observed_connection_utilization() OWNER TO tenantdb_admin`,
   `REVOKE ALL ON FUNCTION tenantdb_control.observed_connection_utilization() FROM PUBLIC`,
   `GRANT EXECUTE ON FUNCTION tenantdb_control.observed_connection_utilization() TO tenantdb_runtime, tenantdb_control, tenantdb_migrator`,
   `SET ROLE tenantdb_admin`,

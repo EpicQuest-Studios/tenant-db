@@ -1,0 +1,117 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: tenantdb-headless
+  labels:
+    app.kubernetes.io/name: tenantdb
+    app.kubernetes.io/component: data-plane
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: tenantdb
+  ports:
+    - name: target-agent
+      port: 8080
+      targetPort: target-agent
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: tenantdb
+  labels:
+    app.kubernetes.io/name: tenantdb
+spec:
+  serviceName: tenantdb-headless
+  replicas: 3
+  podManagementPolicy: OrderedReady
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      partition: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tenantdb
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tenantdb
+        app.kubernetes.io/component: data-plane
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        fsGroup: 65532
+      containers:
+        - name: tenantdb
+          image: tenantdb-example:local
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: target-agent
+              containerPort: 8080
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: TENANTDB_INSTANCE_ID
+              value: "$(POD_NAME)"
+            - name: TENANTDB_STORAGE_PATH
+              value: /var/lib/tenantdb/data
+            - name: TENANTDB_AGENT_PORT
+              value: "8080"
+            - name: TENANTDB_PG_URL
+              valueFrom:
+                secretKeyRef:
+                  name: tenantdb-deployment
+                  key: postgres-url
+            - name: TENANTDB_REGISTRY_SCHEMA
+              value: tenantdb_registry
+            - name: TENANTDB_S3_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: tenantdb-deployment
+                  key: s3-endpoint
+            - name: TENANTDB_S3_REGION
+              value: us-east-1
+            - name: TENANTDB_S3_BUCKET
+              value: tenantdb-artifacts
+            - name: TENANTDB_S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: tenantdb-deployment
+                  key: s3-access-key-id
+            - name: TENANTDB_S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tenantdb-deployment
+                  key: s3-secret-access-key
+          readinessProbe:
+            tcpSocket:
+              port: target-agent
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 12
+          livenessProbe:
+            tcpSocket:
+              port: target-agent
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+          volumeMounts:
+            - name: tenant-data
+              mountPath: /var/lib/tenantdb/data
+  volumeClaimTemplates:
+    - metadata:
+        name: tenant-data
+      spec:
+        accessModes:
+          - ReadWriteOncePod
+        resources:
+          requests:
+            storage: 10Gi

@@ -78,7 +78,11 @@ export interface Context {
 
 type ContextLifecycle = SqliteTenantRuntime["handles"];
 
-async function context(root: string, sameStorage: boolean): Promise<Context> {
+export interface Phase4RealTestContextOptions {
+  readonly dataPlaneDecorator?: (dataPlane: MovementDataPlane) => MovementDataPlane;
+}
+
+async function context(root: string, sameStorage: boolean, options: Phase4RealTestContextOptions = {}): Promise<Context> {
   const registry = openLocalSqliteControlPlaneRegistry({ path: path.join(root, "registry.sqlite") });
   const store = new EmbeddedOwnershipStore({ persistence: registry.persistence });
   const instances = new EmbeddedInstanceDirectory({ persistence: registry.persistence });
@@ -106,7 +110,7 @@ async function context(root: string, sameStorage: boolean): Promise<Context> {
   lifecycle.closeAndVerify = async (...args) => { const result = await originalClose(...args); closed = result.closeVerified; return result; };
   const backupPort = new SqliteOwnerOnlineBackupPort(runtime.handles, runtime.backend);
   const targetStorageRoots = new Map<string, string>([[target, targetRoot]]);
-  const dataPlane = new SqliteFileMovementDataPlane({
+  const realDataPlane = new SqliteFileMovementDataPlane({
     artifactRoot: path.join(root, "artifacts"),
     artifactCatalog: registry.tenantDirectory,
     backupPort,
@@ -117,6 +121,7 @@ async function context(root: string, sameStorage: boolean): Promise<Context> {
       return pathToFileURL(path.join(base, relative)).href;
     },
   });
+  const dataPlane = options.dataPlaneDecorator?.(realDataPlane) ?? realDataPlane;
   let sequence = 0;
   const movements = new MovementController({ ownershipStore: store, lifecycle, dataPlane, instanceDirectory: instances, schemaReconciliationBarrier: new DirectorySchemaReconciliationBarrier(registry.tenantDirectory), now: ts, id: () => `018cc251-f400-7000-8000-${(++sequence).toString(16).padStart(12, "0")}` });
   let redistributionSequence = 0;
@@ -126,8 +131,8 @@ async function context(root: string, sameStorage: boolean): Promise<Context> {
   Object.defineProperty(contextValue, "closed", { get: () => closed });
   return contextValue;
 }
-export async function createPhase4RealTestContext(root: string, sameStorage = false): Promise<Context> {
-  return context(root, sameStorage);
+export async function createPhase4RealTestContext(root: string, sameStorage = false, options: Phase4RealTestContextOptions = {}): Promise<Context> {
+  return context(root, sameStorage, options);
 }
 
 async function execute(operation: JsonObject, c: Context): Promise<TckResult> {

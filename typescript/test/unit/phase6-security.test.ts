@@ -5,7 +5,8 @@ import path from "node:path";
 import test from "node:test";
 import { TenantDbError } from "../../src/core/errors.js";
 import { assertAuditEventPrivacy, assertLogRecordPrivacy, redactPrivacyValue } from "../../src/core/privacy.js";
-import { postgresRoleMigrationStatements, postgresTenantTableGrantStatements } from "../../src/postgres/roles.js";
+import { postgresRoleMigrationStatements, postgresTenantTableGrantStatements, verifyPostgresObjectGovernance } from "../../src/postgres/roles.js";
+import { POSTGRES_CONTROL_SCHEMA_SQL } from "../../src/postgres/control.js";
 import { postgresRlsPolicyStatements } from "../../src/postgres/rls.js";
 import { canonicalDatabaseFileSet, canonicalStorageRoot, stagingDatabaseFileSet } from "../../src/sqlite/path-safety.js";
 import { LocalKeyProvider } from "../../src/transfer/key-provider.js";
@@ -23,9 +24,11 @@ async function rejectsCode(fn: () => unknown | Promise<unknown>, code: string): 
 
 test("phase6 forwarding markers are tenant/endpoint-bound, constant-scope, replay-protected, and legacy markers are opt-in", async () => {
   const secret = "phase6-forwarding-secret-material";
-  const router = new OwnershipRouter({ resolver: { async resolveTenant(): Promise<never> { throw new Error("not used"); }, async resolvePlacement(): Promise<never> { throw new Error("not used"); }, async invalidate(): Promise<void> {} }, forwardingSecret: secret });
+  const resolver = { async resolveTenant(): Promise<never> { throw new Error("not used"); }, async resolvePlacement(): Promise<never> { throw new Error("not used"); }, async invalidate(): Promise<void> {} };
+  const router = new OwnershipRouter({ resolver, forwardingSecret: secret });
   const tenant: TenantContext = { tenantId: "tenant-security" as never, tenantKey: "018cc251-f400-7000-8000-0000000000aa" as never, authenticatedPrincipalRef: "security-test" };
-  const minted = router.markForwardedForRequest(tenant, "endpoint-a", { requestId: "req-security-1", channel: "data", metadata: { operation: "read" } });
+  const requestMeta = { requestId: "req-security-1", channel: "data", metadata: { operation: "read" } };
+  const minted = router.markForwardedForRequest(tenant, "endpoint-a", requestMeta);
   const calls: string[] = [];
   const adapter = new InProcessForwardingAdapter({
     forwardingSecret: secret,
@@ -37,15 +40,16 @@ test("phase6 forwarding markers are tenant/endpoint-bound, constant-scope, repla
   assert.deepEqual(calls, ["authenticated"]);
   await rejectsCode(() => adapter.forwardOnce(request), "OWNER_MOVED");
 
-  for (const mutated of [
+  // Mutation cases are deliberately independent single-field substitutions.
+  // In particular endpoint/tenant mutations retain exactly the same requestId
+  // and evidence, so a failure cannot be attributed to request-id drift.
+  const singleFieldMutations = [
     { ...request, targetEndpoint: "endpoint-b" },
     { ...request, tenantContext: { ...tenant, tenantKey: "018cc251-f400-7000-8000-0000000000ab" } },
     { ...request, requestMeta: { ...minted, requestId: "req-security-2" } },
-  ]) {
-    const fresh = router.markForwardedForRequest(tenant, "endpoint-a", { requestId: `fresh-${calls.length}`, channel: "data" });
-    const evidence = (mutated.requestMeta.forwardingEvidence ?? {}) as Record<string, unknown>;
-    const requestWithMutatedScope = { ...mutated, requestMeta: { ...fresh, forwardingEvidence: evidence as never } };
-    await rejectsCode(() => adapter.forwardOnce(requestWithMutatedScope as never), "TENANT_UNAUTHORIZED");
+  ];
+  for (const mutated of singleFieldMutations) {
+    await rejectsCode(() => adapter.forwardOnce(mutated as never), "TENANT_UNAUTHORIZED");
   }
 
   const legacyMeta = router.markForwarded({ requestId: "legacy-1", channel: "data" });
@@ -57,6 +61,30 @@ test("phase6 forwarding markers are tenant/endpoint-bound, constant-scope, repla
     handlers: { "endpoint-a": async () => ({ status: 200, metadata: {} }) },
   });
   assert.equal((await compatibilityAdapter.forwardOnce({ targetEndpoint: "endpoint-a", tenantContext: tenant, requestMeta: legacyMeta })).status, 200);
+});
+
+test("phase6 forwarding replay cache exhaustion fails closed without evicting consumed markers", async () => {
+  const secret = "phase6-forwarding-secret-material";
+  const resolver = { async resolveTenant(): Promise<never> { throw new Error("not used"); }, async resolvePlacement(): Promise<never> { throw new Error("not used"); }, async invalidate(): Promise<void> {} };
+  const router = new OwnershipRouter({ resolver, forwardingSecret: secret });
+  const tenant: TenantContext = { tenantId: "tenant-cache" as never, tenantKey: "018cc251-f400-7000-8000-0000000000ac" as never, authenticatedPrincipalRef: "security-test" };
+  let executions = 0;
+  const adapter = new InProcessForwardingAdapter({
+    forwardingSecret: secret,
+    maxReplayCacheEntries: 1,
+    authenticate: () => undefined,
+    handlers: { "endpoint-a": async () => { executions += 1; return { status: 200, metadata: {} }; } },
+  });
+  const firstMeta = router.markForwardedForRequest(tenant, "endpoint-a", { requestId: "cache-1", channel: "data" });
+  const first = { targetEndpoint: "endpoint-a", tenantContext: tenant, requestMeta: firstMeta };
+  assert.equal((await adapter.forwardOnce(first)).status, 200);
+  assert.equal(executions, 1);
+
+  const secondMeta = router.markForwardedForRequest(tenant, "endpoint-a", { requestId: "cache-2", channel: "data" });
+  await rejectsCode(() => adapter.forwardOnce({ targetEndpoint: "endpoint-a", tenantContext: tenant, requestMeta: secondMeta }), "RESOURCE_EXHAUSTED");
+  assert.equal(executions, 1);
+  await rejectsCode(() => adapter.forwardOnce(first), "OWNER_MOVED");
+  assert.equal(executions, 1);
 });
 
 test("phase6 PostgreSQL role, grant, and RLS templates enforce least privilege and fail closed", () => {
@@ -78,6 +106,66 @@ test("phase6 PostgreSQL role, grant, and RLS templates enforce least privilege a
   assert.match(rls, /current_setting\('tenantdb\.tenant_key', true\)/);
   assert.match(rls, /nullif\(current_setting/);
   assert.match(rls, /WITH CHECK/);
+});
+
+test("phase6 PostgreSQL security-definer governance verifies the reviewed control function and rejects unapproved definers", async () => {
+  const controlSql = POSTGRES_CONTROL_SCHEMA_SQL.join("\n");
+  assert.match(controlSql, /SET search_path = tenantdb_control, pg_catalog/);
+  assert.match(controlSql, /ALTER FUNCTION tenantdb_control\.observed_connection_utilization\(\) OWNER TO tenantdb_admin/);
+
+  const canonical = {
+    schema_name: "tenantdb_control",
+    function_name: "observed_connection_utilization",
+    args: "",
+    owner: "tenantdb_admin",
+    security_definer: true,
+    config: "search_path=tenantdb_control, pg_catalog",
+    language: "sql",
+    volatility: "s",
+    runtime_execute: true,
+    control_execute: true,
+    migrator_execute: true,
+    auditor_execute: false,
+    public_execute: false,
+  };
+  const fakeConnection = (functionRows: Record<string, unknown>[]) => ({
+    async query(text: string): Promise<readonly Record<string, unknown>[]> {
+      if (text.includes("p.prosecdef")) return functionRows;
+      if (text.includes("pg_default_acl")) return [{ present: true }];
+      if (text.includes("pg_extension")) return [];
+      if (text.includes("UNION ALL")) return [];
+      if (text.includes("c.relkind IN") || text.includes("c.relkind='S'") || text.includes("runtime_execute")) return [];
+      throw new Error(`unexpected governance query: ${text}`);
+    },
+    async execute(): Promise<bigint> { return 0n; },
+    async copyToStdout(): Promise<never> { throw new Error("not used"); },
+    async copyFromStdin(): Promise<void> { throw new Error("not used"); },
+    async *cursor(): AsyncIterable<never> {},
+    async *cursorBatches(): AsyncIterable<readonly never[]> {},
+    release(): void {},
+    async close(): Promise<void> {},
+  });
+
+  const valid = await verifyPostgresObjectGovernance(fakeConnection([canonical]) as never, { schemaNames: ["public"] });
+  assert.equal(valid.valid, true, valid.findings.join(";"));
+  assert.deepEqual(valid.securityDefinerFunctions, ["tenantdb_control.observed_connection_utilization()"]);
+
+  const unapproved = { ...canonical, schema_name: "tenantdb_control", function_name: "unapproved_probe" };
+  const withUnapproved = await verifyPostgresObjectGovernance(fakeConnection([canonical, unapproved]) as never, { schemaNames: ["public"] });
+  assert.equal(withUnapproved.valid, false);
+  assert.ok(withUnapproved.findings.some((finding) => finding === "security-definer:tenantdb_control.unapproved_probe()"));
+
+  for (const mutation of [
+    { owner: "postgres" },
+    { config: "search_path=pg_catalog" },
+    { runtime_execute: false },
+    { public_execute: true },
+    { volatility: "i" },
+  ]) {
+    const report = await verifyPostgresObjectGovernance(fakeConnection([{ ...canonical, ...mutation }]) as never, { schemaNames: ["public"] });
+    assert.equal(report.valid, false, JSON.stringify(mutation));
+    assert.ok(report.findings.some((finding) => finding.startsWith("security-definer-")), report.findings.join(";"));
+  }
 });
 
 test("phase6 TDKW1 wrapping is authenticated, key-id bound, file-protected, and destruction suppresses unwrap", async () => {

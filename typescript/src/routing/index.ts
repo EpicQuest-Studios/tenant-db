@@ -172,8 +172,7 @@ export class InProcessForwardingAdapter implements ForwardingAdapter {
       throw new TenantDbError("OWNER_MOVED", { op, retryable: false, message: "forwarding marker has already been consumed" });
     }
     if (this.consumedForwardingMarkers.size >= this.replayCacheLimit) {
-      const oldest = this.consumedForwardingMarkers.values().next().value;
-      if (oldest !== undefined) this.consumedForwardingMarkers.delete(oldest);
+      throw new TenantDbError("RESOURCE_EXHAUSTED", { op, retryable: true, message: "forwarding replay cache capacity is exhausted; failing closed" });
     }
     this.consumedForwardingMarkers.add(markerKey);
   }

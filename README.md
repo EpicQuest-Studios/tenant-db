@@ -9,7 +9,7 @@ Tenant isolation, lifecycle, ownership, placement, movement, artifacts, and conf
 - `spec/conformance/` — shared executable vectors, schemas, and normative traceability.
 - `scripts/check-module-dag.mjs` — module dependency/boundary checker.
 - `docs/` — Phase 6 operations, capacity, benchmark, versioning, privacy, risk, and traceability documentation.
-- `examples/multi-vm-compose/` — local orchestrated example assets.
+- `examples/standalone/`, `examples/local-multi-process/`, `examples/multi-vm-compose/`, `examples/kubernetes/` — runnable/validated deployment-profile examples.
 
 ## TypeScript verification
 
@@ -26,14 +26,35 @@ node scripts/check-module-dag.mjs
 
 `TENANTDB_PG_URL` must reference a disposable PostgreSQL 18 database. Do not run tests against production data. The Node baseline is `>=24.15.0`; current local verification used Node `v26.4.0`.
 
+## Go verification
+
+```bash
+cd go
+go build ./...
+go vet ./...
+go test -race -count=1 ./...
+
+# Normalized machine-readable TCK reports. PostgreSQL report requires a disposable PG 18 URL.
+go run ./tck/cmd/core0report -out /tmp/go-core0-report.json ../spec/conformance/vectors/core
+go run ./tck/cmd/sqlite1report -out /tmp/go-sqlite1-report.json ../spec/conformance/vectors/sqlite
+go run ./tck/cmd/sqlite2report -out /tmp/go-sqlite2-report.json ../spec/conformance/vectors/sqlite2
+go run ./tck/cmd/phase4report -out /tmp/go-phase4-report.json ../spec/conformance/vectors/phase4
+go run ./tck/cmd/phase5report -out /tmp/go-phase5-report.json ../spec/conformance/vectors/phase5
+TENANTDB_PG_URL=postgres://postgres:postgres@127.0.0.1:55432/tenantdb go run ./tck/cmd/postgresreport -out /tmp/go-postgres-report.json ../spec/conformance/vectors/postgres
+```
+
 ## Benchmarks
 
 ```bash
 cd typescript
 npm run build
-TENANTDB_PG_URL=postgres://postgres:postgres@127.0.0.1:55432/tenantdb \
-  TENANTDB_BENCHMARK_JSON_OUT=/tmp/tenantdb-phase6-benchmark.json \
-  node bench/run-benchmarks.mjs
+TENANTDB_BENCHMARK_JSON_OUT=/tmp/tenantdb-ts-phase1-benchmark.json \
+  TENANTDB_PHASE6_BENCHMARK_JSON_OUT=/tmp/tenantdb-ts-phase6-benchmark.json \
+  npm run bench
+
+cd ../go
+go test ./benchmarks -run '^$' -bench . -benchtime=20x
+go test ./sqlite ./controlplane ./routing -run '^$' -bench . -benchmem
 ```
 
 Measured results and limitations are in `docs/benchmarks.md`. They are not universal performance targets.

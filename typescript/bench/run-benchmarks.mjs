@@ -294,7 +294,7 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 const encoded = `${JSON.stringify(report, (key, value) => typeof value === "bigint" ? value.toString() : value, 2)}\n`;
-const out = process.env.TENANTDB_BENCHMARK_JSON_OUT;
+const out = process.env.TENANTDB_PHASE6_BENCHMARK_JSON_OUT ?? process.env.TENANTDB_BENCHMARK_JSON_OUT;
 if (out !== undefined && out !== "") {
   mkdirSync(path.dirname(out), { recursive: true });
   writeFileSync(out, encoded);

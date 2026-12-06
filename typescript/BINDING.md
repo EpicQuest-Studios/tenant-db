@@ -264,7 +264,7 @@ interface SqliteRuntimeOptions {
 }
 ```
 
-`direct` is synchronous SQLite execution on the caller thread for tests, CLIs, and explicitly low-concurrency embedding. `worker` is the production default: a bounded worker-thread pool with deterministic database-to-worker affinity while open. All operations for a database execute on its owning worker. Raw `node:sqlite` objects never cross worker boundaries. Worker count is bounded independently of tenant count.
+`direct` is synchronous SQLite execution on the caller thread for tests, CLIs, and explicitly low-concurrency embedding. `worker` is the production default: one dedicated, terminable OS-process lane per open tenant database, with deterministic database-to-lane affinity while open. All operations for a database execute in its owning lane. Raw `node:sqlite` objects never cross lane boundaries. The number of serving lanes is bounded by `maxOpenDatabases`; it is not a tenant-count-independent worker-thread pool. (`workerCount` remains only as legacy/compatibility configuration surface and does not create a shared preemptible `worker_threads` pool.)
 
 Declarative transaction batches are the preferred worker-mode write path for pure SQL sequences. Callback transactions pin a worker connection for their callback lifetime, carry a timeout, and must not perform unrelated network I/O while holding the transaction.
 

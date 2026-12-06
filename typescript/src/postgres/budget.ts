@@ -2,30 +2,107 @@ import type { PostgresLowLevelConnection } from "./driver.js";
 import { postgresError } from "./keys.js";
 import type { PostgresConnectionBudgetDeclaration, PostgresConnectionBudgetEvaluation, PostgresObservedConnectionUtilization } from "./types.js";
 
+function nonNegativeSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function budgetInput(label: string, value: unknown, findings: string[]): number {
+  if (!nonNegativeSafeInteger(value)) {
+    findings.push(`${label} must be a finite non-negative safe integer`);
+    return 0;
+  }
+  return value;
+}
+
+function checkedSum(label: string, left: number, right: number, findings: string[]): number {
+  const value = left + right;
+  if (!Number.isSafeInteger(value)) {
+    findings.push(`${label} overflows safe connection arithmetic`);
+    return 0;
+  }
+  return value;
+}
+
+function checkedProduct(label: string, left: number, right: number, findings: string[]): number {
+  const value = left * right;
+  if (!Number.isSafeInteger(value)) {
+    findings.push(`${label} overflows safe connection arithmetic`);
+    return 0;
+  }
+  return value;
+}
+
 export function evaluatePostgresConnectionBudget(declaration: PostgresConnectionBudgetDeclaration, observedUtilization?: PostgresObservedConnectionUtilization): PostgresConnectionBudgetEvaluation {
   const findings: string[] = [];
+  const maxConnections = budgetInput("maxConnections", declaration.maxConnections, findings);
+  const superuserReservedConnections = budgetInput("superuserReservedConnections", declaration.superuserReservedConnections, findings);
+  const headroom = budgetInput("headroom", declaration.headroom, findings);
+  const reconciliationWorkers = budgetInput("reconciliationWorkers", declaration.reconciliationWorkers, findings);
+  const connectionsPerReconcile = declaration.connectionsPerReconcile === undefined
+    ? 2
+    : budgetInput("connectionsPerReconcile", declaration.connectionsPerReconcile, findings);
+  const backgroundJobs = budgetInput("backgroundJobs", declaration.backgroundJobs, findings);
+  const migrations = budgetInput("migrations", declaration.migrations, findings);
+  const backupOperatorConnections = budgetInput("backupOperatorConnections", declaration.backupOperatorConnections, findings);
+  const otherApplications = budgetInput("otherApplications", declaration.otherApplications, findings);
+
   let applicationConnections = 0;
-  for (const application of declaration.applications) {
-    const instances = Math.max(application.instances, application.autoscalingMaximumInstances ?? application.instances);
-    if (application.instances < 0 || (application.autoscalingMaximumInstances !== undefined && application.autoscalingMaximumInstances < application.instances)) {
+  for (const [applicationIndex, application] of declaration.applications.entries()) {
+    const applicationLabel = `applications[${applicationIndex}].${application.name}`;
+    const instances = budgetInput(`${applicationLabel}.instances`, application.instances, findings);
+    const autoscalingMaximum = application.autoscalingMaximumInstances === undefined
+      ? instances
+      : budgetInput(`${applicationLabel}.autoscalingMaximumInstances`, application.autoscalingMaximumInstances, findings);
+    if (nonNegativeSafeInteger(application.instances) && application.autoscalingMaximumInstances !== undefined && nonNegativeSafeInteger(application.autoscalingMaximumInstances) && application.autoscalingMaximumInstances < application.instances) {
       findings.push(`application ${application.name} has invalid instance/autoscaling maximums`);
     }
-    applicationConnections += instances * application.pools.reduce((sum, pool) => sum + pool.maxServerConnections, 0);
+    let poolConnections = 0;
+    for (const [poolIndex, pool] of application.pools.entries()) {
+      poolConnections = checkedSum(
+        `${applicationLabel}.pools[${poolIndex}].connection arithmetic`,
+        poolConnections,
+        budgetInput(`${applicationLabel}.pools[${poolIndex}].${pool.name}.maxServerConnections`, pool.maxServerConnections, findings),
+        findings,
+      );
+    }
+    applicationConnections = checkedSum(
+      `application ${application.name} connection arithmetic`,
+      applicationConnections,
+      checkedProduct(`application ${application.name} connection arithmetic`, Math.max(instances, autoscalingMaximum), poolConnections, findings),
+      findings,
+    );
   }
-  const declaredReconciliationConnections = declaration.reconciliationWorkers * (declaration.connectionsPerReconcile ?? 2);
-  const measuredMigrationConnections = observedUtilization?.byUser.tenantdb_migrator ?? 0;
+
+  const declaredReconciliationConnections = checkedProduct("reconciliation connection arithmetic", reconciliationWorkers, connectionsPerReconcile, findings);
+  let measuredMigrationConnections = 0;
+  let observedTotal: number | undefined;
+  if (observedUtilization !== undefined) {
+    observedTotal = budgetInput("observedUtilization.total", observedUtilization.total, findings);
+    for (const [label, values] of [["observedUtilization.byUser", observedUtilization.byUser], ["observedUtilization.byApplication", observedUtilization.byApplication], ["observedUtilization.byState", observedUtilization.byState]] as const) {
+      for (const [key, value] of Object.entries(values)) {
+        const validated = budgetInput(`${label}.${key}`, value, findings);
+        if (label === "observedUtilization.byUser" && key === "tenantdb_migrator") measuredMigrationConnections = validated;
+      }
+    }
+  }
   const reconciliationConnections = Math.max(declaredReconciliationConnections, measuredMigrationConnections);
-  const serverConnectionsRequired = applicationConnections + reconciliationConnections + declaration.backgroundJobs + declaration.migrations + declaration.backupOperatorConnections + declaration.otherApplications;
-  const effectiveServerLimit = declaration.maxConnections - declaration.superuserReservedConnections - declaration.headroom;
+  let serverConnectionsRequired = applicationConnections;
+  for (const [label, value] of [
+    ["reconciliationConnections", reconciliationConnections],
+    ["backgroundJobs", backgroundJobs],
+    ["migrations", migrations],
+    ["backupOperatorConnections", backupOperatorConnections],
+    ["otherApplications", otherApplications],
+  ] as const) {
+    serverConnectionsRequired = checkedSum(label, serverConnectionsRequired, value, findings);
+  }
+  const effectiveServerLimit = maxConnections - superuserReservedConnections - headroom;
   const remainingHeadroom = effectiveServerLimit - serverConnectionsRequired;
   if (serverConnectionsRequired >= effectiveServerLimit) findings.push("declared topology exceeds the server connection budget");
-  if (observedUtilization !== undefined) {
+  if (observedUtilization !== undefined && observedTotal !== undefined) {
     if (measuredMigrationConnections > declaredReconciliationConnections) findings.push("observed migration-worker utilization exceeds the declared reconciliation budget");
-    if (observedUtilization.total >= effectiveServerLimit) findings.push("observed server connection utilization leaves no budgeted headroom");
-    if (observedUtilization.total > serverConnectionsRequired + declaration.headroom) findings.push("observed server connection utilization exceeds declared topology plus headroom");
-  }
-  for (const [label, value] of [["maxConnections", declaration.maxConnections], ["superuserReservedConnections", declaration.superuserReservedConnections], ["headroom", declaration.headroom], ["reconciliationWorkers", declaration.reconciliationWorkers], ["backgroundJobs", declaration.backgroundJobs], ["migrations", declaration.migrations], ["backupOperatorConnections", declaration.backupOperatorConnections], ["otherApplications", declaration.otherApplications]] as const) {
-    if (!Number.isSafeInteger(value) || value < 0) findings.push(`${label} must be a non-negative integer`);
+    if (observedTotal >= effectiveServerLimit) findings.push("observed server connection utilization leaves no budgeted headroom");
+    if (observedTotal > serverConnectionsRequired + headroom) findings.push("observed server connection utilization exceeds declared topology plus headroom");
   }
   return { valid: findings.length === 0, serverConnectionsRequired, effectiveServerLimit, remainingHeadroom, applicationConnections, reconciliationConnections, findings };
 }
