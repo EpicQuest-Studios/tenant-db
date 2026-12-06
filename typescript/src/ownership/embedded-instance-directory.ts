@@ -1,6 +1,7 @@
 import { realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { JsonObject, JsonValue } from "../core/canonical-json.js";
 import { assertOperationCanStart, normalizePageRequest, type CallOptions, type Page, type PageRequest } from "../core/call-options.js";
 import type { EmbeddedRegistryIdempotencyEntry, EmbeddedRegistryPersistence, EmbeddedRegistryTransaction } from "../core/embedded-registry.js";
 import { TenantDbError } from "../core/errors.js";
@@ -47,7 +48,7 @@ export class EmbeddedInstanceDirectory implements InstanceDirectory {
 
   constructor(private readonly seed: EmbeddedInstanceDirectorySeed = {}) {
     this.persistence = seed.persistence;
-    for (const instance of seed.instances ?? []) this.instances.set(instance.instanceId, clone(instance));
+    for (const instance of seed.instances ?? []) this.instances.set(instance.instanceId, withVerifiedStorageIdentity(clone(instance)));
     this.reload();
   }
 
@@ -78,7 +79,9 @@ export class EmbeddedInstanceDirectory implements InstanceDirectory {
   async registerInstance(record: InstanceRecord, options?: CallOptions): Promise<InstanceRecord> {
     const op = "EmbeddedInstanceDirectory.registerInstance";
     assertOperationCanStart(options, op);
-    const input = clone(record);
+    const requested = clone(record);
+    const input = withVerifiedStorageIdentity(requested);
+    const inputMetadataSupplied = requested.metadata !== undefined;
     return this.write(() => {
       const existing = this.instances.get(input.instanceId);
       if (existing === undefined) {
@@ -88,15 +91,17 @@ export class EmbeddedInstanceDirectory implements InstanceDirectory {
       }
       if (existing.state === "decommissioned") throw conflict(op, "decommissioned logical instance identity cannot be re-registered", existing.recordVersion);
       if (existing.storageAffinity !== input.storageAffinity) throw conflict(op, "logical instance identity cannot change storage affinity", existing.recordVersion);
+      const metadata = inputMetadataSupplied ? input.metadata : preservedUserMetadataWithCurrentStorageIdentity(existing.metadata, input.metadata);
+      const { metadata: _existingMetadata, ...existingWithoutMetadata } = existing;
       const next = instanceRecordCodec.deserialize(instanceRecordCodec.serialize({
-        ...existing,
+        ...existingWithoutMetadata,
         incarnationId: input.incarnationId,
         state: input.state === "joining" || input.state === "active" ? input.state : existing.state,
         ...(input.capacityWeight === undefined ? {} : { capacityWeight: input.capacityWeight }),
         ...(input.endpoint === undefined ? {} : { endpoint: input.endpoint }),
         startedAt: input.startedAt,
         lastHeartbeatAt: input.lastHeartbeatAt,
-        ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
+        ...(metadata === undefined ? {} : { metadata }),
         recordVersion: existing.recordVersion + 1n,
       } as InstanceRecord));
       this.persistCas(next, existing.recordVersion, op);
@@ -173,7 +178,7 @@ export class EmbeddedInstanceDirectory implements InstanceDirectory {
     const source = this.instances.get(sourceInstanceId);
     const target = this.instances.get(targetInstanceId);
     if (source === undefined || target === undefined) return false;
-    return normalizeStorageAffinity(source.storageAffinity) === normalizeStorageAffinity(target.storageAffinity);
+    return verifiedRealpathDeviceInodeMatch(source, target);
   }
 
   async attestDecommissioned(instanceId: InstanceId, evidence: AttestationEvidence, options?: CallOptions): Promise<InstanceRecord> {
@@ -211,22 +216,89 @@ function localStoragePath(value: string | undefined): string | undefined {
   }
 }
 
-function storageIdentity(instance: { readonly storageAffinity?: string | undefined }): { realPath: string; device: number; inode: number } | undefined {
+interface StorageIdentity {
+  readonly realPath: string;
+  readonly device: number;
+  readonly inode: number;
+}
+
+type StorageIdentityBearer = {
+  readonly storageAffinity?: string | undefined;
+  readonly metadata?: JsonObject | undefined;
+};
+
+const STORAGE_IDENTITY_METADATA_KEY = "tenantDb.localStorageIdentity";
+const STORAGE_IDENTITY_PROOF = "realpath-device-inode";
+
+function validIdentityNumber(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+function storageIdentity(instance: { readonly storageAffinity?: string | undefined }): StorageIdentity | undefined {
   const local = localStoragePath(instance.storageAffinity);
   if (local === undefined) return undefined;
   try {
     const realPath = realpathSync(local);
     const stat = statSync(realPath);
-    if (!stat.isDirectory()) return undefined;
+    if (!stat.isDirectory() || !validIdentityNumber(stat.dev) || !validIdentityNumber(stat.ino)) return undefined;
     return { realPath, device: stat.dev, inode: stat.ino };
   } catch {
     return undefined;
   }
 }
 
-function normalizeStorageAffinity(value: string): string {
-  if (value.startsWith("file://")) return value.replace(/\/+$/, "");
-  return value.replace(/\/+$/, "");
+function storageIdentitiesEqual(left: StorageIdentity, right: StorageIdentity): boolean {
+  return left.realPath === right.realPath && left.device === right.device && left.inode === right.inode;
+}
+
+function durableStorageIdentity(instance: StorageIdentityBearer): StorageIdentity | undefined {
+  const value = instance.metadata?.[STORAGE_IDENTITY_METADATA_KEY];
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const identity = value as JsonObject;
+  if (identity.proof !== STORAGE_IDENTITY_PROOF) return undefined;
+  const { realPath, device, inode } = identity;
+  if (typeof realPath !== "string" || realPath.length === 0 || typeof device !== "number" || typeof inode !== "number" || !validIdentityNumber(device) || !validIdentityNumber(inode)) return undefined;
+  return { realPath, device, inode };
+}
+
+function withVerifiedStorageIdentity(record: InstanceRecord): InstanceRecord {
+  const metadata: Record<string, JsonValue> = { ...(record.metadata ?? {}) };
+  delete metadata[STORAGE_IDENTITY_METADATA_KEY];
+  const identity = storageIdentity(record);
+  if (identity !== undefined) {
+    metadata[STORAGE_IDENTITY_METADATA_KEY] = {
+      proof: STORAGE_IDENTITY_PROOF,
+      realPath: identity.realPath,
+      device: identity.device,
+      inode: identity.inode,
+    };
+  }
+  const { metadata: _inputMetadata, ...withoutMetadata } = record;
+  return instanceRecordCodec.deserialize(instanceRecordCodec.serialize({
+    ...withoutMetadata,
+    ...(Object.keys(metadata).length === 0 ? {} : { metadata }),
+  } as InstanceRecord));
+}
+
+function preservedUserMetadataWithCurrentStorageIdentity(existingMetadata: JsonObject | undefined, verifiedInputMetadata: JsonObject | undefined): JsonObject | undefined {
+  const metadata: Record<string, JsonValue> = { ...(existingMetadata ?? {}) };
+  delete metadata[STORAGE_IDENTITY_METADATA_KEY];
+  const identity = verifiedInputMetadata?.[STORAGE_IDENTITY_METADATA_KEY];
+  if (identity !== undefined) metadata[STORAGE_IDENTITY_METADATA_KEY] = identity;
+  return Object.keys(metadata).length === 0 ? undefined : metadata;
+}
+
+function verifiedStorageIdentity(instance: StorageIdentityBearer): StorageIdentity | undefined {
+  const durable = durableStorageIdentity(instance);
+  const current = storageIdentity(instance);
+  if (durable === undefined || current === undefined || !storageIdentitiesEqual(durable, current)) return undefined;
+  return current;
+}
+
+export function verifiedRealpathDeviceInodeMatch(source: StorageIdentityBearer, target: StorageIdentityBearer): boolean {
+  const sourceIdentity = verifiedStorageIdentity(source);
+  const targetIdentity = verifiedStorageIdentity(target);
+  return sourceIdentity !== undefined && targetIdentity !== undefined && storageIdentitiesEqual(sourceIdentity, targetIdentity);
 }
 
 export type { EmbeddedRegistryIdempotencyEntry };

@@ -34,6 +34,10 @@ function targetRootForCanonicalDatabasePath(targetPath: string): string {
   return root;
 }
 
+function sqliteFileSetExists(databasePath: string): boolean {
+  return existsSync(databasePath) || existsSync(`${databasePath}-wal`) || existsSync(`${databasePath}-shm`);
+}
+
 export interface SqliteFileMovementDataPlaneOptions {
   /** Durable scratch root used by the artifact factory spool and transport. */
   readonly artifactRoot: string;
@@ -209,8 +213,27 @@ export class SqliteFileMovementDataPlane implements MovementDataPlane {
 
   async cleanupTarget(movement: MovementRecord): Promise<void> {
     const staging = movement.evidence?.targetStaging as JsonObject | undefined;
-    if (typeof staging?.stagedDatabasePath === "string") {
-      removeSqliteStagingFileSet(staging.stagedDatabasePath);
+    const paths = new Set<string>();
+    if (typeof staging?.stagedDatabasePath === "string") paths.add(staging.stagedDatabasePath);
+    const errors: unknown[] = [];
+    try {
+      const targetUri = typeof staging?.targetStorageUri === "string" ? staging.targetStorageUri : this.targetUri(movement);
+      const deterministic = this.stagingPaths(movement, targetUri, movement.movementId);
+      paths.add(deterministic.staging.databasePath);
+    } catch (error) {
+      errors.push(error);
+    }
+    for (const databasePath of paths) {
+      if (!sqliteFileSetExists(databasePath)) continue;
+      try {
+        removeSqliteStagingFileSet(databasePath);
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) {
+      throw new TenantDbError("TRANSFER_FAILED", { op: "sqlite.movementDataPlane", backend: "sqlite", retryable: false, message: "target staging cleanup did not complete cleanly", cause: new AggregateError(errors, "target staging cleanup errors") });
     }
   }
 

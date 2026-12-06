@@ -4,6 +4,7 @@ import { createUuidV7, type DatabaseId, type InstanceId, type TenantKey } from "
 import type { ArtifactCoverage, ArtifactPurpose, MovementKind, MovementRecord, MovementState, PlacementRecord } from "../core/records.js";
 import { epochMillisecondsToTimestamp, type UtcTimestamp } from "../core/timestamps.js";
 import type { DatabaseLifecyclePort, InstanceDirectory, OwnershipStore } from "../core/ports.js";
+import { verifiedRealpathDeviceInodeMatch } from "../ownership/embedded-instance-directory.js";
 import { assertFinalArtifactActivationEvidence, assertMovementTransition, assertPrefetchArtifactNonAuthoritative, hasNoCommitProof, isNonterminalMovementState } from "../transfer/movement-state.js";
 
 export interface MovementArtifactEvidence {
@@ -67,6 +68,17 @@ export class MovementController {
     this.id = options.id ?? createUuidV7;
   }
 
+  private async realpathDeviceInodeCompatible(sourceInstanceId: InstanceId, targetInstanceId: InstanceId): Promise<boolean> {
+    const directory = this.options.instanceDirectory;
+    if (directory === undefined || !(await directory.isStorageCompatible(sourceInstanceId, targetInstanceId))) return false;
+    try {
+      const [source, target] = await Promise.all([directory.getInstance(sourceInstanceId), directory.getInstance(targetInstanceId)]);
+      return verifiedRealpathDeviceInodeMatch(source, target);
+    } catch {
+      return false;
+    }
+  }
+
   async startMovement(request: StartMovementRequest, idempotencyKey: string): Promise<MovementRecord> {
     const store = this.options.ownershipStore;
     const placement = await store.resolvePlacement(request.databaseId);
@@ -81,7 +93,7 @@ export class MovementController {
     let movementKind = request.kind;
     let initialEvidence: JsonObject = request.skipPrefetch === true ? { prefetchSkipped: true } : {};
     if (request.kind === "same-storage-handoff") {
-      const compatible = this.options.instanceDirectory !== undefined && await this.options.instanceDirectory.isStorageCompatible(placement.ownerInstanceId, request.targetInstanceId);
+      const compatible = await this.realpathDeviceInodeCompatible(placement.ownerInstanceId, request.targetInstanceId);
       if (!compatible) {
         movementKind = "operator-move";
         initialEvidence = { ...initialEvidence, requestedKind: "same-storage-handoff", handoffDowngradedToCopy: true, storageCompatibilityVerified: false };

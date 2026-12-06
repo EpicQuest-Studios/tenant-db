@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -7,8 +7,9 @@ import test from "node:test";
 import { TenantDbError } from "../../src/core/errors.js";
 import { createUuidV7, parseTenantId, type DatabaseId, type InstanceId, type TenantKey } from "../../src/core/ids.js";
 import { assertPlacementActivation } from "../../src/core/lifecycle-validation.js";
-import type { PlacementRecord } from "../../src/core/records.js";
+import { instanceRecordCodec, type PlacementRecord } from "../../src/core/records.js";
 import { InProcessForwardingAdapter, OwnershipRouter } from "../../src/routing/index.js";
+import { stagingDatabaseFileSet } from "../../src/sqlite/path-safety.js";
 import { createPhase4RealTestContext, type Context } from "../../src/testing/phase4-tck.js";
 
 function sourcePath(placement: PlacementRecord): string { return fileURLToPath(placement.storageUri); }
@@ -47,6 +48,81 @@ test("real Online Backup movement produces cataloged tdba1, publishes target aft
     assert.equal(after.ownerInstanceId, "instance-b");
     assert.equal(after.ownerEpoch, 2n);
     assert.equal(after.dataReadiness, "copy-verified");
+  } finally { await cleanup(c); }
+});
+
+test("same storage affinity string falls back to copy when verified backing identities differ", async () => {
+  const c = await fixture();
+  try {
+    const before = await c.store.resolvePlacement(c.databaseId);
+    const sharedRoot = path.join(c.root, "same-affinity-different-backing");
+    mkdirSync(sharedRoot, { recursive: true });
+    const sharedAffinity = pathToFileURL(sharedRoot).href;
+    const sourceInstanceId = "instance-a" as InstanceId;
+    const targetInstanceId = "instance-b" as InstanceId;
+    c.registry.persistence.transaction((transaction) => {
+      for (const instanceId of [sourceInstanceId, targetInstanceId]) {
+        const row = transaction.readRecord("instance_records", instanceId);
+        assert.notEqual(row, undefined);
+        const record = instanceRecordCodec.deserialize(row);
+        const updated = instanceRecordCodec.serialize({ ...record, storageAffinity: sharedAffinity, recordVersion: record.recordVersion + 1n });
+        assert.equal(transaction.updateRecordCas("instance_records", instanceId, record.recordVersion, updated), true);
+      }
+    });
+    const sourceInstance = await c.registry.instanceDirectory.getInstance(sourceInstanceId);
+    const targetInstance = await c.registry.instanceDirectory.getInstance(targetInstanceId);
+    assert.equal(sourceInstance.storageAffinity, sharedAffinity);
+    assert.equal(targetInstance.storageAffinity, sharedAffinity);
+    const sourceIdentity = sourceInstance.metadata?.["tenantDb.localStorageIdentity"] as { realPath?: unknown; device?: unknown; inode?: unknown } | undefined;
+    const targetIdentity = targetInstance.metadata?.["tenantDb.localStorageIdentity"] as { realPath?: unknown; device?: unknown; inode?: unknown } | undefined;
+    assert.equal(typeof sourceIdentity?.realPath, "string");
+    assert.equal(typeof targetIdentity?.realPath, "string");
+    assert.ok(sourceIdentity !== undefined);
+    assert.ok(targetIdentity !== undefined);
+    assert.notEqual(sourceIdentity.realPath, targetIdentity.realPath);
+    assert.notDeepEqual([sourceIdentity.device, sourceIdentity.inode], [targetIdentity.device, targetIdentity.inode]);
+    assert.equal(await c.registry.instanceDirectory.isStorageCompatible(sourceInstanceId, targetInstanceId), false);
+
+    const movement = await c.movements.startMovement({ databaseId: c.databaseId, tenantKey: before.tenantKey!, targetInstanceId, kind: "same-storage-handoff", reason: "unverified same-affinity backing" }, "real-same-affinity-different-backing");
+    assert.equal(movement.kind, "operator-move");
+    assert.equal(movement.evidence?.requestedKind, "same-storage-handoff");
+    assert.equal(movement.evidence?.handoffDowngradedToCopy, true);
+    assert.equal(movement.evidence?.storageCompatibilityVerified, false);
+    assert.equal(movement.evidence?.storageCompatibilityEvidence, undefined);
+    const done = await c.movements.runMovement(movement.movementId);
+    assert.equal(done.state, "completed");
+    assert.equal(done.evidence?.verifiedClose, undefined);
+    assert.equal(done.evidence?.targetActivationComplete, true);
+    const after = await c.store.resolvePlacement(c.databaseId);
+    assert.equal(after.dataReadiness, "copy-verified");
+    assert.equal(existsSync(targetPathFor(c, before)), true);
+    assert.equal(existsSync(sourcePath(before)), false);
+  } finally { await cleanup(c); }
+});
+
+test("abort cleanup reconstructs deterministic staging when crash precedes target staging CAS", async () => {
+  const c = await fixture();
+  try {
+    const before = await c.store.resolvePlacement(c.databaseId);
+    const movement = await c.movements.startMovement({ databaseId: c.databaseId, tenantKey: before.tenantKey!, targetInstanceId: "instance-b" as InstanceId, kind: "operator-move", reason: "pre-CAS staging crash" }, "real-pre-cas-staging-abort");
+    for (let i = 0; i < 4; i += 1) await c.movements.advanceMovement(movement.movementId);
+    const preCas = await c.store.getMovement(movement.movementId);
+    assert.equal(preCas.state, "final-copying");
+    assert.equal(preCas.evidence?.targetStaging, undefined);
+    const staging = stagingDatabaseFileSet(c.targetRoot, "movement", movement.movementId, c.databaseId);
+    mkdirSync(staging.shardDirectory, { recursive: true, mode: 0o700 });
+    writeFileSync(staging.databasePath, Buffer.from("staged bytes written before the movement CAS"));
+    writeFileSync(staging.walPath, Buffer.from("wal"));
+    writeFileSync(staging.shmPath, Buffer.from("shm"));
+    assert.equal(existsSync(staging.databasePath), true);
+    const aborting = await c.movements.abortMovement(movement.movementId, "crash-window abort");
+    const aborted = await c.movements.finishAbort(aborting);
+    assert.equal(aborted.state, "aborted");
+    assert.equal(existsSync(staging.databasePath), false);
+    assert.equal(existsSync(staging.walPath), false);
+    assert.equal(existsSync(staging.shmPath), false);
+    assert.equal(existsSync(sourcePath(before)), true, "source bytes must remain authoritative after no-commit abort");
+    assert.equal(c.released, true);
   } finally { await cleanup(c); }
 });
 
