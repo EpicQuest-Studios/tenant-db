@@ -20,6 +20,9 @@ func validateAttestationForFailover(evidence core.AttestationEvidence) error {
 	if err := evidence.Validate(); err != nil {
 		return err
 	}
+	if err := evidence.Kind.Validate(); err != nil {
+		return err
+	}
 	if evidence.Reversible {
 		return core.NewError(core.ErrorCodeMovementBlocked, op, "reversible evidence is not source-death attestation", false)
 	}
@@ -249,14 +252,12 @@ func (s *EmbeddedStore) AttestDecommissioned(ctx context.Context, instanceID cor
 		if err != nil {
 			return err
 		}
-		if record.State != core.InstanceDecommissioned {
-			record.State = core.InstanceDecommissioned
-			record.RecordVersion++
-		}
+		record.State = core.InstanceDecommissioned
 		if record.Metadata == nil {
 			record.Metadata = core.JSONObject{}
 		}
 		record.Metadata["decommissionAttestation"] = map[string]any(attestationObject(evidence))
+		record.RecordVersion++
 		if err := putConnRecord(ctx, conn, "instance_records", instanceKey(instanceID), record); err != nil {
 			return err
 		}

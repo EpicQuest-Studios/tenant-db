@@ -71,6 +71,7 @@ func TestDAGCheckerRejectsCloudAndSiblingViolations(t *testing.T) {
 		{"reconciler", moduleImportPrefix + "/postgres", "reconciler engine import"},
 		{"transfer", "github.com/aws/aws-sdk-go-v2/aws", "cloud SDK"},
 		{"controlplane", "go.etcd.io/etcd/client/v3", "orchestrator dependency"},
+		{"controlplane", moduleImportPrefix + "/k8s", "root kubernetes adapter"},
 	} {
 		if violation := validateModuleImport(tc.layer, tc.path, "synthetic.go"); violation == "" {
 			t.Fatalf("%s: %s was not rejected", tc.reason, tc.path)
@@ -179,6 +180,9 @@ func moduleLayerForFile(rel string) string {
 	if parts[0] == "adapters" && len(parts) >= 3 {
 		return "adapters/" + parts[1]
 	}
+	if parts[0] == "k8s" {
+		return "adapters/kubernetes"
+	}
 	return parts[0]
 }
 
@@ -197,7 +201,7 @@ func validateModuleImport(layer, importPath, file string) string {
 	if isPortableNonEngineModule(layer) && isDatabaseDriverImport(importPath) {
 		return fmt.Sprintf("%s: portable non-engine package %s imports database driver %s", file, layer, importPath)
 	}
-	if strings.HasPrefix(importPath, moduleImportPrefix+"/adapters/") || importPath == moduleImportPrefix+"/adapters" {
+	if strings.HasPrefix(importPath, moduleImportPrefix+"/adapters/") || importPath == moduleImportPrefix+"/adapters" || strings.HasPrefix(importPath, moduleImportPrefix+"/k8s/") || importPath == moduleImportPrefix+"/k8s" {
 		return fmt.Sprintf("%s: portable package %s imports optional adapter %s", file, layer, importPath)
 	}
 	if layer == "core" {
