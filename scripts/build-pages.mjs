@@ -25,7 +25,7 @@ import {
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 function usage() {
-  console.log("usage: node scripts/build-pages.mjs [--out <directory>]");
+  console.log("usage: node scripts/build-pages.mjs [--out <directory> | --out=<directory>]");
 }
 
 function parseArgs(argv) {
@@ -35,6 +35,10 @@ function parseArgs(argv) {
       index += 1;
       if (argv[index] === undefined) throw new Error("--out requires a directory");
       options.out = path.resolve(argv[index]);
+    } else if (argv[index].startsWith("--out=")) {
+      const outputDirectory = argv[index].slice("--out=".length);
+      if (outputDirectory === "") throw new Error("--out requires a directory");
+      options.out = path.resolve(outputDirectory);
     } else if (argv[index] === "--help" || argv[index] === "-h") {
       options.help = true;
     } else {

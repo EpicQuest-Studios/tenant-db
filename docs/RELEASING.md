@@ -88,9 +88,9 @@ Pushing `v0.2.0-alpha.0` starts `.github/workflows/release.yml`. The workflow ve
 - Markdown links and the generated documentation site;
 - TypeScript typecheck/build/tests and package clean-consumer smoke verification;
 - Go build, vet, and race-enabled tests;
-- npm version immutability before publication.
+- SHA-256 integrity of the immutable npm tarball handed off from verification to publication.
 
-It then publishes `@epicquest-studios/tenant-db` with `--provenance` (using the first prerelease identifier as the npm dist-tag for prereleases, for example `alpha`), creates the GitHub Release for the primary `v*` tag, and attaches the npm tarball as a release asset. The `go/v*` tag is not a separate GitHub Release; it is the module tag consumed by the Go toolchain.
+The unprivileged verification job creates the release npm tarball and stores it with a SHA-256 checksum as an immutable workflow artifact. The privileged publication job downloads and verifies that exact artifact before publishing it with npm provenance. Prereleases use the first prerelease identifier as the npm dist-tag when it is a valid non-range tag (for example, `0.2.0-alpha.0` uses `alpha`); numeric, `vN`, wildcard-like, or `latest` identifiers deterministically fall back to `prerelease`. If the exact npm version already exists, publication is skipped cleanly and the GitHub Release is still reconciled: missing releases are created (marked as prereleases when appropriate), and existing releases have the tarball asset uploaded with `--clobber`. The `go/v*` tag is not a separate GitHub Release; it is the module tag consumed by the Go toolchain.
 
 ## 5. Manual workflow alternative
 
@@ -148,5 +148,5 @@ Confirm navigation, internal links, tables, code blocks, and the specification a
 
 - Do not republish over an existing npm version or move a tag. Publish a new patch/pre-release version instead.
 - If the workflow fails before npm publication, fix the cause, tag the corrected commit with a new version if any public artifact/tag was already created, and rerun.
-- If npm publication succeeds but GitHub Release creation fails, create the missing release for the existing immutable tag rather than republishing npm.
+- If npm publication succeeds but GitHub Release creation fails, rerun the release workflow. It skips the existing immutable npm version and reconciles the GitHub Release instead of republishing npm.
 - If the Go proxy does not immediately see a new pre-release, wait for indexing and use `GOPROXY=direct` for immediate verification.

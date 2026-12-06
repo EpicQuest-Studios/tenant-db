@@ -5,20 +5,22 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const semverPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const semverPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$/;
 
 function usage() {
-  console.log("usage: node scripts/check-release-version.mjs --version <X.Y.Z[-prerelease]> [--skip-tags]");
+  console.log("usage: node scripts/check-release-version.mjs --version <X.Y.Z[-prerelease]> [--skip-tags] [--print-dist-tag]");
 }
 
 function parseArgs(argv) {
-  const options = { skipTags: false };
+  const options = { skipTags: false, printDistTag: false };
   for (let index = 0; index < argv.length; index += 1) {
     if (argv[index] === "--version") {
       index += 1;
       options.version = argv[index];
     } else if (argv[index] === "--skip-tags") {
       options.skipTags = true;
+    } else if (argv[index] === "--print-dist-tag") {
+      options.printDistTag = true;
     } else if (argv[index] === "--help" || argv[index] === "-h") {
       options.help = true;
     } else {
@@ -26,6 +28,22 @@ function parseArgs(argv) {
     }
   }
   return options;
+}
+
+function npmDistTagForVersion(version) {
+  const prereleaseStart = version.indexOf("-");
+  if (prereleaseStart === -1) return "latest";
+
+  const firstIdentifier = version.slice(prereleaseStart + 1).split(".", 1)[0];
+  if (
+    /^[0-9]+$/.test(firstIdentifier)
+    || /^v[0-9]+$/i.test(firstIdentifier)
+    || /^x$/i.test(firstIdentifier)
+    || firstIdentifier === "latest"
+  ) {
+    return "prerelease";
+  }
+  return firstIdentifier;
 }
 
 function git(args) {
@@ -53,8 +71,13 @@ if (!semverPattern.test(options.version ?? "")) {
   process.exit(2);
 }
 
-const failures = [];
 const version = options.version;
+if (options.printDistTag) {
+  console.log(npmDistTagForVersion(version));
+  process.exit(0);
+}
+
+const failures = [];
 const [majorText] = version.split(/[.-]/);
 const major = Number(majorText);
 

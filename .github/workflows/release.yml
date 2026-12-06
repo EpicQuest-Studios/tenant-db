@@ -27,29 +27,75 @@ jobs:
   metadata:
     name: Release metadata
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       version: ${{ steps.meta.outputs.version }}
       publish_npm: ${{ steps.meta.outputs.publish_npm }}
+      dist_tag: ${{ steps.meta.outputs.dist_tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
-      - name: Resolve release metadata
+      - name: Resolve and validate release metadata
         id: meta
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH_NPM: ${{ inputs.publish_npm }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            version="${{ inputs.version }}"
-            publish_npm="${{ inputs.publish_npm }}"
+          export LC_ALL=C
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            version="$INPUT_VERSION"
+            publish_npm="$INPUT_PUBLISH_NPM"
           else
-            version="${GITHUB_REF_NAME#v}"
+            version="${REF_NAME#v}"
             publish_npm="true"
           fi
+
+          semver_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$'
+          if [[ ! "$version" =~ $semver_re ]]; then
+            echo "release metadata: invalid semver version without build metadata" >&2
+            exit 1
+          fi
+          case "$publish_npm" in
+            true|false) ;;
+            *)
+              echo "release metadata: publish_npm must be true or false" >&2
+              exit 1
+              ;;
+          esac
+
+          prerelease="false"
+          dist_tag="latest"
+          if [[ "$version" == *-* ]]; then
+            prerelease="true"
+            prerelease_part="${version#*-}"
+            first_identifier="${prerelease_part%%.*}"
+            if [[ "$first_identifier" =~ ^[0-9]+$ || "$first_identifier" =~ ^[Vv][0-9]+$ || "$first_identifier" =~ ^[Xx]$ || "$first_identifier" == "latest" ]]; then
+              dist_tag="prerelease"
+            else
+              dist_tag="$first_identifier"
+            fi
+          fi
+          if [[ ! "$dist_tag" =~ ^[0-9A-Za-z-]+$ ]]; then
+            echo "release metadata: computed invalid npm dist-tag: $dist_tag" >&2
+            exit 1
+          fi
+
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
           printf 'publish_npm=%s\n' "$publish_npm" >> "$GITHUB_OUTPUT"
+          printf 'dist_tag=%s\n' "$dist_tag" >> "$GITHUB_OUTPUT"
+          printf 'prerelease=%s\n' "$prerelease" >> "$GITHUB_OUTPUT"
 
   verify:
-    name: Full verification
+    name: Build, verify, and pack
     needs: metadata
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     services:
       postgres-ts:
         image: postgres:18
@@ -107,12 +153,18 @@ jobs:
         env:
           RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
           PUBLISH_NPM: ${{ needs.metadata.outputs.publish_npm }}
+          EXPECTED_DIST_TAG: ${{ needs.metadata.outputs.dist_tag }}
         run: |
           set -euo pipefail
           if [ "$PUBLISH_NPM" = "true" ]; then
             node scripts/check-release-version.mjs --version "$RELEASE_VERSION"
           else
             node scripts/check-release-version.mjs --version "$RELEASE_VERSION" --skip-tags
+          fi
+          script_dist_tag="$(node scripts/check-release-version.mjs --version "$RELEASE_VERSION" --print-dist-tag)"
+          if [ "$script_dist_tag" != "$EXPECTED_DIST_TAG" ]; then
+            echo "release metadata dist-tag mismatch: metadata=$EXPECTED_DIST_TAG script=$script_dist_tag" >&2
+            exit 1
           fi
 
       - name: Repository checks
@@ -146,6 +198,35 @@ jobs:
           go vet ./...
           go test -race -count=1 ./...
 
+      - name: Pack immutable release tarball
+        working-directory: typescript
+        env:
+          RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact_dir="/tmp/tenantdb-release-artifacts"
+          tarball_name="epicquest-studios-tenant-db-${RELEASE_VERSION}.tgz"
+          mkdir -p "$artifact_dir"
+          npm pack --pack-destination "$artifact_dir"
+          tarball="$artifact_dir/$tarball_name"
+          test -f "$tarball"
+          (
+            cd "$artifact_dir"
+            sha256sum "$tarball_name" > "${tarball_name}.sha256"
+          )
+          ls -l "$tarball" "${tarball}.sha256"
+
+      - name: Upload immutable npm tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tenant-db-npm-package
+          path: |
+            /tmp/tenantdb-release-artifacts/epicquest-studios-tenant-db-*.tgz
+            /tmp/tenantdb-release-artifacts/epicquest-studios-tenant-db-*.tgz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Publish npm package and GitHub Release
     needs: [metadata, verify]
@@ -157,102 +238,141 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
           fetch-tags: true
 
       - uses: actions/setup-node@v4
         with:
           node-version: "26"
-          cache: npm
-          cache-dependency-path: typescript/package-lock.json
 
-      - name: Install and build TypeScript package
-        working-directory: typescript
-        run: |
-          set -euo pipefail
-          npm ci --ignore-scripts --no-audit --no-fund
-          npm run build
-
-      - name: Re-verify release metadata, package version, and Go companion tag
+      - name: Validate release metadata and artifact inputs
         env:
           RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
-        run: node scripts/check-release-version.mjs --version "$RELEASE_VERSION"
-
-      - name: Pack release tarball
-        working-directory: typescript
-        env:
-          RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
+          EXPECTED_DIST_TAG: ${{ needs.metadata.outputs.dist_tag }}
+          EXPECTED_PRERELEASE: ${{ needs.metadata.outputs.prerelease }}
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p /tmp/tenantdb-release-artifacts
-          npm pack --pack-destination /tmp/tenantdb-release-artifacts >/tmp/tenantdb-npm-pack.txt
-          tarball="/tmp/tenantdb-release-artifacts/epicquest-studios-tenant-db-${RELEASE_VERSION}.tgz"
-          test -f "$tarball"
-          printf 'tarball=%s\n' "$tarball" >> "$GITHUB_OUTPUT"
-          cat /tmp/tenantdb-npm-pack.txt
-        id: pack
-
-      - name: Guard against republishing an existing npm version
-        env:
-          RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          package="@epicquest-studios/tenant-db@${RELEASE_VERSION}"
-          set +e
-          npm view "$package" version --registry=https://registry.npmjs.org/ >/tmp/tenantdb-npm-view.txt 2>/dev/null
-          status=$?
-          set -e
-          if [ "$status" -eq 0 ]; then
-            echo "$package is already published; refusing to overwrite an immutable release" >&2
+          node scripts/check-release-version.mjs --version "$RELEASE_VERSION"
+          script_dist_tag="$(node scripts/check-release-version.mjs --version "$RELEASE_VERSION" --print-dist-tag)"
+          if [ "$script_dist_tag" != "$EXPECTED_DIST_TAG" ]; then
+            echo "release metadata dist-tag mismatch: metadata=$EXPECTED_DIST_TAG script=$script_dist_tag" >&2
             exit 1
           fi
+          case "$EXPECTED_PRERELEASE" in
+            true|false) ;;
+            *)
+              echo "release metadata: prerelease output must be true or false" >&2
+              exit 1
+              ;;
+          esac
 
-      - name: Publish to npm with provenance
-        working-directory: typescript
+      - name: Download immutable npm tarball artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tenant-db-npm-package
+          path: /tmp/tenantdb-release-download
+
+      - name: Verify immutable tarball integrity
+        id: artifact
+        env:
+          RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact_dir="/tmp/tenantdb-release-download"
+          tarball_name="epicquest-studios-tenant-db-${RELEASE_VERSION}.tgz"
+          tarball="$artifact_dir/$tarball_name"
+          checksum_file="${tarball}.sha256"
+          test -f "$tarball"
+          test -f "$checksum_file"
+          mapfile -t tarballs < <(find "$artifact_dir" -maxdepth 1 -type f -name '*.tgz' -print)
+          if [ "${#tarballs[@]}" -ne 1 ]; then
+            echo "expected exactly one downloaded npm tarball, found ${#tarballs[@]}" >&2
+            exit 1
+          fi
+          (
+            cd "$artifact_dir"
+            sha256sum --check "${tarball_name}.sha256"
+          )
+          printf 'tarball=%s\n' "$tarball" >> "$GITHUB_OUTPUT"
+
+      - name: Publish exact immutable tarball to npm with provenance
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
+          DIST_TAG: ${{ needs.metadata.outputs.dist_tag }}
+          TARBALL: ${{ steps.artifact.outputs.tarball }}
         shell: bash
         run: |
           set -euo pipefail
           if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
             echo "Using the NPM_TOKEN secret for npm authentication."
             umask 077
-            printf '//registry.npmjs.org/:_authToken=%s\n' "$NODE_AUTH_TOKEN" >> "$HOME/.npmrc"
+            printf '//registry.npmjs.org/:_authToken=%s\n' "$NODE_AUTH_TOKEN" > "$HOME/.npmrc"
+            chmod 600 "$HOME/.npmrc"
           else
             echo "NPM_TOKEN is not configured; using npm Trusted Publisher OIDC."
             echo "If trusted publishing is not configured for this package and workflow, npm publish will fail closed."
           fi
-          dist_tag="latest"
-          if [[ "${RELEASE_VERSION}" == *-* ]]; then
-            dist_tag="${RELEASE_VERSION#*-}"
-            dist_tag="${dist_tag%%.*}"
-          fi
-          echo "Using npm dist-tag ${dist_tag}."
-          # The repository .npmrc exists only so development can resolve the
-          # schema-reconciler build-time dependency from its static registry.
-          # It must not influence publication of tenant-db itself.
-          rm -f .npmrc
-          npm publish --registry=https://registry.npmjs.org/ --access public --provenance --tag "$dist_tag"
 
-      - name: Create GitHub Release
+          package_spec="@epicquest-studios/tenant-db@${RELEASE_VERSION}"
+          set +e
+          npm view "$package_spec" version --registry=https://registry.npmjs.org/ >/tmp/tenantdb-npm-view.out 2>/tmp/tenantdb-npm-view.err
+          npm_view_status=$?
+          set -e
+          if [ "$npm_view_status" -eq 0 ]; then
+            published_version="$(tr -d '[:space:]' </tmp/tenantdb-npm-view.out)"
+            if [ "$published_version" != "$RELEASE_VERSION" ]; then
+              echo "npm view succeeded for $package_spec but returned unexpected version $published_version" >&2
+              exit 1
+            fi
+            echo "$package_spec is already published; npm versions are immutable, so skipping npm publish and continuing release reconciliation."
+          else
+            if ! grep -Eq 'E404|404 Not Found' /tmp/tenantdb-npm-view.err; then
+              echo "unable to determine whether $package_spec already exists on npm" >&2
+              cat /tmp/tenantdb-npm-view.err >&2
+              exit 1
+            fi
+            echo "Using npm dist-tag $DIST_TAG."
+            npm publish "$TARBALL" --ignore-scripts --registry=https://registry.npmjs.org/ --access public --provenance --tag "$DIST_TAG"
+          fi
+
+      - name: Reconcile GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
-          TARBALL: ${{ steps.pack.outputs.tarball }}
+          IS_PRERELEASE: ${{ needs.metadata.outputs.prerelease }}
+          TARBALL: ${{ steps.artifact.outputs.tarball }}
         shell: bash
         run: |
           set -euo pipefail
           tag="v${RELEASE_VERSION}"
           node scripts/extract-release-notes.mjs --version "$RELEASE_VERSION" --out /tmp/tenantdb-release-notes.md
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "GitHub Release $tag already exists; leaving it unchanged"
+
+          set +e
+          gh release view "$tag" >/tmp/tenantdb-gh-release-view.out 2>/tmp/tenantdb-gh-release-view.err
+          release_view_status=$?
+          set -e
+          if [ "$release_view_status" -eq 0 ]; then
+            echo "GitHub Release $tag already exists; uploading $(basename "$TARBALL") with --clobber."
+            gh release upload "$tag" "$TARBALL" --clobber
           else
-            gh release create "$tag" \
-              --title "tenant-db v${RELEASE_VERSION}" \
-              --notes-file /tmp/tenantdb-release-notes.md \
-              --verify-tag \
+            if ! grep -Eiq 'release not found|HTTP 404' /tmp/tenantdb-gh-release-view.err; then
+              echo "unable to determine whether GitHub Release $tag exists" >&2
+              cat /tmp/tenantdb-gh-release-view.err >&2
+              exit 1
+            fi
+            create_args=(
+              "$tag"
               "$TARBALL"
+              --title "tenant-db v${RELEASE_VERSION}"
+              --notes-file /tmp/tenantdb-release-notes.md
+              --verify-tag
+            )
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              create_args+=(--prerelease)
+            fi
+            gh release create "${create_args[@]}"
           fi
