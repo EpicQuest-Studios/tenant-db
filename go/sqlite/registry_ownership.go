@@ -67,7 +67,26 @@ func (s *EmbeddedStore) ListPhysicalShards(ctx context.Context, filter core.Phys
 func (s *EmbeddedStore) GetPlacement(ctx context.Context, id core.DatabaseId) (*core.PlacementRecord, error) {
 	return loadRecord[core.PlacementRecord](ctx, s.db, "placements", string(id), core.ErrorCodeOwnerNotFound)
 }
+func placementActivationBarrierMutationError(op string, version int64) *core.Error {
+	err := core.NewError(core.ErrorCodeRegistryConflict, op, "placement activation barriers are reserved for atomic direct provisioning", false).WithBackend(core.ErrorBackendRegistry)
+	if version > 0 {
+		err = err.WithRecordVersion(version)
+	}
+	return err
+}
+
+func validatePlacementHasNoActivationBarrier(op string, record *core.PlacementRecord) error {
+	if record.ActivationBarrierBatchId != nil {
+		return placementActivationBarrierMutationError(op, record.RecordVersion)
+	}
+	return nil
+}
+
 func (s *EmbeddedStore) CreatePlacement(ctx context.Context, record core.PlacementRecord, idem string) (*core.PlacementRecord, error) {
+	op := "sqlite.registry.createPlacement"
+	if err := validatePlacementHasNoActivationBarrier(op, &record); err != nil {
+		return nil, err
+	}
 	if err := record.Validate(); err != nil {
 		return nil, err
 	}
@@ -84,6 +103,12 @@ func (s *EmbeddedStore) CreatePlacement(ctx context.Context, record core.Placeme
 	return created, nil
 }
 func (s *EmbeddedStore) CompareAndSwapPlacement(ctx context.Context, id core.DatabaseId, expected int64, tr core.Transition) (*core.PlacementRecord, error) {
+	op := "sqlite.registry.compareAndSwapPlacement"
+	if tr.Evidence != nil {
+		if _, mutatesBarrier := tr.Evidence["activationBarrierBatchId"]; mutatesBarrier {
+			return nil, placementActivationBarrierMutationError(op, 0)
+		}
+	}
 	pointState := ""
 	if tr.TargetState == string(core.PlacementRestoring) {
 		pointState = "restoring"
@@ -95,7 +120,9 @@ func (s *EmbeddedStore) CompareAndSwapPlacement(ctx context.Context, id core.Dat
 			return nil, err
 		}
 	}
-	updated, err := casRecord[core.PlacementRecord](ctx, s, "placements", string(id), expected, tr, core.ErrorCodeOwnerNotFound)
+	updated, err := casRecordWithValidation[core.PlacementRecord](ctx, s, "placements", string(id), expected, tr, core.ErrorCodeOwnerNotFound, func(record *core.PlacementRecord) error {
+		return validatePlacementHasNoActivationBarrier(op, record)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -383,6 +410,22 @@ func directProvisionReadinessVerified(readiness core.DataReadiness) bool {
 	}
 }
 
+func validateDirectProvisionedPlacementForBatch(op string, batch *core.ShardMovementBatch, placement *core.PlacementRecord) error {
+	if placement.OwnerInstanceId != batch.TargetInstanceId {
+		return core.NewError(core.ErrorCodeMovementBlocked, op, "direct-provisioned placement does not belong to the batch target", false).WithRecordVersion(batch.RecordVersion)
+	}
+	if placement.State != core.PlacementInactive && placement.State != core.PlacementProvisioning {
+		return core.NewError(core.ErrorCodeMovementBlocked, op, "direct-provisioned placement is not inactive/provisioning", false).WithRecordVersion(batch.RecordVersion)
+	}
+	if !directProvisionReadinessVerified(placement.DataReadiness) {
+		return core.NewError(core.ErrorCodeMovementBlocked, op, "direct-provisioned placement lacks verified data readiness", false).WithRecordVersion(batch.RecordVersion)
+	}
+	if placement.ActivationBarrierBatchId == nil || *placement.ActivationBarrierBatchId != batch.BatchId {
+		return core.NewError(core.ErrorCodeMovementBlocked, op, "direct-provisioned placement activation barrier does not match batch", false).WithRecordVersion(batch.RecordVersion)
+	}
+	return nil
+}
+
 // CreateDirectProvisionedPlacement atomically creates the inactive/provisioning
 // target placement and appends its directProvisioned item to the governing
 // shard batch. The two records must advance together: a placement without a
@@ -570,17 +613,8 @@ func (s *EmbeddedStore) commitShardBatchTx(ctx context.Context, conn *sql.Conn, 
 			if err != nil {
 				return nil, err
 			}
-			if placement.OwnerInstanceId != batch.TargetInstanceId {
-				return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "direct-provisioned placement does not belong to the batch target", false).WithRecordVersion(batch.RecordVersion)
-			}
-			if placement.State != core.PlacementInactive && placement.State != core.PlacementProvisioning {
-				return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "direct-provisioned placement is not inactive/provisioning", false).WithRecordVersion(batch.RecordVersion)
-			}
-			if !directProvisionReadinessVerified(placement.DataReadiness) {
-				return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "direct-provisioned placement lacks verified data readiness", false).WithRecordVersion(batch.RecordVersion)
-			}
-			if placement.ActivationBarrierBatchId == nil || *placement.ActivationBarrierBatchId != batch.BatchId {
-				return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "direct-provisioned placement activation barrier does not match batch", false).WithRecordVersion(batch.RecordVersion)
+			if err := validateDirectProvisionedPlacementForBatch(op, batch, placement); err != nil {
+				return nil, err
 			}
 			continue
 		}
@@ -627,7 +661,7 @@ func (s *EmbeddedStore) commitShardBatchTx(ctx context.Context, conn *sql.Conn, 
 		}
 		updated = append(updated, assignment)
 	}
-	if err := clearBatchPlacementBarriers(ctx, conn, batch.BatchId); err != nil {
+	if err := clearBatchPlacementBarriers(ctx, conn, batch); err != nil {
 		return nil, err
 	}
 	return &core.ShardBatchCommitResult{Batch: *batch, Assignment: updated[0]}, nil
@@ -666,15 +700,33 @@ func scanConnRecords[T any](ctx context.Context, conn *sql.Conn, table string) (
 	return out, nil
 }
 
-func clearBatchPlacementBarriers(ctx context.Context, conn *sql.Conn, batchID core.BatchId) error {
+func clearBatchPlacementBarriers(ctx context.Context, conn *sql.Conn, batch *core.ShardMovementBatch) error {
+	op := "sqlite.registry.commitShardBatch"
+	directItems := make(map[core.DatabaseId]core.ShardMovementBatchItem)
+	for _, item := range batch.Items {
+		if item.DirectProvisioned {
+			directItems[item.DatabaseId] = item
+		}
+	}
 	placements, err := scanConnRecords[core.PlacementRecord](ctx, conn, "placements")
 	if err != nil {
 		return err
 	}
+	barriered := make([]core.PlacementRecord, 0)
 	for _, placement := range placements {
-		if placement.ActivationBarrierBatchId == nil || *placement.ActivationBarrierBatchId != batchID {
+		if placement.ActivationBarrierBatchId == nil || *placement.ActivationBarrierBatchId != batch.BatchId {
 			continue
 		}
+		item, referenced := directItems[placement.DatabaseId]
+		if !referenced || (item.State != "direct-provisioned" && item.State != "completed") {
+			return core.NewError(core.ErrorCodeMovementBlocked, op, "activation-barrier placement is not a completed direct-provisioned batch item", false).WithRecordVersion(batch.RecordVersion)
+		}
+		if err := validateDirectProvisionedPlacementForBatch(op, batch, &placement); err != nil {
+			return err
+		}
+		barriered = append(barriered, placement)
+	}
+	for _, placement := range barriered {
 		placement.ActivationBarrierBatchId = nil
 		placement.UpdatedAt = nowMS()
 		placement.RecordVersion++

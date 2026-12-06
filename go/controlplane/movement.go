@@ -87,11 +87,9 @@ func (b *DirectorySchemaReconciliationBarrier) AssertNoActiveReconciliation(ctx 
 	for _, schemaUnitID := range []core.SchemaUnitId{core.SchemaUnitId("sqlite-db/" + string(databaseID)), core.SchemaUnitId("sqlite-shard/" + string(databaseID))} {
 		unit, err := b.directory.GetSchemaUnit(ctx, schemaUnitID)
 		if err != nil {
-			// The embedded registry reports an absent schema-unit row as
-			// MIGRATION_FAILED because schema-unit APIs share migration error
-			// vocabulary. Absence is not active reconciliation; all other errors
-			// fail closed.
-			if core.IsCode(err, core.ErrorCodeMigrationFailed) || core.IsCode(err, core.ErrorCodeRegistryConflict) || core.IsCode(err, core.ErrorCodeTenantNotFound) {
+			// Only an explicitly marked record absence is quiescent. Backend,
+			// driver, schema, corruption, and closed-registry errors all fail closed.
+			if core.IsRecordNotFound(err) {
 				continue
 			}
 			return err

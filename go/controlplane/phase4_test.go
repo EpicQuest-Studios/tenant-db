@@ -358,16 +358,21 @@ func TestShardBatchCommitClearsBarriersAtomicallyAndAbortQuarantines(t *testing.
 			t.Fatal(err)
 		}
 	}
-	batch := core.ShardMovementBatch{BatchId: batchID, PlanId: planID, FirstShardId: 0, ShardCount: 8, SourceInstanceId: "i-source", TargetInstanceId: target, AssignmentGeneration: 1, State: core.ShardMovementBatchCompleting, Items: []core.ShardMovementBatchItem{}, CreatedAt: now, UpdatedAt: now, RecordVersion: 1}
+	batch := core.ShardMovementBatch{BatchId: batchID, PlanId: planID, FirstShardId: 0, ShardCount: 8, SourceInstanceId: "i-source", TargetInstanceId: target, AssignmentGeneration: 1, State: core.ShardMovementBatchExecuting, Items: []core.ShardMovementBatchItem{}, CreatedAt: now, UpdatedAt: now, RecordVersion: 1}
 	if _, err := store.CreateShardMovementBatch(ctx, batch, string(batchID)); err != nil {
 		t.Fatal(err)
 	}
 	dbid, _ := core.NewSQLiteDatabaseId()
 	direct := core.PlacementRecord{DatabaseId: dbid, ShardId: 0, OwnerInstanceId: target, OwnerEpoch: 1, State: core.PlacementProvisioning, DataReadiness: core.DataReadinessCopyVerified, StorageUri: "file:///target", ActivationBarrierBatchId: &batchID, RecordVersion: 1, UpdatedAt: now}
-	if _, err := store.CreatePlacement(ctx, direct, string(dbid)); err != nil {
+	provisioned, err := store.CreateDirectProvisionedPlacement(ctx, direct, string(dbid))
+	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := store.CommitShardBatch(ctx, core.ShardBatchCommitRequest{BatchId: batchID, ExpectedBatchRecordVersion: 1, ExpectedAssignmentGeneration: 1})
+	completing, err := store.CompareAndSwapShardMovementBatch(ctx, batchID, provisioned.Batch.RecordVersion, core.Transition{TargetState: string(core.ShardMovementBatchCompleting)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := store.CommitShardBatch(ctx, core.ShardBatchCommitRequest{BatchId: batchID, ExpectedBatchRecordVersion: completing.RecordVersion, ExpectedAssignmentGeneration: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,10 +410,11 @@ func TestShardBatchCommitClearsBarriersAtomicallyAndAbortQuarantines(t *testing.
 	direct.DatabaseId = dbid2
 	direct.ShardId = 8
 	direct.ActivationBarrierBatchId = &abortBatchID
-	if _, err := store.CreatePlacement(ctx, direct, string(dbid2)); err != nil {
+	abortProvisioned, err := store.CreateDirectProvisionedPlacement(ctx, direct, string(dbid2))
+	if err != nil {
 		t.Fatal(err)
 	}
-	abortResult, err := store.AbortShardBatch(ctx, core.ShardBatchAbortRequest{BatchId: abortBatchID, ExpectedBatchRecordVersion: 1, ExpectedAssignmentGeneration: 1, Reason: "test abort"})
+	abortResult, err := store.AbortShardBatch(ctx, core.ShardBatchAbortRequest{BatchId: abortBatchID, ExpectedBatchRecordVersion: abortProvisioned.Batch.RecordVersion, ExpectedAssignmentGeneration: 1, Reason: "test abort"})
 	if err != nil {
 		t.Fatal(err)
 	}

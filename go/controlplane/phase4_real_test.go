@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -698,6 +699,48 @@ func TestSchemaReconciliationBarrierBlocksPrefetchAndResumePreservesSchemaFreeze
 	}
 	if retried.Movement.SchemaFreezeId == nil || *retried.Movement.SchemaFreezeId != freezeID {
 		t.Fatalf("retry replaced durable schema freeze: got=%v want=%s movement=%+v", retried.Movement.SchemaFreezeId, freezeID, retried.Movement)
+	}
+}
+
+func TestSchemaReconciliationBarrierFailsClosedOnRegistryError(t *testing.T) {
+	ctx := context.Background()
+	registryPath := filepath.Join(t.TempDir(), "registry.db")
+	store, err := sqlite.OpenLocalRegistry(ctx, sqlite.LocalRegistryConfig{Path: registryPath, SelfInstanceID: "i-local", SelfIncarnation: "inc-local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close(context.Background()) })
+	barrier, err := NewDirectorySchemaReconciliationBarrier(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	databaseID, err := core.NewSQLiteDatabaseId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := barrier.AssertNoActiveReconciliation(ctx, databaseID); err != nil {
+		t.Fatalf("genuine schema-unit absence must remain quiescent: %v", err)
+	}
+	raw, err := sql.Open(sqlite.DriverName, registryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, "DROP TABLE schema_units"); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	err = barrier.AssertNoActiveReconciliation(ctx, databaseID)
+	if err == nil {
+		t.Fatal("missing schema_units table failed open and reported no active reconciliation")
+	}
+	if core.IsRecordNotFound(err) {
+		t.Fatalf("registry schema/driver error was conflated with genuine not-found: %v", err)
+	}
+	if !core.IsCode(err, core.ErrorCodeMigrationFailed) {
+		t.Fatalf("expected the sqlite driver/schema error that previously failed open, got: %v", err)
 	}
 }
 

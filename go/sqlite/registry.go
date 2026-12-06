@@ -182,7 +182,7 @@ func (s *EmbeddedStore) Close(ctx context.Context) error {
 func nowMS() time.Time { return time.Now().UTC().Truncate(time.Millisecond) }
 
 func typedNotFound(code core.ErrorCode, op, message string) *core.Error {
-	return core.NewError(code, op, message, false).WithBackend(core.ErrorBackendRegistry)
+	return core.WrapError(code, op, message, false, core.ErrRecordNotFound).WithBackend(core.ErrorBackendRegistry)
 }
 
 func casConflict(op string, version int64) *core.Error {
@@ -466,6 +466,10 @@ func createRecord[T any](ctx context.Context, s *EmbeddedStore, table, key, scop
 var errIdempotentHit = errors.New("idempotent registry hit")
 
 func casRecord[T any](ctx context.Context, s *EmbeddedStore, table, key string, expected int64, transition core.Transition, notFound core.ErrorCode) (*T, error) {
+	return casRecordWithValidation[T](ctx, s, table, key, expected, transition, notFound, nil)
+}
+
+func casRecordWithValidation[T any](ctx context.Context, s *EmbeddedStore, table, key string, expected int64, transition core.Transition, notFound core.ErrorCode, validate func(*T) error) (*T, error) {
 	var updated *T
 	err := s.writeTx(ctx, func(conn *sql.Conn) error {
 		var data string
@@ -485,6 +489,11 @@ func casRecord[T any](ctx context.Context, s *EmbeddedStore, table, key string, 
 		}
 		if err := applyTransition(&record, transition); err != nil {
 			return err
+		}
+		if validate != nil {
+			if err := validate(&record); err != nil {
+				return err
+			}
 		}
 		encoded, err := encodeRecord(&record)
 		if err != nil {

@@ -247,6 +247,12 @@ func newSentinel(code ErrorCode) *Error {
 	return &Error{Code: code, Op: "sentinel", Message: strings.ToLower(strings.ReplaceAll(string(code), "_", " ")), Retryable: false}
 }
 
+var ErrRecordNotFound = errors.New("tenant-db control-plane record not found")
+
+func IsRecordNotFound(err error) bool {
+	return errors.Is(err, ErrRecordNotFound)
+}
+
 var (
 	ErrTenantNotFound             = newSentinel(ErrorCodeTenantNotFound)
 	ErrTenantContextMissing       = newSentinel(ErrorCodeTenantContextMissing)
