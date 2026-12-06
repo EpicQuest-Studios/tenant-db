@@ -15,13 +15,13 @@ func forwardingTestTenant() core.TenantContext {
 	return core.TenantContext{TenantId: core.TenantId("tenant-forwarding"), TenantKey: core.TenantKey("018cc251-f400-7000-8000-0000000000ff")}
 }
 
-func validForwardingMeta(requestID string) core.RequestMeta {
+func validForwardingMeta(endpoint, requestID string) core.RequestMeta {
 	proofRouter := &Router{secret: forwardingTestSecret}
-	return proofRouter.MarkForwardedForTenant(forwardingTestTenant(), core.RequestMeta{RequestId: requestID, Method: "query", Channel: "test"})
+	return proofRouter.MarkForwardedForRequest(forwardingTestTenant(), endpoint, core.RequestMeta{RequestId: requestID, Method: "query", Channel: "test"})
 }
 
 func validForwardingRequest(endpoint, requestID string) core.ForwardingRequest {
-	return core.ForwardingRequest{TargetEndpoint: endpoint, TenantContext: forwardingTestTenant(), Metadata: validForwardingMeta(requestID), MarkedForwarded: true}
+	return core.ForwardingRequest{TargetEndpoint: endpoint, TenantContext: forwardingTestTenant(), Metadata: validForwardingMeta(endpoint, requestID), MarkedForwarded: true}
 }
 
 func TestInProcessForwardingAdapterStreamsOnce(t *testing.T) {
@@ -71,13 +71,78 @@ func TestInProcessForwardingAdapterRejectsLegacyUnboundRouterMarker(t *testing.T
 		t.Fatal(err)
 	}
 	proofRouter := &Router{secret: forwardingTestSecret}
-	request := validForwardingRequest("local", "request-legacy-unbound")
-	request.Metadata = proofRouter.MarkForwarded(core.RequestMeta{RequestId: "request-legacy-unbound", Method: "query", Channel: "test"})
-	if _, err := adapter.ForwardOnce(t.Context(), request); !core.IsCode(err, core.ErrorCodeTenantUnauthorized) {
-		t.Fatalf("legacy tenant-unbound marker err=%v", err)
+	for _, tc := range []struct {
+		name string
+		meta core.RequestMeta
+	}{
+		{"tenant-unbound", proofRouter.MarkForwarded(core.RequestMeta{RequestId: "request-legacy-unbound", Method: "query", Channel: "test"})},
+		{"tenant-bound-endpoint-unbound", proofRouter.MarkForwardedForTenant(forwardingTestTenant(), core.RequestMeta{RequestId: "request-legacy-tenant-bound", Method: "query", Channel: "test"})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := validForwardingRequest("local", "request-legacy")
+			request.Metadata = tc.meta
+			if _, err := adapter.ForwardOnce(t.Context(), request); !core.IsCode(err, core.ErrorCodeTenantUnauthorized) {
+				t.Fatalf("legacy endpoint-unbound marker err=%v", err)
+			}
+		})
 	}
 	if calls != 0 {
-		t.Fatalf("legacy tenant-unbound marker reached handler calls=%d", calls)
+		t.Fatalf("legacy endpoint-unbound marker reached handler calls=%d", calls)
+	}
+}
+
+func TestInProcessForwardingAdapterRejectsFirstUseEndpointTransplantBeforeReplayConsumption(t *testing.T) {
+	authCalls := 0
+	adapter := NewInProcessForwardingAdapter(InProcessForwardingAdapterOptions{
+		ForwardingSecret: forwardingTestSecret,
+		Authenticate: func(context.Context, *core.ForwardingRequest) error {
+			authCalls++
+			return nil
+		},
+	})
+	handlerCalls := map[string]int{}
+	for _, endpoint := range []string{"endpoint-a", "endpoint-b"} {
+		endpoint := endpoint
+		if err := adapter.RegisterEndpoint(endpoint, func(context.Context, *core.ForwardingRequest) (*core.ForwardingResponse, error) {
+			handlerCalls[endpoint]++
+			return &core.ForwardingResponse{StatusCode: 200}, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	proofRouter := &Router{secret: forwardingTestSecret}
+	tenant := forwardingTestTenant()
+	mintedForA := proofRouter.MarkForwardedForRequest(tenant, "endpoint-a", core.RequestMeta{RequestId: "request-first-use-transplant", Method: "query", Channel: "test"})
+	if !proofRouter.ValidateForwardedForRequest(tenant, "endpoint-a", mintedForA) {
+		t.Fatal("endpoint-bound proof did not verify at its minted endpoint")
+	}
+	if proofRouter.ValidateForwardedForRequest(tenant, "endpoint-b", mintedForA) {
+		t.Fatal("endpoint-bound proof verified at a transplanted endpoint")
+	}
+
+	transplanted := core.ForwardingRequest{TargetEndpoint: "endpoint-b", TenantContext: tenant, Metadata: mintedForA, MarkedForwarded: true}
+	if _, err := adapter.ForwardOnce(t.Context(), transplanted); !core.IsCode(err, core.ErrorCodeTenantUnauthorized) {
+		t.Fatalf("first-use endpoint transplant err=%v", err)
+	}
+	if authCalls != 0 || handlerCalls["endpoint-a"] != 0 || handlerCalls["endpoint-b"] != 0 {
+		t.Fatalf("transplanted proof reached auth/handler auth=%d handlers=%v", authCalls, handlerCalls)
+	}
+
+	// The failed transplant must not consume the marker. First presentation at
+	// the cryptographically bound endpoint remains the single valid use.
+	correct := core.ForwardingRequest{TargetEndpoint: "endpoint-a", TenantContext: tenant, Metadata: mintedForA, MarkedForwarded: true}
+	if _, err := adapter.ForwardOnce(t.Context(), correct); err != nil {
+		t.Fatalf("proof was consumed by failed endpoint transplant: %v", err)
+	}
+	if authCalls != 1 || handlerCalls["endpoint-a"] != 1 || handlerCalls["endpoint-b"] != 0 {
+		t.Fatalf("bound endpoint did not execute exactly once auth=%d handlers=%v", authCalls, handlerCalls)
+	}
+	if _, err := adapter.ForwardOnce(t.Context(), correct); !core.IsCode(err, core.ErrorCodeOwnerMoved) {
+		t.Fatalf("bound endpoint replay err=%v", err)
+	}
+	if _, err := adapter.ForwardOnce(t.Context(), transplanted); !core.IsCode(err, core.ErrorCodeTenantUnauthorized) {
+		t.Fatalf("post-consumption transplant must still fail proof validation first, err=%v", err)
 	}
 }
 

@@ -35,7 +35,7 @@ var controlConnectionUtilizationDDL = []string{
 		LANGUAGE sql
 		SECURITY DEFINER
 		STABLE
-		SET search_path = pg_catalog
+		SET search_path = tenantdb_control, pg_catalog
 		AS $$
 			SELECT coalesce(usename,'')::text, coalesce(application_name,'')::text, coalesce(state,'')::text, count(*)::bigint
 			FROM pg_catalog.pg_stat_activity

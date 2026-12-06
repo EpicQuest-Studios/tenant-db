@@ -92,7 +92,7 @@ func BenchmarkForwardingOverhead(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			requestID := "bench-forward-" + strconv.FormatUint(sequence.Add(1), 10)
-			meta := proofRouter.MarkForwardedForTenant(tenant, core.RequestMeta{RequestId: requestID, Method: "query", Channel: "bench"})
+			meta := proofRouter.MarkForwardedForRequest(tenant, "local", core.RequestMeta{RequestId: requestID, Method: "query", Channel: "bench"})
 			_, err := adapter.ForwardOnce(ctx, core.ForwardingRequest{TargetEndpoint: "local", TenantContext: tenant, Metadata: meta, MarkedForwarded: true})
 			if err != nil {
 				b.Fatal(err)
