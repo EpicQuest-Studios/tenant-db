@@ -37,9 +37,13 @@ interface EnrollmentState {
 }
 
 /**
- * Certified boundary adapter for Litestream-as-external-writer. It encodes the movement/failover ordering rules:
- * target enrollment requires an ownership-commit proof, barriers require pause/detach or observed fence evidence,
- * and one generation may never have two concurrently enrolled owners.
+ * Explicitly uncertified Litestream boundary adapter. Litestream is an external
+ * asynchronous writer: it cannot by itself prove ownership transfer, zero RPO,
+ * or safe automatic failover. This adapter is therefore only a defensive
+ * out-of-band disaster-recovery guardrail unless a deployment supplies the full
+ * replication conformance evidence required by the control plane. Enrollment,
+ * barriers, pause/detach, and final-backup assertions fail closed whenever the
+ * supervisor cannot provide ownership-commit, fence, or quiescence evidence.
  */
 export class LitestreamReplicationAdapter implements ReplicationAdapter {
   private readonly states = new Map<string, EnrollmentState>();
@@ -48,7 +52,7 @@ export class LitestreamReplicationAdapter implements ReplicationAdapter {
   private key(databaseId: DatabaseId): string { return databaseId; }
   private state(databaseId: DatabaseId): EnrollmentState {
     const state = this.states.get(this.key(databaseId));
-    if (state === undefined) throw unavailable(`database ${databaseId} is not enrolled in certified Litestream replication`);
+    if (state === undefined) throw unavailable(`database ${databaseId} is not enrolled in guarded Litestream replication`);
     return state;
   }
 
@@ -64,7 +68,7 @@ export class LitestreamReplicationAdapter implements ReplicationAdapter {
     }
     const existingSameDatabase = this.states.get(this.key(databaseId));
     if (existingSameDatabase !== undefined && !existingSameDatabase.detached) {
-      throw unavailable("database already has an active certified Litestream enrollment; detach it before replacement");
+      throw unavailable("database already has an active guarded Litestream enrollment; detach it before replacement");
     }
     const locator = await this.supervisor.startReplica(databaseId, localPath, replicaConfig);
     this.states.set(this.key(databaseId), {
@@ -113,7 +117,7 @@ export class LitestreamReplicationAdapter implements ReplicationAdapter {
     if (finalBarrier !== undefined && !state.paused) {
       await this.waitForReplicaBarrier(databaseId, finalBarrier);
     }
-    const evidence = await this.supervisor.stopReplica(databaseId, "certified-detach");
+    const evidence = await this.supervisor.stopReplica(databaseId, "guarded-detach");
     const finalPosition = await this.supervisor.position(databaseId);
     state.detached = true;
     state.finalPosition = finalPosition;

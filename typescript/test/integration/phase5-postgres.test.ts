@@ -4,7 +4,7 @@ import postgres, { type Sql } from "postgres";
 import { createHash, randomBytes } from "node:crypto";
 import { createPostgresControlPlaneRegistry, type PostgresControlPlaneRegistry } from "../../src/postgres/control-plane-registry.js";
 import { epochMillisecondsToTimestamp } from "../../src/core/timestamps.js";
-import type { DatabaseId, InstanceId, TenantKey, VirtualShardId } from "../../src/core/ids.js";
+import { createUuidV7, parseDatabaseId, parseTenantId, parseTenantKey, type DatabaseId, type InstanceId, type TenantKey, type VirtualShardId } from "../../src/core/ids.js";
 import type { ArtifactRecord, InstanceRecord, TenantArtifactManifest } from "../../src/core/records.js";
 import { OperatorFailoverPolicy, type RpoEvidence } from "../../src/controlplane/failover-policy.js";
 import { RestoreFailoverCoordinator, type RestoreFailoverDataPlane } from "../../src/controlplane/restore-failover.js";
@@ -47,6 +47,29 @@ async function seed(registry: PostgresControlPlaneRegistry): Promise<void> {
     manifestSha256: digest, retentionClass: "test", createdAt: ts(), validatedAt: ts(), recordVersion: 1n,
   } satisfies ArtifactRecord);
 }
+
+
+test("PG tenant creation serializes concurrent same-tenant incarnations with distinct tenant keys", { skip: databaseUrl === undefined ? "TENANTDB_PG_URL is unset" : false, timeout: 30000 }, async (t) => {
+  const { registry, admin, schema } = await isolatedRegistry(t);
+  const tenantId = parseTenantId(`race-${randomBytes(4).toString("hex")}`);
+  const makeRecord = (tenantKeyValue: string) => ({
+    tenantId, tenantKey: parseTenantKey(tenantKeyValue), isolation: "sqlite-database" as const, state: "provisioning" as const,
+    databaseId: parseDatabaseId(`dbt-${randomBytes(16).toString("hex")}`),
+    lifecycleGeneration: 1n, createdAt: ts(), updatedAt: ts(), recordVersion: 1n,
+  });
+  const attempts = await Promise.allSettled([
+    registry.tenantDirectory.createTenant(makeRecord(createUuidV7()), `race-a-${tenantId}`),
+    registry.tenantDirectory.createTenant(makeRecord(createUuidV7()), `race-b-${tenantId}`),
+    registry.tenantDirectory.createTenant(makeRecord(createUuidV7()), `race-c-${tenantId}`),
+    registry.tenantDirectory.createTenant(makeRecord(createUuidV7()), `race-d-${tenantId}`),
+  ]);
+  assert.equal(attempts.filter((attempt) => attempt.status === "fulfilled").length, 1, attempts.map((attempt) => attempt.status === "rejected" ? String(attempt.reason) : "ok").join(","));
+  const rows = await admin.unsafe(
+    `SELECT count(*)::int AS count FROM ${schema}.canonical_records WHERE record_table='tenant_records' AND document->>'tenantId'=$1 AND COALESCE(document->>'state','') NOT IN ('purged','erased')`,
+    [tenantId],
+  );
+  assert.equal(rows[0]?.count, 1);
+});
 
 class FakeRestoreDataPlane implements RestoreFailoverDataPlane {
   async validateArtifact(_movement: never, artifact: ArtifactRecord) { return { artifactId: artifact.artifactId, manifestSha256: artifact.manifestSha256, byteLength: 128n, coverage: String(artifact.locator.metadata?.coverage ?? "consistent-snapshot") }; }
@@ -92,6 +115,9 @@ test("PG ownership store executes restore-failover atomically and retries comple
   assert.equal(placement.ownerInstanceId, target);
   assert.equal(placement.ownerEpoch, 2n);
   assert.equal(placement.dataReadiness, "restore-verified");
+  const sourceRecord = await registry.instanceDirectory.getInstance(source);
+  assert.equal(sourceRecord.state, "decommissioned");
+  assert.equal((sourceRecord.metadata?.decommissionAttestation as { kind?: unknown } | undefined)?.kind, "operator-approved");
   const retry = await registry.ownershipStore.commitMovement({ movementId, expectedMovementRecordVersion: beforeCommit.recordVersion, expectedPlacementRecordVersion: 1n, targetState: "active", targetDataReadiness: "restore-verified", finalArtifactId: artifactId, finalManifestSha256: digest, schemaFreezeId: completed.schemaFreezeId! });
   assert.equal(retry.terminal, true);
   assert.equal(retry.placement.ownerEpoch, 2n);
@@ -133,6 +159,26 @@ test("PG registry rebuild advances owner epochs, quarantines ambiguity, and requ
   assert.equal(resolved.state, "quarantined");
 });
 
+test("PG registry rebuild durably creates quarantined placement for ambiguity after registry loss", { skip: databaseUrl === undefined ? "TENANTDB_PG_URL is unset" : false, timeout: 30000 }, async (t) => {
+  const { registry } = await isolatedRegistry(t);
+  const observations = [scan(5n, 6n, "left", "left-digest"), scan(5n, 6n, "right", "right-digest", target)];
+  const workflow = new RegistryRecoveryWorkflow({
+    ownershipStore: registry.ownershipStore,
+    scanner: { scan: async () => observations },
+    markInstanceRecovering: async () => undefined,
+    now: ts,
+  });
+  const report = await workflow.rebuildRegistry();
+  assert.equal(report.quarantinedCount, 1);
+  const placement = await registry.ownershipStore.getPlacement(databaseId);
+  assert.equal(placement.state, "quarantined");
+  assert.equal(placement.dataReadiness, "unknown");
+  assert.equal(placement.recoveryEvidence?.kind, "registry-rebuild-ambiguity");
+  const resolved = await workflow.resolveAmbiguity(databaseId, "evidence-right", "operator:test");
+  assert.equal(resolved.state, "quarantined");
+  assert.equal(resolved.ownerEpoch, 7n);
+});
+
 test("object storage lifecycle publishes immutable versions, cleans incomplete multipart, blocks legal hold, and erases all versions", { skip: databaseUrl === undefined ? "TENANTDB_PG_URL is unset" : false, timeout: 30000 }, async (t) => {
   const { registry } = await isolatedRegistry(t);
   const backend = new InMemoryObjectStoreBackend({ now: () => 1000 });
@@ -146,6 +192,10 @@ test("object storage lifecycle publishes immutable versions, cleans incomplete m
     payloadByteLength: BigInt(payload.length), payloadSha256: hash, createdAt: ts(), storedByteLength: BigInt(payload.length), storedSha256: hash,
   };
   const locator = await transport.putArtifact(manifest, (async function* () { yield payload.subarray(0, 5 * 1024 * 1024); yield payload.subarray(5 * 1024 * 1024); })());
+  assert.equal(locator.transport, "object-storage");
+  assert.equal(locator.key, `artifacts/${objectArtifactId}.tdba`);
+  assert.equal(locator.manifestKey, `artifacts/${objectArtifactId}.manifest.json`);
+  assert.equal(typeof locator.versionId, "string");
   assert.equal((await transport.verifyArtifact(locator, manifest)).valid, true);
   await registry.tenantDirectory.putArtifactRecord({
     artifactId: objectArtifactId, tenantKey, databaseId, purpose: "backup", state: "available", locator, manifestSha256: hash,
@@ -153,8 +203,8 @@ test("object storage lifecycle publishes immutable versions, cleans incomplete m
   } satisfies ArtifactRecord);
   const artifactKey = String(locator.metadata?.artifactKey);
   await backend.putObject({ key: artifactKey, body: new Uint8Array([1]) });
-  const orphan = await backend.createMultipartUpload("tenant-db/artifacts/orphan/envelope.tdba");
-  await backend.uploadPart("tenant-db/artifacts/orphan/envelope.tdba", orphan.uploadId, 1, new Uint8Array([1]));
+  const orphan = await backend.createMultipartUpload("staging/orphan/envelope.tdba");
+  await backend.uploadPart("staging/orphan/envelope.tdba", orphan.uploadId, 1, new Uint8Array([1]));
   assert.equal((await transport.purgeIncompleteMultipartUploads(1001, 0)).abortedUploadIds.length, 1);
   const blocked = await transport.deleteArtifact(locator, { reason: "erase", legalHoldId: "hold-1", includeVersions: true });
   assert.equal(blocked.state, "blocked");

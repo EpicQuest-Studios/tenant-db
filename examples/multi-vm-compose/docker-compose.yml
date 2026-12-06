@@ -1,5 +1,20 @@
 name: tenantdb-multi-vm-portable
 
+x-tenantdb-node-environment: &tenantdb-node-environment
+  TENANTDB_PG_URL: postgres://postgres:postgres@registry-postgres:5432/tenantdb
+  TENANTDB_REGISTRY_SCHEMA: tenantdb_registry
+  TENANTDB_OBJECT_STORE_ENDPOINT: http://object-store:9000
+  TENANTDB_OBJECT_STORE_BUCKET: tenantdb-artifacts
+  TENANTDB_OBJECT_STORE_ACCESS_KEY: tenantdb
+  TENANTDB_OBJECT_STORE_SECRET_KEY: tenantdb-example-only
+  TENANTDB_OBJECT_STORE_REGION: us-east-1
+  TENANTDB_AGENT_PORT: 8080
+  TENANTDB_PEER_URLS: instance-a=http://tenantdb-a:8080,instance-b=http://tenantdb-b:8080,instance-c=http://tenantdb-c:8080
+
+x-tenantdb-node-build: &tenantdb-node-build
+  context: ../..
+  dockerfile: examples/multi-vm-compose/Dockerfile
+
 services:
   registry-postgres:
     image: postgres:18-alpine
@@ -19,7 +34,7 @@ services:
       retries: 30
 
   object-store:
-    image: minio/minio:latest
+    image: minio/minio:RELEASE.2025-02-18T16-25-55Z
     container_name: tenantdb-object-store
     command: server /data --console-address ":9001"
     environment:
@@ -37,17 +52,15 @@ services:
       retries: 30
 
   tenantdb-a:
-    build:
-      context: ../..
-      dockerfile: examples/multi-vm-compose/Dockerfile
+    build: *tenantdb-node-build
     container_name: tenantdb-instance-a
     environment:
+      <<: *tenantdb-node-environment
       TENANTDB_INSTANCE_ID: instance-a
       TENANTDB_INCARNATION_ID: incarnation-a-1
       TENANTDB_STORAGE_AFFINITY: file:///tenantdb-data/instance-a
-      TENANTDB_PG_URL: postgres://postgres:postgres@registry-postgres:5432/tenantdb
-      TENANTDB_REGISTRY_SCHEMA: tenantdb_registry
-      TENANTDB_OBJECT_STORE_ENDPOINT: http://object-store:9000
+      TENANTDB_DEMO_LEADER: "true"
+      TENANTDB_DEMO_TARGET: instance-b
     volumes:
       - instance-a-data:/tenantdb-data/instance-a
     depends_on:
@@ -57,17 +70,13 @@ services:
         condition: service_healthy
 
   tenantdb-b:
-    build:
-      context: ../..
-      dockerfile: examples/multi-vm-compose/Dockerfile
+    build: *tenantdb-node-build
     container_name: tenantdb-instance-b
     environment:
+      <<: *tenantdb-node-environment
       TENANTDB_INSTANCE_ID: instance-b
       TENANTDB_INCARNATION_ID: incarnation-b-1
       TENANTDB_STORAGE_AFFINITY: file:///tenantdb-data/instance-b
-      TENANTDB_PG_URL: postgres://postgres:postgres@registry-postgres:5432/tenantdb
-      TENANTDB_REGISTRY_SCHEMA: tenantdb_registry
-      TENANTDB_OBJECT_STORE_ENDPOINT: http://object-store:9000
     volumes:
       - instance-b-data:/tenantdb-data/instance-b
     depends_on:
@@ -77,17 +86,13 @@ services:
         condition: service_healthy
 
   tenantdb-c:
-    build:
-      context: ../..
-      dockerfile: examples/multi-vm-compose/Dockerfile
+    build: *tenantdb-node-build
     container_name: tenantdb-instance-c
     environment:
+      <<: *tenantdb-node-environment
       TENANTDB_INSTANCE_ID: instance-c
       TENANTDB_INCARNATION_ID: incarnation-c-1
       TENANTDB_STORAGE_AFFINITY: file:///tenantdb-data/instance-c
-      TENANTDB_PG_URL: postgres://postgres:postgres@registry-postgres:5432/tenantdb
-      TENANTDB_REGISTRY_SCHEMA: tenantdb_registry
-      TENANTDB_OBJECT_STORE_ENDPOINT: http://object-store:9000
     volumes:
       - instance-c-data:/tenantdb-data/instance-c
     depends_on:

@@ -134,7 +134,7 @@ export class LocalFileArtifactTransport implements TransferTransport {
   }
 
   private pathsForLocator(locator: ArtifactLocator, op: string): { artifactPath: string; manifestPath: string; artifactId: string } {
-    if (locator.kind !== "local-file") {
+    if (locator.kind !== "local-file" || locator.uri === undefined) {
       throw transportError("ARTIFACT_NOT_FOUND", op, "artifact locator kind is not local-file");
     }
     let artifactPath: string;

@@ -48,6 +48,14 @@
       "types": "./dist/testing/index.d.ts",
       "import": "./dist/testing/index.js"
     },
+    "./k8s": {
+      "types": "./dist/k8s/index.d.ts",
+      "import": "./dist/k8s/index.js"
+    },
+    "./adapters/litestream": {
+      "types": "./dist/adapters/litestream/index.d.ts",
+      "import": "./dist/adapters/litestream/index.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -61,6 +69,8 @@
     "dist/reconciler",
     "dist/controlplane",
     "dist/testing",
+    "dist/k8s",
+    "dist/adapters/litestream",
     "BINDING.md"
   ],
   "scripts": {

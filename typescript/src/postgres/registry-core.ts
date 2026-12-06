@@ -256,9 +256,20 @@ export class PostgresCanonicalRegistryStore {
            created_at timestamptz NOT NULL DEFAULT now(),
            PRIMARY KEY(scope,idempotency_key)
          )`,
-        `CREATE INDEX IF NOT EXISTS canonical_records_tenant_incarnation_idx
+        // Early alpha registries accidentally stored canonical JSON as a jsonb
+        // string rather than a jsonb object. Normalize those rows before building
+        // expression indexes; fresh registries are unaffected.
+        `UPDATE ${schema}.canonical_records
+         SET document=(document #>> '{}')::jsonb
+         WHERE jsonb_typeof(document) = 'string'`,
+        // Replace the original non-unique partial index. PostgreSQL treats a
+        // missing unique index and an existing non-unique index with the same
+        // name as satisfied IF NOT EXISTS, so the migration must explicitly
+        // drop the old shape before recreating it as the uniqueness invariant.
+        `DROP INDEX IF EXISTS ${schema}.canonical_records_tenant_incarnation_idx`,
+        `CREATE UNIQUE INDEX IF NOT EXISTS canonical_records_tenant_incarnation_idx
          ON ${schema}.canonical_records ((document->>'tenantId'))
-         WHERE record_table = 'tenant_records' AND document->>'tenantId' IS NOT NULL AND document->>'state' NOT IN ('purged','erased')`,
+         WHERE record_table = 'tenant_records' AND document->>'tenantId' IS NOT NULL AND COALESCE(document->>'state', '') NOT IN ('purged','erased')`,
       ];
       for (const statement of statements) {
         await tx.unsafe(statement);
@@ -270,8 +281,22 @@ export class PostgresCanonicalRegistryStore {
     });
   }
 
-  async transaction<T>(callback: (tx: PostgresCanonicalRegistryTransaction) => Promise<T> | T): Promise<T> {
-    return await this.sql.begin(async (tx) => await callback(new PostgresCanonicalRegistryTransaction(tx, this.schemaSql)));
+  async transaction<T>(
+    callback: (tx: PostgresCanonicalRegistryTransaction) => Promise<T> | T,
+    options: { readonly serializable?: boolean; readonly serializationRetries?: number } = {},
+  ): Promise<T> {
+    const retries = options.serializable === true ? options.serializationRetries ?? 3 : 0;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const run = async (tx: TransactionSql) => await callback(new PostgresCanonicalRegistryTransaction(tx, this.schemaSql));
+        return options.serializable === true
+          ? await this.sql.begin("isolation level serializable", run)
+          : await this.sql.begin(run);
+      } catch (error) {
+        const code = typeof error === "object" && error !== null && "code" in error ? (error as { code?: unknown }).code : undefined;
+        if (code !== "40001" || attempt >= retries) throw error;
+      }
+    }
   }
 }
 
@@ -284,6 +309,11 @@ export class PostgresCanonicalRegistryTransaction {
 
   private idempotencyTable(): string {
     return `${this.schemaSql}.idempotency_keys`;
+  }
+
+  /** Transaction-scoped advisory lock for invariants whose rows may not exist yet. */
+  async advisoryXactLock(namespace: string, key: string): Promise<void> {
+    await unsafeRows(this.tx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`${namespace}:${key}`]);
   }
 
   async readRecord<T>(table: EmbeddedRegistryTable, key: string, codec: CodecLike<T>, lock = false): Promise<T | undefined> {
@@ -321,7 +351,7 @@ export class PostgresCanonicalRegistryTransaction {
       await unsafeCount(
         this.tx,
         `INSERT INTO ${this.table()}(record_table,record_key,document,record_version) VALUES($1,$2,$3::jsonb,$4)`,
-        [table, key, JSON.stringify(document), record.recordVersion.toString()],
+        [table, key, document, record.recordVersion.toString()],
       );
     } catch (error) {
       if (typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === "23505") {
@@ -339,7 +369,7 @@ export class PostgresCanonicalRegistryTransaction {
       this.tx,
       `UPDATE ${this.table()} SET document=$3::jsonb,record_version=$4,updated_at=now()
        WHERE record_table=$1 AND record_key=$2 AND record_version=$5`,
-      [table, key, JSON.stringify(codec.serialize(record)), record.recordVersion.toString(), expectedRecordVersion.toString()],
+      [table, key, codec.serialize(record), record.recordVersion.toString(), expectedRecordVersion.toString()],
     );
     if (count !== 1n) {
       throw postgresRegistryConflict(op, "canonical registry row CAS failed", expectedRecordVersion);
@@ -394,7 +424,7 @@ export class PostgresCanonicalRegistryTransaction {
     const rows = await unsafeRows<{ record_key: string }>(
       this.tx,
       `SELECT record_key FROM ${this.table()}
-       WHERE record_table=$1 AND document->>'tenantId'=$2 AND document->>'state' NOT IN ('purged','erased')
+       WHERE record_table=$1 AND document->>'tenantId'=$2 AND COALESCE(document->>'state', '') NOT IN ('purged','erased')
        ORDER BY record_key ASC LIMIT 1`,
       [table, tenantId],
     );

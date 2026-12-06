@@ -1,10 +1,10 @@
 # multi-vm-portable Docker Compose example
 
-This example demonstrates the Phase 5 portable multi-machine control-plane topology with stable service and volume names:
+This example is an operational end-to-end demonstration of the Phase 5 `multi-vm-portable` composition:
 
-- `registry-postgres`: PostgreSQL 18 canonical ownership/tenant/instance registry
-- `object-store`: S3-compatible artifact object storage endpoint
-- `tenantdb-a`, `tenantdb-b`, `tenantdb-c`: independent tenant-db instance processes with distinct durable storage-affinity volumes
+- `registry-postgres`: PostgreSQL 18 canonical tenant/ownership/instance registry shared by all nodes
+- `object-store`: pinned MinIO `RELEASE.2025-02-18T16-25-55Z` S3-compatible object store
+- `tenantdb-a`, `tenantdb-b`, `tenantdb-c`: independent tenant-db instance processes, each with its own durable SQLite storage-affinity volume and target-agent HTTP endpoint
 
 Run from this directory:
 
@@ -12,6 +12,23 @@ Run from this directory:
 docker compose up --build
 ```
 
-Each tenant-db container migrates the shared PostgreSQL registry schema idempotently, registers its instance identity and storage affinity, persists incarnation evidence on its own named volume, and heartbeats through the PostgreSQL `InstanceDirectory`. Object artifact bytes are intentionally not written by this bootstrap example; Phase 5 artifact publication uses the object-storage transport boundary and the `object-store` service is the stable external substrate for an S3-compatible backend implementation.
+`tenantdb-a` acts as the demo leader. It:
 
-The example is a portability/topology demonstration, not a production deployment: credentials are example-only, no application data plane is exposed, and failover remains manual/operator-approved.
+1. creates/migrates the shared PostgreSQL control-plane registry;
+2. creates the `tenantdb-artifacts` MinIO bucket;
+3. provisions a real SQLite tenant database on instance A;
+4. runs a durable copy movement to instance B;
+5. freezes writes, creates a real canonical `tdba1` movement-final artifact through the dependency-free TypeScript SigV4 S3 backend, publishes immutable bytes at `artifacts/{artifactId}.tdba` plus the manifest sidecar `artifacts/{artifactId}.manifest.json`;
+6. asks instance B's target-local agent over HTTP to stage, independently verify, and publish the restored SQLite image only after the PostgreSQL ownership commit; and
+7. validates that the placement is active on instance B and emits a machine-readable `demo-complete` log.
+
+Inspect the result with:
+
+```sh
+docker compose logs tenantdb-a | grep demo-complete
+docker compose logs tenantdb-a | grep copy-movement-complete
+```
+
+The artifact locator emitted in `copy-movement-complete` is the flat cross-language object-storage locator (`transport`, `artifactId`, `key`, `versionId`, `manifestKey`, `manifestVersionId`). TypeScript additionally retains compatibility metadata in the same locator object.
+
+Security and production posture: the Compose credentials are example-only, target-agent HTTP is plaintext inside the isolated Compose network, and the demo does not expose an application SQL endpoint. A production multi-machine deployment must place the target-agent boundary behind authenticated RPC/TLS and provision object-store/database credentials through its secret manager.

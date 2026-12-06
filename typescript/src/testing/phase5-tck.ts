@@ -158,8 +158,8 @@ async function execute(operation: JsonObject, c: Phase5Context): Promise<TckResu
         const verification = await transport.verifyArtifact(locator, manifest(objectArtifactId, payload));
         await backend.putObject({ key: String(locator.metadata?.artifactKey), body: new Uint8Array([1]) });
         const versionsBefore = (await backend.listObjectVersions(String(locator.metadata?.artifactKey))).filter((v) => v.key === locator.metadata?.artifactKey).length;
-        const upload = await backend.createMultipartUpload("tenant-db/artifacts/orphan/envelope.tdba");
-        await backend.uploadPart("tenant-db/artifacts/orphan/envelope.tdba", upload.uploadId, 1, new Uint8Array([1]));
+        const upload = await backend.createMultipartUpload("staging/orphan/envelope.tdba");
+        await backend.uploadPart("staging/orphan/envelope.tdba", upload.uploadId, 1, new Uint8Array([1]));
         const cleanup = await transport.purgeIncompleteMultipartUploads(1001, 0);
         const receipt = await transport.deleteArtifact(locator, { reason: "erasure-test", includeVersions: true, evidence: { erasureId: "erase-1" } });
         const versionsAfter = (await backend.listObjectVersions(String(locator.metadata?.artifactKey))).filter((v) => v.key === locator.metadata?.artifactKey).length;

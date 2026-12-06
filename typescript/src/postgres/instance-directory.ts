@@ -214,8 +214,8 @@ export class PostgresInstanceDirectory implements InstanceDirectory {
     const op = "PostgresInstanceDirectory.attestDecommissioned";
     assertPostgresRegistryOperation(options, op);
     const checked = attestationEvidenceCodec.deserialize(attestationEvidenceCodec.serialize(evidence));
-    if (!ACCEPTED_DEATH_ATTESTATION_KINDS.has(checked.kind)) {
-      throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "heartbeat suspicion or unaccepted evidence never proves source death" });
+    if (!ACCEPTED_DEATH_ATTESTATION_KINDS.has(checked.kind) || checked.reversible) {
+      throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "heartbeat suspicion, reversible evidence, or unaccepted evidence never proves source death" });
     }
     if (checked.expiresAt !== undefined && Date.parse(checked.expiresAt) <= Date.now()) {
       throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "source-death attestation evidence is expired" });
@@ -223,7 +223,13 @@ export class PostgresInstanceDirectory implements InstanceDirectory {
     return await this.store.transaction(async (tx) => {
       const current = await tx.readRecord("instance_records", instanceId, instanceRecordCodec, true);
       if (current === undefined) throw postgresRegistryNotFound(op);
-      const next = clone({ ...current, state: "decommissioned", recordVersion: current.recordVersion + 1n } as InstanceRecord);
+      const decommissionAttestation = attestationEvidenceCodec.serialize(checked);
+      const existingAttestation = current.metadata?.decommissionAttestation;
+      if (current.state === "decommissioned" && existingAttestation !== undefined) {
+        if (JSON.stringify(existingAttestation) === JSON.stringify(decommissionAttestation)) return clone(current);
+      }
+      const metadata = { ...(current.metadata ?? {}), decommissionAttestation } as JsonObject;
+      const next = clone({ ...current, state: "decommissioned", metadata, recordVersion: current.recordVersion + 1n } as InstanceRecord);
       await tx.updateRecordCas("instance_records", instanceId, current.recordVersion, instanceRecordCodec, next, op);
       return next;
     });

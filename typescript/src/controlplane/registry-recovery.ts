@@ -140,6 +140,13 @@ export class RegistryRecoveryWorkflow {
       const safeEpoch = (placement !== undefined && placement.ownerEpoch > maxObservedEpoch ? placement.ownerEpoch : maxObservedEpoch) + 1n;
       const safeGeneration = (placement?.placementGeneration !== undefined && placement.placementGeneration > maxObservedGeneration ? placement.placementGeneration : maxObservedGeneration) + 1n;
       if (analysis.ambiguous) {
+        const ambiguityEvidence = {
+          kind: "registry-rebuild-ambiguity",
+          rebuildId,
+          evidenceRefs: group.map((item) => item.evidenceRef),
+          observationDigests: analysis.digests,
+          requiresOperatorResolution: true,
+        } as JsonObject;
         if (placement !== undefined) {
           await this.options.ownershipStore.compareAndSwapPlacement(databaseId, placement.recordVersion, {
             kind: "state-transition", actorRef: "registry-recovery-workflow", reason: `registry rebuild ${rebuildId}`,
@@ -147,8 +154,17 @@ export class RegistryRecoveryWorkflow {
             patch: {
               ownerEpoch: safeEpoch.toString(), placementGeneration: safeGeneration.toString(), dataReadiness: "unknown",
               ownerInstanceId: authoritative.instanceId, storageUri: authoritative.storageUri,
+              recoveryEvidence: ambiguityEvidence,
             } as JsonObject,
           });
+        } else {
+          if (authoritative.shardId === undefined || authoritative.tenantKey === undefined) throw err(`scan evidence for ${databaseId} cannot create quarantined placement without tenant/shard identity`);
+          const created = this.now();
+          await this.options.ownershipStore.createPlacement({
+            databaseId, tenantKey: authoritative.tenantKey, shardId: authoritative.shardId,
+            ownerInstanceId: authoritative.instanceId, ownerEpoch: safeEpoch, placementGeneration: safeGeneration, state: "quarantined", dataReadiness: "unknown",
+            storageUri: authoritative.storageUri, recoveryEvidence: ambiguityEvidence, updatedAt: created, recordVersion: 1n,
+          } as unknown as PlacementRecord, `registry-rebuild:${rebuildId}:${databaseId}`);
         }
         quarantinedCount += 1;
         actions.push({ databaseId, kind: "quarantined-ambiguous", ...(placement === undefined ? {} : { ownerEpochBefore: placement.ownerEpoch.toString() }), ownerEpochAfter: safeEpoch.toString(), placementGenerationAfter: safeGeneration.toString(), evidenceRefs: group.map((item) => item.evidenceRef), reason: "conflicting same-generation evidence requires operator resolution" });
@@ -210,6 +226,7 @@ export class RegistryRecoveryWorkflow {
       patch: {
         ownerInstanceId: selected.instanceId, storageUri: selected.storageUri,
         ownerEpoch: (maxObservedEpoch + 1n).toString(), placementGeneration: (maxObservedGeneration + 1n).toString(), dataReadiness: "unknown",
+        recoveryEvidence: { kind: "registry-rebuild-operator-resolution", selectedEvidenceRef, operatorRef } as JsonObject,
       } as JsonObject,
     });
     await this.audit("registry.ambiguity-resolution", `operator selected ${selectedEvidenceRef} for ${databaseId}`, createHash("sha256").update(selectedEvidenceRef).digest("hex"));

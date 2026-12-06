@@ -150,6 +150,11 @@ export class RestoreFailoverCoordinator {
         rpoEvidence: request.rpoEvidence!,
         ...(request.operatorApprovalRef === undefined ? {} : { operatorApprovalRef: request.operatorApprovalRef }),
       }, opname);
+      // Source-death evidence is control-plane durability, not merely a
+      // movement-local claim. Persist it before admission evidence can advance;
+      // the ownership commit later revalidates the instance record in the same
+      // registry transaction that switches placement authority.
+      await this.options.instanceDirectory.attestDecommissioned(placement.ownerInstanceId, request.attestationEvidence!);
       if (movement.evidence?.restoreAdmissionValidated === true) return movement;
       const admissionEvidence = { ...evidenceOf(movement), ...extraEvidence, finalArtifactSha256: artifact.manifestSha256, restoreAdmissionValidated: true };
       try {

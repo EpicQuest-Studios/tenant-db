@@ -355,9 +355,18 @@ export interface LegalHold {
 }
 
 export interface ArtifactLocator {
-  readonly kind: string;
-  readonly uri: string;
+  /** Legacy TypeScript discriminator/URI. New object-storage locators also carry the canonical flat fields below. */
+  readonly kind?: string;
+  readonly uri?: string;
   readonly objectVersion?: string;
+  /** Canonical cross-language object locator fields (Go-compatible flat shape). */
+  readonly transport?: string;
+  readonly backend?: string;
+  readonly artifactId?: string;
+  readonly key?: string;
+  readonly versionId?: string;
+  readonly manifestKey?: string;
+  readonly manifestVersionId?: string;
   readonly metadata?: JsonObject;
 }
 
@@ -581,6 +590,8 @@ export interface PlacementRecord {
   readonly schemaFreezeId?: string;
   readonly storageUri: string;
   readonly schemaFingerprint?: SchemaFingerprint;
+  /** Durable registry-loss recovery/quarantine evidence when this record was reconstructed or ambiguous. */
+  readonly recoveryEvidence?: JsonObject;
   readonly recordVersion: bigint;
   readonly updatedAt: UtcTimestamp;
 }
@@ -1651,6 +1662,7 @@ export const placementRecordCodec = createRecordCodec<PlacementRecord>(
     schemaFreezeId: uuidV7Field,
     storageUri: stringField,
     schemaFingerprint: schemaFingerprintField,
+    recoveryEvidence: objectField,
     recordVersion: bigintField,
     updatedAt: timestampField,
   },

@@ -105,6 +105,7 @@ function transitionPatchText(args: readonly unknown[]): string {
 async function corruptArtifact(context: Context, label: string): Promise<void> {
   const artifact = context.artifacts.get(label);
   if (artifact === undefined) throw new Error("artifact label is unavailable");
+  if (artifact.locator.uri === undefined) throw new TypeError("local artifact locator URI is missing");
   const file = fileURLToPath(artifact.locator.uri);
   const fd = openSync(file, "r+");
   try { const position = statSync(file).size - 1; writeSync(fd, Buffer.from([0x55]), 0, 1, position); } finally { closeSync(fd); }

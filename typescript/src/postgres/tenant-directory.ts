@@ -94,6 +94,7 @@ export class PostgresTenantDirectory implements TenantDirectory {
     create: (tx: PostgresCanonicalRegistryTransaction) => Promise<T>,
     lookup: (tx: PostgresCanonicalRegistryTransaction, key: string) => Promise<T | undefined>,
     op: string,
+    transactionOptions: { readonly serializable?: boolean; readonly serializationRetries?: number } = {},
   ): Promise<T> {
     return await this.store.transaction(async (tx) => {
       const idempotencyKey = key.length === 0 ? recordKey : key;
@@ -109,7 +110,7 @@ export class PostgresTenantDirectory implements TenantDirectory {
       const created = await create(tx);
       await tx.insertIdempotency({ scope, idempotencyKey, recordTable: table, recordKey, createdAtUnixMs: Date.now() }, op);
       return created;
-    });
+    }, transactionOptions);
   }
 
   private async upsert<T extends Versioned>(
@@ -177,6 +178,12 @@ export class PostgresTenantDirectory implements TenantDirectory {
       "tenant_records",
       validated.tenantKey,
       async (tx) => {
+        // Tenant-incarnation uniqueness spans rows that do not exist yet. Take
+        // a transaction-scoped incarnation lock before the existence probe so
+        // distinct TenantKeys for the same external TenantId serialize even on
+        // a completely cold registry; the unique partial index is the durable
+        // fail-closed backstop if a caller bypasses this path.
+        if (validated.tenantId !== undefined) await tx.advisoryXactLock("tenant-incarnation", validated.tenantId);
         const existing = await tx.readRecord("tenant_records", validated.tenantKey, tenantRecordCodec, true);
         if (existing !== undefined) throw postgresRegistryConflict(op, "tenant key already exists", validated.recordVersion);
         if (validated.tenantId !== undefined) {
@@ -193,6 +200,7 @@ export class PostgresTenantDirectory implements TenantDirectory {
       },
       async (tx, key) => await tx.readRecord("tenant_records", key, tenantRecordCodec),
       op,
+      { serializable: true, serializationRetries: 5 },
     );
   }
 

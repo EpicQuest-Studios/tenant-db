@@ -59,7 +59,7 @@ test("local artifact transport publishes, verifies, detects corruption, and dele
     const manifest = { ...header, storedByteLength: BigInt(encoded.bytes.length), storedSha256: createHash("sha256").update(encoded.bytes).digest("hex") };
     const locator = await transport.putArtifact(manifest, (async function* () { yield encoded.bytes; })());
     assert.equal((await transport.verifyArtifact(locator, manifest)).valid, true);
-    const objectPath = new URL(locator.uri);
+    const objectPath = new URL(locator.uri!);
     const bytes = readFileSync(objectPath);
     bytes[bytes.length - 1] = (bytes[bytes.length - 1]! ^ 1) & 0xff;
     writeFileSync(objectPath, bytes);

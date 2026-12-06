@@ -5,6 +5,7 @@ import { TenantDbError } from "../core/errors.js";
 import type { DatabaseId, VirtualShardId } from "../core/ids.js";
 import {
   artifactRecordCodec,
+  instanceRecordCodec,
   movementRecordCodec,
   placementNamespaceCodec,
   placementRecordCodec,
@@ -62,6 +63,8 @@ function movementBlocked(op: string, message: string, retryable = false): Tenant
 function transferFailed(op: string, message: string): TenantDbError {
   return new TenantDbError("TRANSFER_FAILED", { op, backend: "registry", retryable: false, message });
 }
+
+const ACCEPTED_RESTORE_DEATH_ATTESTATION_KINDS = new Set(["operator-approved", "orchestrator-deleted", "storage-detached", "instance-terminated"]);
 
 /**
  * PostgreSQL OwnershipStore reference implementation for multi-machine portable
@@ -459,6 +462,20 @@ export class PostgresOwnershipStore implements OwnershipStore {
         }
         if (movement.kind === "restore-failover" && movement.evidence?.targetVerificationComplete !== true) {
           throw transferFailed(op, "restored target verification evidence must precede failover commit");
+        }
+        if (movement.kind === "restore-failover") {
+          const source = await tx.readRecord("instance_records", movement.sourceInstanceId, instanceRecordCodec, true);
+          const attestation = source?.metadata?.decommissionAttestation;
+          const attestationObject = typeof attestation === "object" && attestation !== null && !Array.isArray(attestation) ? attestation as JsonObject : undefined;
+          const kind = attestationObject?.kind;
+          if (source === undefined || source.state !== "decommissioned" || attestationObject === undefined
+              || typeof kind !== "string" || !ACCEPTED_RESTORE_DEATH_ATTESTATION_KINDS.has(kind)
+              || attestationObject.reversible !== false || typeof attestationObject.authorityRef !== "string" || attestationObject.authorityRef.length === 0) {
+            throw movementBlocked(op, "restore failover lacks durable high-assurance source-death attestation");
+          }
+          if (typeof attestationObject.expiresAt === "string" && (!Number.isFinite(Date.parse(attestationObject.expiresAt)) || Date.parse(attestationObject.expiresAt) <= Date.now())) {
+            throw movementBlocked(op, "durable restore failover source-death attestation is expired or malformed");
+          }
         }
         const artifact = await tx.readRecord("artifact_records", finalArtifactId, artifactRecordCodec, true);
         const expectedManifest = commitRequest.finalManifestSha256 ?? (typeof movement.evidence?.finalArtifactSha256 === "string" ? movement.evidence.finalArtifactSha256 : undefined);
