@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS legal_holds (record_key TEXT PRIMARY KEY, record_json
 CREATE INDEX IF NOT EXISTS idx_legal_holds_state ON legal_holds(state, record_key);
 CREATE TABLE IF NOT EXISTS schema_units (record_key TEXT PRIMARY KEY, record_json TEXT NOT NULL, record_version INTEGER NOT NULL, state TEXT NOT NULL, updated_at_unix_ms INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_schema_units_state ON schema_units(state, record_key);
+CREATE TABLE IF NOT EXISTS instance_records (record_key TEXT PRIMARY KEY, record_json TEXT NOT NULL, record_version INTEGER NOT NULL, state TEXT NOT NULL, updated_at_unix_ms INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_instance_records_state ON instance_records(state, record_key);
 CREATE TABLE IF NOT EXISTS placement_namespaces (record_key TEXT PRIMARY KEY, record_json TEXT NOT NULL, record_version INTEGER NOT NULL, state TEXT NOT NULL, updated_at_unix_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS shard_assignments (record_key TEXT PRIMARY KEY, record_json TEXT NOT NULL, record_version INTEGER NOT NULL, state TEXT NOT NULL, updated_at_unix_ms INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_shard_assignments_state ON shard_assignments(state, record_key);

@@ -170,6 +170,44 @@ type ShardBatchCommitResult struct {
 	AlreadyCommitted bool               `json:"alreadyCommitted"`
 }
 
+// MovementAbortRequest is the durable no-commit-proof abort/unfreeze contract.
+// It is deliberately outside the required OwnershipStore interface so simple
+// embedded stores can implement the smaller SPI; the reference local registry
+// implements it atomically and movement recovery uses it when available.
+type MovementAbortRequest struct {
+	MovementId                     MovementId `json:"movementId"`
+	ExpectedMovementRecordVersion  int64      `json:"expectedMovementRecordVersion"`
+	ExpectedPlacementRecordVersion int64      `json:"expectedPlacementRecordVersion"`
+	WriteFenceId                   *FenceId   `json:"writeFenceId,omitempty"`
+	SchemaFreezeId                 *FenceId   `json:"schemaFreezeId,omitempty"`
+	Reason                         string     `json:"reason,omitempty"`
+	Evidence                       JSONObject `json:"evidence,omitempty"`
+}
+
+type MovementAbortResult struct {
+	Movement       MovementRecord  `json:"movement"`
+	Placement      PlacementRecord `json:"placement"`
+	AlreadyAborted bool            `json:"alreadyAborted"`
+}
+
+// ShardBatchAbortRequest atomically compensates an uncommitted redistribution
+// batch. Implementations keep the source assignment authoritative, advance the
+// assignment generation to close provisioning races, and quarantine/disable
+// direct-provisioned placements still carrying the batch activation barrier.
+type ShardBatchAbortRequest struct {
+	BatchId                      BatchId    `json:"batchId"`
+	ExpectedBatchRecordVersion   int64      `json:"expectedBatchRecordVersion"`
+	ExpectedAssignmentGeneration int64      `json:"expectedAssignmentGeneration"`
+	Reason                       string     `json:"reason,omitempty"`
+	Evidence                     JSONObject `json:"evidence,omitempty"`
+}
+
+type ShardBatchAbortResult struct {
+	Batch          ShardMovementBatch `json:"batch"`
+	Assignment     ShardAssignment    `json:"assignment"`
+	AlreadyAborted bool               `json:"alreadyAborted"`
+}
+
 // OwnershipStore is the SQLite distribution control-plane CAS store. It is
 // logically separate from TenantDirectory even when colocated physically.
 type OwnershipStore interface {
@@ -207,7 +245,9 @@ type OwnershipStore interface {
 	CompareAndSwapShardMovementBatch(ctx context.Context, batchId BatchId, expectedRecordVersion int64, transition Transition) (*ShardMovementBatch, error)
 
 	CommitMovement(ctx context.Context, commitRequest MovementCommitRequest) (*MovementCommitResult, error)
+	AbortMovement(ctx context.Context, abortRequest MovementAbortRequest) (*MovementAbortResult, error)
 	CommitShardBatch(ctx context.Context, batchCommitRequest ShardBatchCommitRequest) (*ShardBatchCommitResult, error)
+	AbortShardBatch(ctx context.Context, batchAbortRequest ShardBatchAbortRequest) (*ShardBatchAbortResult, error)
 }
 
 type InstanceFilter struct {

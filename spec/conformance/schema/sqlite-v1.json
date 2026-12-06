@@ -2,7 +2,7 @@
   "applicationId": "1414415426",
   "metadataSchemaSqlSha256": "758db5fe6a287536949ef6864b8539f454dd3f86b3928fd7e21e251cef7bebd7",
   "metadataUserVersion": "1",
-  "registrySchemaSqlSha256": "574aa3a5dbb9cd61486af32dee5f665e88515050f109855b2fcc2015a3b77ab2",
+  "registrySchemaSqlSha256": "84c86308e179108c261695eaaf857bac0b0216d3814ba06e262bca4c24a3fd8c",
   "registrySchemaVersion": "1",
   "registryUserVersion": "1",
   "metadataIdentityColumns": [
@@ -48,6 +48,7 @@
     "retention_policies",
     "legal_holds",
     "schema_units",
+    "instance_records",
     "placement_namespaces",
     "shard_assignments",
     "physical_shards",

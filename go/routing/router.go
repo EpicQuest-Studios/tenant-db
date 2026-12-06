@@ -1,0 +1,319 @@
+package routing
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+
+	"github.com/EpicQuest-Studios/tenant-db/go/core"
+)
+
+// Decision is the local route-decision vocabulary used by applications. Error
+// detail remains in typed tenant-db errors rather than in strings.
+type Decision string
+
+const (
+	DecisionLocal       Decision = "local"
+	DecisionForward     Decision = "forward"
+	DecisionUnavailable Decision = "unavailable"
+)
+
+// Route is the ergonomic routing result. It intentionally mirrors, but does not
+// replace, the backend-neutral core.RoutingDecision wire shape.
+type Route struct {
+	Decision       Decision                `json:"decision"`
+	TargetEndpoint string                  `json:"targetEndpoint,omitempty"`
+	Placement      *core.ResolvedPlacement `json:"placement,omitempty"`
+	Err            *core.Error             `json:"error,omitempty"`
+}
+
+type RouterConfig struct {
+	Resolver         core.PlacementResolver
+	LocalInstance    core.InstanceId
+	ForwardingSecret []byte
+}
+
+// Router implements the whole-request owner routing primitives of SPEC.md §8.5.
+type Router struct {
+	cfg    RouterConfig
+	secret []byte
+}
+
+func NewRouter(cfg RouterConfig) (*Router, error) {
+	if cfg.Resolver == nil || cfg.LocalInstance == "" {
+		return nil, core.NewError(core.ErrorCodeOwnerNotFound, "routing.new", "placement resolver and local instance are required", false)
+	}
+	secret := cfg.ForwardingSecret
+	if len(secret) == 0 {
+		secret = make([]byte, 32)
+		if _, err := rand.Read(secret); err != nil {
+			return nil, err
+		}
+	}
+	return &Router{cfg: cfg, secret: append([]byte(nil), secret...)}, nil
+}
+
+var _ core.Router = (*Router)(nil)
+
+func lifecycleRouteError(state core.TenantLifecycleState) *core.Error {
+	op := "routing.route"
+	switch state {
+	case core.TenantActive:
+		return nil
+	case core.TenantProvisioning:
+		return core.NewError(core.ErrorCodeTenantProvisioning, op, "tenant is provisioning", true)
+	case core.TenantSuspended:
+		return core.NewError(core.ErrorCodeTenantSuspended, op, "tenant is suspended", false)
+	case core.TenantArchived:
+		return core.NewError(core.ErrorCodeTenantArchived, op, "tenant is archived", false)
+	case core.TenantRestoring:
+		return core.NewError(core.ErrorCodeTenantRestoring, op, "tenant is restoring", true)
+	case core.TenantDeleting:
+		return core.NewError(core.ErrorCodeTenantDeleting, op, "tenant is deleting", true)
+	case core.TenantDeleted, core.TenantPurging, core.TenantPurged:
+		return core.NewError(core.ErrorCodeTenantDeleted, op, "tenant is deleted", false)
+	case core.TenantErasing:
+		return core.NewError(core.ErrorCodeTenantErasing, op, "tenant is erasing", true)
+	case core.TenantErased:
+		return core.NewError(core.ErrorCodeTenantErased, op, "tenant is erased", false)
+	default:
+		return core.NewError(core.ErrorCodeTenantStateConflict, op, "tenant state does not admit routing", true)
+	}
+}
+
+func placementRouteError(p *core.PlacementRecord) *core.Error {
+	op := "routing.route"
+	if p.DataReadiness == core.DataReadinessUnknown {
+		return core.NewError(core.ErrorCodeMovementBlocked, op, "placement data readiness is unknown", true).WithOwnerEpoch(p.OwnerEpoch).WithRecordVersion(p.RecordVersion)
+	}
+	if p.ActivationBarrierBatchId != nil {
+		return core.NewError(core.ErrorCodeProvisioningBlocked, op, "placement activation is blocked by redistribution batch barrier", true).WithOwnerEpoch(p.OwnerEpoch).WithRecordVersion(p.RecordVersion)
+	}
+	if p.WriteFenceId != nil || p.State == core.PlacementQuiesced {
+		return core.NewError(core.ErrorCodeOwnerFenced, op, "placement writes are fenced for movement", true).WithOwnerEpoch(p.OwnerEpoch).WithRecordVersion(p.RecordVersion)
+	}
+	if p.State == core.PlacementActive || (p.State == core.PlacementMovingOut && p.WriteFenceId == nil) {
+		return nil
+	}
+	return core.NewError(core.ErrorCodeMovementBlocked, op, "placement state does not admit tenant service", true).WithOwnerEpoch(p.OwnerEpoch).WithRecordVersion(p.RecordVersion)
+}
+
+// Route resolves one complete application unit of work. Expected unavailability
+// is represented in the result rather than as a Go error; registry/resolution
+// failures themselves are returned as errors.
+func (r *Router) Route(ctx context.Context, tenantContext core.TenantContext, requestMeta core.RequestMeta) (*Route, error) {
+	op := "routing.route"
+	if tenantContext.TenantId == "" || tenantContext.TenantKey == "" {
+		return nil, core.NewError(core.ErrorCodeTenantContextMissing, op, "tenant context is incomplete", false)
+	}
+	tenant, err := r.cfg.Resolver.ResolveTenant(ctx, tenantContext.TenantId)
+	if err != nil {
+		return nil, err
+	}
+	if tenant.Tenant.TenantKey != tenantContext.TenantKey {
+		return nil, core.NewError(core.ErrorCodeTenantUnauthorized, op, "tenant key does not match authenticated tenant identity", false)
+	}
+	if typed := lifecycleRouteError(tenant.Tenant.State); typed != nil {
+		return &Route{Decision: DecisionUnavailable, Err: typed}, nil
+	}
+	if tenant.DatabaseId == nil {
+		return &Route{Decision: DecisionUnavailable, Err: core.NewError(core.ErrorCodeTenantStateConflict, op, "tenant has no SQLite movement unit", false)}, nil
+	}
+	placement, err := r.cfg.Resolver.ResolvePlacement(ctx, *tenant.DatabaseId)
+	if err != nil {
+		return nil, err
+	}
+	if typed := placementRouteError(&placement.Placement); typed != nil {
+		invalidateFromTypedError(ctx, r.cfg.Resolver, *tenant.DatabaseId, typed)
+		return &Route{Decision: DecisionUnavailable, Placement: placement, Err: typed}, nil
+	}
+	if placement.Placement.OwnerInstanceId == r.cfg.LocalInstance {
+		return &Route{Decision: DecisionLocal, Placement: placement}, nil
+	}
+	// At-most-once is enforced at the receiving/routing decision boundary: a
+	// forwarded request whose current owner is elsewhere must fail closed rather
+	// than becoming a forwarding loop.
+	if requestMeta.Forwarded {
+		typed := core.NewError(core.ErrorCodeOwnerMoved, op, "forwarded request reached a non-owner and must not be forwarded again", false).WithOwnerEpoch(placement.OwnerEpoch).WithRecordVersion(placement.RecordVersion)
+		invalidateFromTypedError(ctx, r.cfg.Resolver, *tenant.DatabaseId, typed)
+		return &Route{Decision: DecisionUnavailable, Placement: placement, Err: typed}, nil
+	}
+	if placement.Decision == core.OwnerDecisionForwardOnce && placement.Owner != nil && placement.Owner.Endpoint != nil {
+		return &Route{Decision: DecisionForward, TargetEndpoint: *placement.Owner.Endpoint, Placement: placement}, nil
+	}
+	typed := core.NewError(core.ErrorCodeOwnerMoved, op, "current owner is remote but no eligible endpoint is available", true).WithOwnerEpoch(placement.OwnerEpoch).WithRecordVersion(placement.RecordVersion)
+	return &Route{Decision: DecisionUnavailable, Placement: placement, Err: typed}, nil
+}
+
+type errorInvalidator interface {
+	InvalidateFromError(context.Context, core.DatabaseId, error) (bool, error)
+}
+
+func invalidateFromTypedError(ctx context.Context, resolver core.PlacementResolver, databaseID core.DatabaseId, err error) {
+	if inv, ok := resolver.(errorInvalidator); ok {
+		_, _ = inv.InvalidateFromError(ctx, databaseID, err)
+		return
+	}
+	var typed *core.Error
+	if errors.As(err, &typed) && typed != nil && typed.OwnerEpoch != nil {
+		epoch := *typed.OwnerEpoch + 1
+		_ = resolver.Invalidate(ctx, databaseID, core.PlacementInvalidation{Kind: core.InvalidationMinimumOwnerEpoch, MinimumOwnerEpoch: &epoch})
+	}
+}
+
+func (r *Router) RouteRequest(ctx context.Context, tenantContext core.TenantContext, requestMeta core.RequestMeta) (*core.RoutingDecision, error) {
+	route, err := r.Route(ctx, tenantContext, requestMeta)
+	if err != nil {
+		return nil, err
+	}
+	out := &core.RoutingDecision{TargetEndpoint: route.TargetEndpoint, Placement: route.Placement, Error: route.Err}
+	switch route.Decision {
+	case DecisionLocal:
+		out.Decision = core.OwnerDecisionLocalOwner
+	case DecisionForward:
+		out.Decision = core.OwnerDecisionForwardOnce
+	default:
+		out.Decision = core.OwnerDecisionError
+	}
+	return out, nil
+}
+
+func (r *Router) ValidateOwner(ctx context.Context, tenantContext core.TenantContext, presentedOwnerEpoch int64) error {
+	op := "routing.validateOwner"
+	tenant, err := r.cfg.Resolver.ResolveTenant(ctx, tenantContext.TenantId)
+	if err != nil {
+		return err
+	}
+	if tenant.DatabaseId == nil {
+		return core.NewError(core.ErrorCodeTenantStateConflict, op, "tenant has no SQLite movement unit", false)
+	}
+	placement, err := r.cfg.Resolver.ResolvePlacement(ctx, *tenant.DatabaseId)
+	if err != nil {
+		return err
+	}
+	p := placement.Placement
+	if p.OwnerInstanceId != r.cfg.LocalInstance {
+		return core.NewError(core.ErrorCodeOwnerMoved, op, "database is owned by another instance", false).WithOwnerEpoch(p.OwnerEpoch).WithRecordVersion(p.RecordVersion)
+	}
+	if presentedOwnerEpoch != p.OwnerEpoch {
+		if presentedOwnerEpoch < p.OwnerEpoch {
+			return core.NewError(core.ErrorCodeStaleEpoch, op, "presented owner epoch is stale", false).WithOwnerEpoch(p.OwnerEpoch).WithRecordVersion(p.RecordVersion)
+		}
+		return core.NewError(core.ErrorCodeOwnerMoved, op, "presented owner epoch is newer than placement authority", false).WithOwnerEpoch(p.OwnerEpoch).WithRecordVersion(p.RecordVersion)
+	}
+	if typed := placementRouteError(&p); typed != nil {
+		return typed
+	}
+	return nil
+}
+
+func (r *Router) marker(tenantContext core.TenantContext, meta core.RequestMeta) string {
+	h := hmac.New(sha256.New, r.secret)
+	_, _ = h.Write([]byte("tenant-db-forward-v1\x00"))
+	_, _ = h.Write([]byte(tenantContext.TenantKey))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(meta.RequestId))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(meta.Method))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(meta.Channel))
+	return base64.RawURLEncoding.EncodeToString(h.Sum(nil))
+}
+
+// MarkForwarded returns a copy carrying the explicit at-most-once forwarding
+// marker. The proof is tamper-evident within the composed trust domain; it is
+// not a substitute for application authentication of internal traffic.
+func (r *Router) MarkForwarded(requestMeta core.RequestMeta) core.RequestMeta {
+	return r.MarkForwardedForTenant(core.TenantContext{}, requestMeta)
+}
+
+func (r *Router) MarkForwardedForTenant(tenantContext core.TenantContext, requestMeta core.RequestMeta) core.RequestMeta {
+	out := requestMeta
+	if out.Metadata != nil {
+		out.Metadata = core.JSONObject{}
+		for k, v := range requestMeta.Metadata {
+			out.Metadata[k] = v
+		}
+	}
+	if !out.Forwarded {
+		out.Forwarded = true
+		out.ForwardingProof = r.marker(tenantContext, requestMeta)
+	}
+	return out
+}
+
+func (r *Router) ValidateForwarded(tenantContext core.TenantContext, requestMeta core.RequestMeta) bool {
+	if !requestMeta.Forwarded || requestMeta.ForwardingProof == "" {
+		return false
+	}
+	unmarked := requestMeta
+	unmarked.Forwarded = false
+	unmarked.ForwardingProof = ""
+	return hmac.Equal([]byte(requestMeta.ForwardingProof), []byte(r.marker(tenantContext, unmarked)))
+}
+
+// InProcessForwardingAdapter is the narrow optional reference adapter for
+// composition roots that already route requests inside one process. It streams
+// the body (it never buffers or retries), propagates cancellation, and invokes
+// the endpoint handler exactly once.
+type InProcessForwardingAdapter struct {
+	mu       sync.RWMutex
+	handlers map[string]InProcessHandler
+}
+
+type InProcessHandler func(context.Context, *core.ForwardingRequest) (*core.ForwardingResponse, error)
+
+func NewInProcessForwardingAdapter() *InProcessForwardingAdapter {
+	return &InProcessForwardingAdapter{handlers: make(map[string]InProcessHandler)}
+}
+
+func (a *InProcessForwardingAdapter) RegisterEndpoint(endpoint string, handler InProcessHandler) error {
+	if endpoint == "" || handler == nil {
+		return fmt.Errorf("endpoint and handler are required")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.handlers[endpoint] = handler
+	return nil
+}
+
+func (a *InProcessForwardingAdapter) ForwardOnce(ctx context.Context, request core.ForwardingRequest) (*core.ForwardingResponse, error) {
+	if err := core.ContextError("routing.forwardOnce", ctx.Err()); err != nil {
+		return nil, err
+	}
+	if request.TargetEndpoint == "" {
+		return nil, core.NewError(core.ErrorCodeOwnerNotFound, "routing.forwardOnce", "forwarding target endpoint is empty", false)
+	}
+	a.mu.RLock()
+	handler := a.handlers[request.TargetEndpoint]
+	a.mu.RUnlock()
+	if handler == nil {
+		return nil, core.NewError(core.ErrorCodeOwnerNotFound, "routing.forwardOnce", "forwarding target endpoint is not registered", false)
+	}
+	// Deadline/cancellation propagation belongs to the caller context. Body is
+	// passed through as a stream; no retry wrapper exists here by design.
+	if request.Body == nil {
+		request.Body = io.Reader(nil)
+	}
+	return handler(ctx, &request)
+}
+
+var _ core.ForwardingAdapter = (*InProcessForwardingAdapter)(nil)
+
+// IsOwnerErrorCode reports whether err is one of the owner/fencing errors that
+// route caches must consume as invalidation evidence.
+func IsOwnerErrorCode(err error) bool {
+	for _, code := range []core.ErrorCode{core.ErrorCodeOwnerMoved, core.ErrorCodeStaleEpoch, core.ErrorCodeOwnerFenced, core.ErrorCodeOwnerNotFound} {
+		if core.IsCode(err, code) {
+			return true
+		}
+	}
+	var typed *core.Error
+	return errors.As(err, &typed) && typed != nil && typed.OwnerEpoch != nil
+}
