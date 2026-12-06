@@ -220,3 +220,46 @@ func TestRestoreOwnershipCASFailureLeavesProductionIntact(t *testing.T) {
 		t.Fatalf("placement ownership advanced despite CAS failure: before=%+v after=%+v", placement, current)
 	}
 }
+
+type fakeWorkflowScanner []RegistryScanObservation
+
+func (s fakeWorkflowScanner) Scan(context.Context) ([]RegistryScanObservation, error) {
+	return append([]RegistryScanObservation(nil), s...), nil
+}
+
+func TestRegistryRecoveryWorkflowCreatesDurableQuarantineOnRegistryLoss(t *testing.T) {
+	ctx := context.Background()
+	store := testStore(t)
+	databaseID, err := core.NewSQLiteDatabaseId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenantKey := core.TenantKey(core.MustNewUUIDv7())
+	scannedAt := time.Now().UTC().Truncate(time.Millisecond)
+	scanner := fakeWorkflowScanner{
+		{DatabaseId: databaseID, TenantKey: &tenantKey, InstanceId: "loss-a", StorageUri: "file:///loss/a.db", OwnerEpoch: 5, PlacementGeneration: 4, ShardId: 7, EvidenceRef: "evidence-a", ScannedAt: scannedAt},
+		{DatabaseId: databaseID, TenantKey: &tenantKey, InstanceId: "loss-b", StorageUri: "file:///loss/b.db", OwnerEpoch: 5, PlacementGeneration: 4, ShardId: 7, EvidenceRef: "evidence-b", ScannedAt: scannedAt},
+	}
+	workflow := &RegistryRecoveryWorkflow{OwnershipStore: store, Scanner: scanner}
+	report, err := workflow.RebuildRegistry(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.QuarantinedCount != 1 {
+		t.Fatalf("ambiguous scan was not quarantined: %+v", report)
+	}
+	placement, err := store.GetPlacement(ctx, databaseID)
+	if err != nil {
+		t.Fatalf("registry-loss ambiguity did not persist a placement row: %v", err)
+	}
+	if placement.State != core.PlacementQuarantined || placement.DataReadiness != core.DataReadinessUnknown || placement.OwnerEpoch != 6 || placement.PlacementGeneration == nil || *placement.PlacementGeneration != 5 {
+		t.Fatalf("durable quarantine is incorrect: %+v", placement)
+	}
+	resolved, err := workflow.ResolveAmbiguity(ctx, databaseID, "evidence-a", "operator-test")
+	if err != nil {
+		t.Fatalf("operator resolution could not load durable quarantine: %v", err)
+	}
+	if resolved.OwnerInstanceId != "loss-a" || resolved.State != core.PlacementQuarantined || resolved.OwnerEpoch != 7 {
+		t.Fatalf("operator resolution did not advance quarantined lineage: %+v", resolved)
+	}
+}

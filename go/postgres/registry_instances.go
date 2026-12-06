@@ -3,6 +3,12 @@ package postgres
 import (
 	"context"
 	"errors"
+	"math"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/EpicQuest-Studios/tenant-db/go/core"
@@ -51,6 +57,168 @@ func attestationObject(evidence core.AttestationEvidence) core.JSONObject {
 	return out
 }
 
+const storageIdentityMetadataKey = "tenantDb.localStorageIdentity"
+const storageIdentityProof = "realpath-device-inode"
+
+type localStorageIdentity struct {
+	realPath string
+	device   uint64
+	inode    uint64
+}
+
+func localStoragePath(value string) (string, bool) {
+	if value == "" {
+		return "", false
+	}
+	if strings.HasPrefix(value, "file://") {
+		u, err := url.Parse(value)
+		if err != nil || u.Scheme != "file" || (u.Host != "" && u.Host != "localhost") || u.Path == "" {
+			return "", false
+		}
+		return u.Path, true
+	}
+	if filepath.IsAbs(value) {
+		return value, true
+	}
+	return "", false
+}
+
+func currentStorageIdentity(storageAffinity string) (localStorageIdentity, bool) {
+	local, ok := localStoragePath(storageAffinity)
+	if !ok {
+		return localStorageIdentity{}, false
+	}
+	realPath, err := filepath.EvalSymlinks(local)
+	if err != nil {
+		return localStorageIdentity{}, false
+	}
+	stat, err := os.Stat(realPath)
+	if err != nil || !stat.IsDir() {
+		return localStorageIdentity{}, false
+	}
+	sys, ok := stat.Sys().(*syscall.Stat_t)
+	if !ok {
+		return localStorageIdentity{}, false
+	}
+	return localStorageIdentity{realPath: realPath, device: uint64(sys.Dev), inode: uint64(sys.Ino)}, true
+}
+
+func canonicalJSONNumber(value any) (uint64, bool) {
+	switch n := value.(type) {
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n || n < 0 || n > (1<<53)-1 {
+			return 0, false
+		}
+		return uint64(n), true
+	case float32:
+		return canonicalJSONNumber(float64(n))
+	case int:
+		if n < 0 {
+			return 0, false
+		}
+		return uint64(n), true
+	case int8:
+		if n < 0 {
+			return 0, false
+		}
+		return uint64(n), true
+	case int16:
+		if n < 0 {
+			return 0, false
+		}
+		return uint64(n), true
+	case int32:
+		if n < 0 {
+			return 0, false
+		}
+		return uint64(n), true
+	case int64:
+		if n < 0 {
+			return 0, false
+		}
+		return uint64(n), true
+	case uint:
+		return uint64(n), true
+	case uint8:
+		return uint64(n), true
+	case uint16:
+		return uint64(n), true
+	case uint32:
+		return uint64(n), true
+	case uint64:
+		return n, true
+	default:
+		return 0, false
+	}
+}
+
+func durableStorageIdentity(metadata core.JSONObject) (localStorageIdentity, bool) {
+	if metadata == nil {
+		return localStorageIdentity{}, false
+	}
+	value, ok := metadata[storageIdentityMetadataKey]
+	if !ok {
+		return localStorageIdentity{}, false
+	}
+	object, ok := value.(map[string]any)
+	if !ok {
+		if typed, typedOK := value.(core.JSONObject); typedOK {
+			object = map[string]any(typed)
+			ok = true
+		}
+	}
+	if !ok || object["proof"] != storageIdentityProof {
+		return localStorageIdentity{}, false
+	}
+	realPath, ok := object["realPath"].(string)
+	if !ok || realPath == "" {
+		return localStorageIdentity{}, false
+	}
+	device, ok := canonicalJSONNumber(object["device"])
+	if !ok {
+		return localStorageIdentity{}, false
+	}
+	inode, ok := canonicalJSONNumber(object["inode"])
+	if !ok {
+		return localStorageIdentity{}, false
+	}
+	return localStorageIdentity{realPath: realPath, device: device, inode: inode}, true
+}
+
+func sameStorageIdentity(a, b localStorageIdentity) bool {
+	return a.realPath == b.realPath && a.device == b.device && a.inode == b.inode
+}
+
+func withVerifiedStorageIdentity(record core.InstanceRecord) core.InstanceRecord {
+	metadata := core.JSONObject{}
+	for key, value := range record.Metadata {
+		if key != storageIdentityMetadataKey {
+			metadata[key] = value
+		}
+	}
+	if identity, ok := currentStorageIdentity(record.StorageAffinity); ok {
+		metadata[storageIdentityMetadataKey] = map[string]any{"proof": storageIdentityProof, "realPath": identity.realPath, "device": float64(identity.device), "inode": float64(identity.inode)}
+	}
+	if len(metadata) == 0 {
+		record.Metadata = nil
+	} else {
+		record.Metadata = metadata
+	}
+	return record
+}
+
+func verifiedStorageIdentity(record *core.InstanceRecord) (localStorageIdentity, bool) {
+	durable, ok := durableStorageIdentity(record.Metadata)
+	if !ok {
+		return localStorageIdentity{}, false
+	}
+	current, ok := currentStorageIdentity(record.StorageAffinity)
+	if !ok || !sameStorageIdentity(durable, current) {
+		return localStorageIdentity{}, false
+	}
+	return current, true
+}
+
 // RegisterInstance registers or re-registers one logical instance incarnation.
 // A draining/decommissioned instance is never silently resurrected by a process
 // boot; operators must explicitly repair or replace that control-plane state.
@@ -68,6 +236,7 @@ func (s *Registry) RegisterInstance(ctx context.Context, record core.InstanceRec
 	if err := record.Validate(); err != nil {
 		return nil, err
 	}
+	record = withVerifiedStorageIdentity(record)
 	var result *core.InstanceRecord
 	err := s.writeTx(ctx, func(conn *registryConn) error {
 		existing, err := loadConnRecord[core.InstanceRecord](ctx, conn, "instance_records", instanceKey(record.InstanceId))
@@ -214,25 +383,38 @@ func (s *Registry) MarkDraining(ctx context.Context, instanceID core.InstanceId,
 	return result, nil
 }
 
-// IsStorageCompatible is deliberately conservative: equal non-empty storage
-// affinity is the reference local-machine proof of the exact same attachment;
-// any difference or missing evidence requires the copy path.
+// IsStorageCompatible fails closed unless both instance records contain
+// machine-local realpath/device/inode evidence that still verifies on the
+// machine performing the same-storage decision. Equal instance IDs, matching
+// storageAffinity strings, hostnames, or volume labels are never sufficient:
+// they are claims, not verifiable attachment evidence.
 func (s *Registry) IsStorageCompatible(ctx context.Context, sourceInstanceID, targetInstanceID core.InstanceId) (bool, error) {
-	if sourceInstanceID == targetInstanceID {
-		return true, nil
-	}
 	source, err := s.GetInstance(ctx, sourceInstanceID)
 	if err != nil {
+		if core.IsRecordNotFound(err) {
+			return false, nil
+		}
 		return false, err
 	}
 	target, err := s.GetInstance(ctx, targetInstanceID)
 	if err != nil {
+		if core.IsRecordNotFound(err) {
+			return false, nil
+		}
 		return false, err
 	}
 	if source.State == core.InstanceDecommissioned || target.State == core.InstanceDecommissioned {
 		return false, nil
 	}
-	return source.StorageAffinity != "" && source.StorageAffinity == target.StorageAffinity, nil
+	left, ok := verifiedStorageIdentity(source)
+	if !ok {
+		return false, nil
+	}
+	right, ok := verifiedStorageIdentity(target)
+	if !ok {
+		return false, nil
+	}
+	return sameStorageIdentity(left, right), nil
 }
 
 // AttestDecommissioned records privileged high-assurance source-death evidence.

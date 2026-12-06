@@ -16,6 +16,7 @@ import (
 // only after committed ownership evidence exists.
 type DistributedMovementHooks struct {
 	FenceSource           func(context.Context, core.MovementRecord) (core.FenceId, core.FenceId, error)
+	CreateArtifact        func(context.Context, core.MovementRecord, core.PlacementRecord) (core.ArtifactRecord, error)
 	PrepareTarget         func(context.Context, core.MovementRecord, core.ArtifactRecord) error
 	ValidateTarget        func(context.Context, core.MovementRecord, core.ArtifactRecord) error
 	ActivateTarget        func(context.Context, core.MovementRecord) error
@@ -213,12 +214,16 @@ func (c *DistributedMovementController) Execute(ctx context.Context, req Distrib
 			return nil, err
 		}
 	}
-	artifact, err := c.Store.GetArtifactRecord(ctx, req.FinalArtifactId)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateDistributedArtifact(artifact, req); err != nil {
-		return nil, err
+	var artifact *core.ArtifactRecord
+	var err error
+	if restore {
+		artifact, err = c.Store.GetArtifactRecord(ctx, req.FinalArtifactId)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateDistributedArtifact(artifact, req); err != nil {
+			return nil, err
+		}
 	}
 	placement, err := c.Store.GetPlacement(ctx, req.DatabaseId)
 	if err != nil {
@@ -260,8 +265,8 @@ func (c *DistributedMovementController) Execute(ctx context.Context, req Distrib
 		return nil
 	}
 	if !restore {
-		if c.Hooks.FenceSource == nil {
-			return nil, fmt.Errorf("copy movement requires FenceSource hook")
+		if c.Hooks.FenceSource == nil || c.Hooks.CreateArtifact == nil {
+			return nil, fmt.Errorf("copy movement requires FenceSource and post-fence CreateArtifact hooks")
 		}
 		writeFence, schemaFreeze, err = c.Hooks.FenceSource(ctx, movement)
 		if err != nil {
@@ -292,6 +297,21 @@ func (c *DistributedMovementController) Execute(ctx context.Context, req Distrib
 		}
 		movement = *fencedMovement
 		placement = fencedPlacement
+		// Copy artifacts are created only after the schema freeze and write fence
+		// are durable. This is the ordering boundary that makes the artifact a
+		// complete-post-freeze authority input rather than a pre-fence guess.
+		created, createErr := c.Hooks.CreateArtifact(ctx, movement, *placement)
+		if createErr != nil {
+			return fail(createErr)
+		}
+		artifact = &created
+		if err := validateDistributedArtifact(artifact, req); err != nil {
+			return fail(err)
+		}
+		finalArtifact = artifact.ArtifactId
+	}
+	if artifact == nil {
+		return fail(fmt.Errorf("movement artifact evidence was not established"))
 	}
 	// The post-freeze/restoration artifact application and validation states are
 	// explicit durable evidence. They are especially important in restore
@@ -329,7 +349,7 @@ func (c *DistributedMovementController) Execute(ctx context.Context, req Distrib
 		handoff["attestationKind"] = string(req.Attestation.Kind)
 		handoff["attestationAuthority"] = req.Attestation.AuthorityRef
 	}
-	commitReq := core.MovementCommitRequest{MovementId: movement.MovementId, ExpectedMovementRecordVersion: movement.RecordVersion, ExpectedPlacementRecordVersion: placement.RecordVersion, TargetDataReadiness: readiness, FinalArtifactId: &req.FinalArtifactId, FinalManifestSha256: &artifact.ManifestSha256, HandoffEvidence: handoff, TargetState: core.PlacementActive}
+	commitReq := core.MovementCommitRequest{MovementId: movement.MovementId, ExpectedMovementRecordVersion: movement.RecordVersion, ExpectedPlacementRecordVersion: placement.RecordVersion, TargetDataReadiness: readiness, FinalArtifactId: &finalArtifact, FinalManifestSha256: &artifact.ManifestSha256, HandoffEvidence: handoff, TargetState: core.PlacementActive}
 	if !restore {
 		commitReq.WriteFenceId = &writeFence
 		commitReq.WriteFenceSequence = placement.WriteFenceSequence

@@ -482,6 +482,17 @@ func (c *MovementCoordinator) createMovementArtifact(ctx context.Context, moveme
 		return nil, nil, err
 	}
 	validatedAt := time.Now().UTC().Truncate(time.Millisecond)
+	if locator == nil {
+		locator = core.ArtifactLocator{}
+	}
+	lineage := map[string]any{"purpose": string(purpose), "coverage": string(artifactCoverageForPurpose(purpose)), "movementId": string(movement.MovementId)}
+	if movement.WriteFenceId != nil {
+		lineage["writeFenceId"] = string(*movement.WriteFenceId)
+	}
+	if placement.WriteFenceSequence != nil {
+		lineage["writeFenceSequence"] = *placement.WriteFenceSequence
+	}
+	locator["metadata"] = lineage
 	record := core.ArtifactRecord{
 		ArtifactId: id, TenantKey: placement.TenantKey, DatabaseId: &movement.DatabaseId, Purpose: purpose,
 		Coverage: artifactCoverageForPurpose(purpose), State: core.ArtifactStateAvailable, Locator: locator,
