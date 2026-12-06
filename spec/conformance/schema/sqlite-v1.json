@@ -48,14 +48,14 @@
     "retention_policies",
     "legal_holds",
     "schema_units",
+    "instance_records",
     "placement_namespaces",
     "shard_assignments",
     "physical_shards",
     "placements",
     "movements",
     "redistribution_plans",
-    "shard_movement_batches",
-    "instance_records"
+    "shard_movement_batches"
   ],
   "registryRecordColumns": [
     "record_key",

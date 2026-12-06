@@ -51,6 +51,8 @@ CREATE TABLE IF NOT EXISTS legal_holds (record_key TEXT PRIMARY KEY, record_json
 CREATE INDEX IF NOT EXISTS idx_legal_holds_state ON legal_holds(state, record_key);
 CREATE TABLE IF NOT EXISTS schema_units (record_key TEXT PRIMARY KEY, record_json TEXT NOT NULL, record_version INTEGER NOT NULL, state TEXT NOT NULL, updated_at_unix_ms INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_schema_units_state ON schema_units(state, record_key);
+CREATE TABLE IF NOT EXISTS instance_records (record_key TEXT PRIMARY KEY, record_json TEXT NOT NULL, record_version INTEGER NOT NULL, state TEXT NOT NULL, updated_at_unix_ms INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_instance_records_state ON instance_records(state, record_key);
 CREATE TABLE IF NOT EXISTS placement_namespaces (record_key TEXT PRIMARY KEY, record_json TEXT NOT NULL, record_version INTEGER NOT NULL, state TEXT NOT NULL, updated_at_unix_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS shard_assignments (record_key TEXT PRIMARY KEY, record_json TEXT NOT NULL, record_version INTEGER NOT NULL, state TEXT NOT NULL, updated_at_unix_ms INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_shard_assignments_state ON shard_assignments(state, record_key);
@@ -73,9 +75,44 @@ type EmbeddedStore struct {
 	db  *sql.DB
 	mu  sync.Mutex
 	cfg Config
+
+	selfInstanceID  core.InstanceId
+	selfIncarnation core.IncarnationId
 }
 
+// LocalRegistryConfig configures the durable local-multi-process control-plane
+// registry. Self identity is optional for pure store use and required only by
+// InstanceDirectory.Self. The registry file itself remains tenant-free local
+// control-plane data.
+type LocalRegistryConfig struct {
+	Path            string
+	SelfInstanceID  core.InstanceId
+	SelfIncarnation core.IncarnationId
+}
+
+// OpenLocalRegistry opens the reference local SQLite registry used by the
+// local-multi-process deployment profile. Independent processes may open the
+// same path concurrently; SQLite BEGIN IMMEDIATE write transactions plus CAS
+// versions provide cross-process serialization. It is never a tenant database.
+func OpenLocalRegistry(ctx context.Context, cfg LocalRegistryConfig) (*EmbeddedStore, error) {
+	store, err := openEmbeddedStore(ctx, cfg.Path)
+	if err != nil {
+		return nil, err
+	}
+	store.selfInstanceID = cfg.SelfInstanceID
+	store.selfIncarnation = cfg.SelfIncarnation
+	return store, nil
+}
+
+// LocalStore is a descriptive alias for the local SQLite control-plane registry.
+// EmbeddedStore remains for source compatibility with the standalone profile.
+type LocalStore = EmbeddedStore
+
 func OpenEmbeddedStore(ctx context.Context, path string) (*EmbeddedStore, error) {
+	return openEmbeddedStore(ctx, path)
+}
+
+func openEmbeddedStore(ctx context.Context, path string) (*EmbeddedStore, error) {
 	ctx = contextOrBackground(ctx)
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("registry path must not be empty")

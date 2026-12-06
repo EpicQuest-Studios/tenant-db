@@ -902,6 +902,18 @@ func (m *Manager) MarkFenced(databaseID core.DatabaseId) {
 	}
 }
 
+// UnmarkFenced releases the local acquisition fence after the control plane has
+// atomically proven that movement commit did not occur. It only resurrects the
+// same still-open generation; closed generations always open anew.
+func (m *Manager) UnmarkFenced(databaseID core.DatabaseId) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if entry := m.entries[databaseID]; entry != nil && entry.state == HandleFenced {
+		entry.state = HandleActive
+		entry.signalLocked()
+	}
+}
+
 // Close stops acquisitions, stops the idle sweeper, and closes every handle
 // outside the manager-wide lock. It is idempotent and reports close failures.
 func (m *Manager) Close(ctx context.Context) error {

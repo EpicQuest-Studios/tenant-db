@@ -202,33 +202,43 @@ func putConnRecord(ctx context.Context, conn *sql.Conn, table, key string, recor
 }
 
 // CommitMovement atomically completes movement and advances the placement owner
-// epoch in the same SQLite control-plane transaction. Phase 1 validates the
-// durable state/preconditions and supports idempotent terminal lookup.
+// epoch in the same SQLite control-plane transaction. It is the single authority
+// transition: target activation evidence, fence lineage, movement state, artifact
+// purpose, CAS versions, and owner epoch all become durable or none do.
 func (s *EmbeddedStore) CommitMovement(ctx context.Context, req core.MovementCommitRequest) (*core.MovementCommitResult, error) {
 	var result *core.MovementCommitResult
 	err := s.writeTx(ctx, func(conn *sql.Conn) error {
 		movement, err := loadConnRecord[core.MovementRecord](ctx, conn, "movements", string(req.MovementId))
 		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return typedNotFound(core.ErrorCodeMovementBlocked, "sqlite.registry.commitMovement", "movement record not found")
+			}
 			return err
 		}
 		placement, err := loadConnRecord[core.PlacementRecord](ctx, conn, "placements", string(movement.DatabaseId))
 		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return typedNotFound(core.ErrorCodeOwnerNotFound, "sqlite.registry.commitMovement", "placement record not found")
+			}
 			return err
 		}
-		if movement.State == core.MovementCompleted && placement.OwnerEpoch > movement.SourceOwnerEpoch {
-			result = &core.MovementCommitResult{Movement: *movement, Placement: *placement, AlreadyCommitted: true}
-			return nil
+		if movement.State == core.MovementCompleted {
+			if placement.OwnerInstanceId == movement.TargetInstanceId && placement.OwnerEpoch > movement.SourceOwnerEpoch {
+				result = &core.MovementCommitResult{Movement: *movement, Placement: *placement, AlreadyCommitted: true}
+				return nil
+			}
+			return core.NewError(core.ErrorCodeRegistryConflict, "sqlite.registry.commitMovement", "completed movement does not match placement authority", false).WithRecordVersion(placement.RecordVersion)
 		}
 		if movement.RecordVersion != req.ExpectedMovementRecordVersion || placement.RecordVersion != req.ExpectedPlacementRecordVersion {
 			return casConflict("sqlite.registry.commitMovement", max64(movement.RecordVersion, placement.RecordVersion))
 		}
-		if movement.State != core.MovementSwitching || placement.WriteFenceId == nil || placement.SchemaFreezeId == nil {
-			return core.NewError(core.ErrorCodeMovementBlocked, "sqlite.registry.commitMovement", "movement is not in switching state with durable write and schema fences", false)
+		if err := validateMovementCommitEvidence(ctx, conn, req, movement, placement); err != nil {
+			return err
 		}
 		movement.State = core.MovementCompleted
 		movement.UpdatedAt = nowMS()
 		movement.RecordVersion++
-		placement.State = req.TargetState
+		placement.State = core.PlacementActive
 		placement.DataReadiness = req.TargetDataReadiness
 		placement.OwnerInstanceId = movement.TargetInstanceId
 		placement.OwnerEpoch++
@@ -254,6 +264,106 @@ func (s *EmbeddedStore) CommitMovement(ctx context.Context, req core.MovementCom
 	return result, nil
 }
 
+func evidenceBool(obj core.JSONObject, names ...string) bool {
+	for _, name := range names {
+		if value, ok := obj[name]; ok {
+			switch typed := value.(type) {
+			case bool:
+				if typed {
+					return true
+				}
+			case string:
+				if typed == "true" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func sameOptionalString[T ~string](label string, a, b *T) error {
+	if a == nil || b == nil {
+		return core.NewError(core.ErrorCodeMovementBlocked, "sqlite.registry.commitMovement", label+" evidence is incomplete", false)
+	}
+	if *a != *b {
+		return core.NewError(core.ErrorCodeMovementBlocked, "sqlite.registry.commitMovement", label+" evidence does not match durable lineage", false)
+	}
+	return nil
+}
+
+func validateMovementCommitEvidence(ctx context.Context, conn *sql.Conn, req core.MovementCommitRequest, movement *core.MovementRecord, placement *core.PlacementRecord) error {
+	op := "sqlite.registry.commitMovement"
+	blocked := func(message string) error {
+		return core.NewError(core.ErrorCodeMovementBlocked, op, message, false).WithOwnerEpoch(placement.OwnerEpoch).WithRecordVersion(placement.RecordVersion)
+	}
+	if movement.State != core.MovementSwitching {
+		return blocked("movement is not in switching state")
+	}
+	if placement.ActiveMovementId == nil || *placement.ActiveMovementId != movement.MovementId {
+		return blocked("placement does not name the committing movement")
+	}
+	if placement.TargetInstanceId == nil || *placement.TargetInstanceId != movement.TargetInstanceId {
+		return blocked("placement target does not match movement target")
+	}
+	if placement.OwnerInstanceId != movement.SourceInstanceId || placement.OwnerEpoch != movement.SourceOwnerEpoch {
+		return blocked("placement source authority or epoch does not match movement")
+	}
+	if placement.State != core.PlacementQuiesced && placement.State != core.PlacementMovingIn && placement.State != core.PlacementRestoring {
+		return blocked("source placement is not durably quiesced for commit")
+	}
+	if placement.WriteFenceId == nil || movement.WriteFenceId == nil || req.WriteFenceId == nil || *placement.WriteFenceId != *movement.WriteFenceId || *req.WriteFenceId != *movement.WriteFenceId {
+		return blocked("write fence evidence is absent or inconsistent")
+	}
+	if placement.WriteFenceSequence == nil || req.WriteFenceSequence == nil || *placement.WriteFenceSequence != *req.WriteFenceSequence {
+		return blocked("write fence sequence evidence is absent or inconsistent")
+	}
+	if placement.SchemaFreezeId == nil || movement.SchemaFreezeId == nil || req.SchemaFreezeId == nil || *placement.SchemaFreezeId != *movement.SchemaFreezeId || *req.SchemaFreezeId != *movement.SchemaFreezeId {
+		return blocked("schema freeze evidence is absent or inconsistent")
+	}
+	if req.TargetState != core.PlacementActive {
+		return blocked("movement commit target state must be active")
+	}
+	if movement.Kind == core.MovementKindSameStorageHandoff {
+		if req.TargetDataReadiness != core.DataReadinessHandoffClosed {
+			return blocked("same-storage handoff requires handoff-closed readiness")
+		}
+		if !evidenceBool(req.HandoffEvidence, "verifiedClose", "verified-close", "resourceReleaseVerified", "closeVerified") {
+			return blocked("same-storage handoff lacks verified resource-release evidence")
+		}
+		return nil
+	}
+	if req.TargetDataReadiness != core.DataReadinessCopyVerified && req.TargetDataReadiness != core.DataReadinessRestoreVerified {
+		return blocked("copy movement requires copy-verified or restore-verified readiness")
+	}
+	if movement.FinalArtifactId == nil || req.FinalArtifactId == nil || *movement.FinalArtifactId != *req.FinalArtifactId {
+		return blocked("complete post-freeze final artifact identity is absent or inconsistent")
+	}
+	artifact, err := loadConnRecord[core.ArtifactRecord](ctx, conn, "artifact_records", string(*req.FinalArtifactId))
+	if errors.Is(err, sql.ErrNoRows) {
+		return blocked("final movement artifact is not cataloged")
+	}
+	if err != nil {
+		return err
+	}
+	if artifact.Purpose == core.ArtifactPurposeMovementPrefetch {
+		return blocked("prefetch artifacts are non-authoritative and can never activate a target")
+	}
+	if artifact.Purpose != core.ArtifactPurposeMovementFinal {
+		return blocked("commit artifact is not a movement-final artifact")
+	}
+	if artifact.State != core.ArtifactStateAvailable && artifact.State != core.ArtifactStatePublished {
+		return blocked("final movement artifact is not validated/available")
+	}
+	if artifact.DatabaseId == nil || *artifact.DatabaseId != movement.DatabaseId {
+		return blocked("final artifact database lineage does not match movement")
+	}
+	if req.FinalManifestSha256 != nil && artifact.ManifestSha256 != "" && artifact.ManifestSha256 != *req.FinalManifestSha256 {
+		return blocked("final artifact manifest digest does not match catalog evidence")
+	}
+	return nil
+}
+
 func max64(a, b int64) int64 {
 	if a > b {
 		return a
@@ -261,75 +371,336 @@ func max64(a, b int64) int64 {
 	return b
 }
 
-// CommitShardBatch atomically commits batch state and assignment generation for
-// the embedded single-process reference store.
+// CommitShardBatch atomically commits batch state, every virtual shard in the
+// batch range, and every direct-provision activation barrier governed by that
+// batch. For sqlite-query shardCount=G, all G assignments advance in the same
+// transaction; the first assignment is returned as representative evidence.
 func (s *EmbeddedStore) CommitShardBatch(ctx context.Context, req core.ShardBatchCommitRequest) (*core.ShardBatchCommitResult, error) {
 	var result *core.ShardBatchCommitResult
 	err := s.writeTx(ctx, func(conn *sql.Conn) error {
-		batch, err := loadConnRecord[core.ShardMovementBatch](ctx, conn, "shard_movement_batches", string(req.BatchId))
+		committed, err := s.commitShardBatchTx(ctx, conn, req)
 		if err != nil {
 			return err
 		}
-		key := assignmentKey("", 0)
-		_ = key
-		// Embedded static mode has no redistribution; the batch itself carries the
-		// shard range. Locate the first matching assignment by scanning because its
-		// namespace is not present in the commit request contract.
-		rows, err := conn.QueryContext(ctx, "SELECT record_json FROM shard_assignments")
-		if err != nil {
-			return err
-		}
-		var assignments []core.ShardAssignment
-		for rows.Next() {
-			var data string
-			if err := rows.Scan(&data); err != nil {
-				rows.Close()
-				return err
-			}
-			var item core.ShardAssignment
-			if err := json.Unmarshal([]byte(data), &item); err != nil {
-				rows.Close()
-				return err
-			}
-			if item.ShardId == batch.FirstShardId {
-				assignments = append(assignments, item)
-			}
-		}
-		rows.Close()
-		if len(assignments) != 1 {
-			return core.NewError(core.ErrorCodeRegistryConflict, "sqlite.registry.commitShardBatch", "shard assignment is absent or ambiguous", false)
-		}
-		assignment := assignments[0]
-		if batch.State == core.ShardMovementBatchCommitted {
-			result = &core.ShardBatchCommitResult{Batch: *batch, Assignment: assignment, AlreadyCommitted: true}
-			return nil
-		}
-		if batch.RecordVersion != req.ExpectedBatchRecordVersion || assignment.Generation != req.ExpectedAssignmentGeneration {
-			return casConflict("sqlite.registry.commitShardBatch", batch.RecordVersion)
-		}
-		batch.State = core.ShardMovementBatchCommitted
-		batch.UpdatedAt = nowMS()
-		batch.RecordVersion++
-		assignment.OwnerInstanceId = batch.TargetInstanceId
-		assignment.Generation++
-		assignment.State = core.ShardAssignmentActive
-		assignment.TargetInstanceId = nil
-		assignment.ActiveBatchId = nil
-		assignment.UpdatedAt = nowMS()
-		assignment.RecordVersion++
-		if err := putConnRecord(ctx, conn, "shard_movement_batches", string(batch.BatchId), batch); err != nil {
-			return err
-		}
-		if err := putConnRecord(ctx, conn, "shard_assignments", assignmentKey(assignment.NamespaceId, uint32(assignment.ShardId)), &assignment); err != nil {
-			return err
-		}
-		result = &core.ShardBatchCommitResult{Batch: *batch, Assignment: assignment}
+		result = committed
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	return result, nil
+}
+
+func (s *EmbeddedStore) commitShardBatchTx(ctx context.Context, conn *sql.Conn, req core.ShardBatchCommitRequest) (*core.ShardBatchCommitResult, error) {
+	op := "sqlite.registry.commitShardBatch"
+	batch, err := loadConnRecord[core.ShardMovementBatch](ctx, conn, "shard_movement_batches", string(req.BatchId))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, typedNotFound(core.ErrorCodeRegistryConflict, op, "shard movement batch not found")
+	}
+	if err != nil {
+		return nil, err
+	}
+	namespaceID, assignments, err := loadBatchAssignments(ctx, conn, batch)
+	if err != nil {
+		return nil, err
+	}
+	if batch.State == core.ShardMovementBatchCommitted {
+		return &core.ShardBatchCommitResult{Batch: *batch, Assignment: assignments[0], AlreadyCommitted: true}, nil
+	}
+	if batch.RecordVersion != req.ExpectedBatchRecordVersion {
+		return nil, casConflict(op, batch.RecordVersion)
+	}
+	if batch.State != core.ShardMovementBatchCompleting {
+		return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "shard batch is not in completing state", false).WithRecordVersion(batch.RecordVersion)
+	}
+	if batch.AssignmentGeneration != req.ExpectedAssignmentGeneration {
+		return nil, casConflict(op, batch.AssignmentGeneration)
+	}
+	for _, item := range batch.Items {
+		if item.DirectProvisioned {
+			if item.State != "direct-provisioned" && item.State != "completed" {
+				return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "direct-provisioned batch item is not complete", false).WithRecordVersion(batch.RecordVersion)
+			}
+			continue
+		}
+		if item.MovementId == nil {
+			return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "copy batch item has no movement identity", false).WithRecordVersion(batch.RecordVersion)
+		}
+		movement, err := loadConnRecord[core.MovementRecord](ctx, conn, "movements", string(*item.MovementId))
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "batch item movement is missing", false).WithRecordVersion(batch.RecordVersion)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if movement.State != core.MovementCompleted || movement.BatchId == nil || *movement.BatchId != batch.BatchId || item.State != "completed" {
+			return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "batch item movement is not complete", false).WithRecordVersion(batch.RecordVersion)
+		}
+	}
+	for _, assignment := range assignments {
+		if assignment.Generation != req.ExpectedAssignmentGeneration || assignment.Generation != batch.AssignmentGeneration {
+			return nil, casConflict(op, assignment.Generation)
+		}
+		if assignment.ActiveBatchId == nil || *assignment.ActiveBatchId != batch.BatchId || assignment.TargetInstanceId == nil || *assignment.TargetInstanceId != batch.TargetInstanceId {
+			return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "shard assignment barrier evidence does not match batch", false).WithRecordVersion(assignment.RecordVersion)
+		}
+	}
+	now := nowMS()
+	batch.State = core.ShardMovementBatchCommitted
+	batch.UpdatedAt = now
+	batch.RecordVersion++
+	if err := putConnRecord(ctx, conn, "shard_movement_batches", string(batch.BatchId), batch); err != nil {
+		return nil, err
+	}
+	updated := make([]core.ShardAssignment, 0, len(assignments))
+	for _, assignment := range assignments {
+		assignment.OwnerInstanceId = batch.TargetInstanceId
+		assignment.Generation++
+		assignment.State = core.ShardAssignmentActive
+		assignment.TargetInstanceId = nil
+		assignment.ActiveBatchId = nil
+		assignment.UpdatedAt = now
+		assignment.RecordVersion++
+		if err := putConnRecord(ctx, conn, "shard_assignments", assignmentKey(namespaceID, uint32(assignment.ShardId)), &assignment); err != nil {
+			return nil, err
+		}
+		updated = append(updated, assignment)
+	}
+	if err := clearBatchPlacementBarriers(ctx, conn, batch.BatchId); err != nil {
+		return nil, err
+	}
+	return &core.ShardBatchCommitResult{Batch: *batch, Assignment: updated[0]}, nil
+}
+
+func loadBatchAssignments(ctx context.Context, conn *sql.Conn, batch *core.ShardMovementBatch) (string, []core.ShardAssignment, error) {
+	plan, err := loadConnRecord[core.RedistributionPlan](ctx, conn, "redistribution_plans", string(batch.PlanId))
+	if err != nil {
+		return "", nil, err
+	}
+	if err := batch.Validate(); err != nil {
+		return "", nil, err
+	}
+	assignments := make([]core.ShardAssignment, 0, batch.ShardCount)
+	for offset := 0; offset < batch.ShardCount; offset++ {
+		shardID := uint32(batch.FirstShardId + offset)
+		assignment, err := loadConnRecord[core.ShardAssignment](ctx, conn, "shard_assignments", assignmentKey(plan.NamespaceId, shardID))
+		if err != nil {
+			return "", nil, core.NewError(core.ErrorCodeRegistryConflict, "sqlite.registry.batchAssignments", "shard assignment is absent for batch range", false).WithCause(err)
+		}
+		assignments = append(assignments, *assignment)
+	}
+	return plan.NamespaceId, assignments, nil
+}
+
+func scanConnRecords[T any](ctx context.Context, conn *sql.Conn, table string) ([]T, error) {
+	rows, err := conn.QueryContext(ctx, "SELECT record_json FROM "+table+" ORDER BY record_key")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]T, 0)
+	if err := scanRecord(rows, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func clearBatchPlacementBarriers(ctx context.Context, conn *sql.Conn, batchID core.BatchId) error {
+	placements, err := scanConnRecords[core.PlacementRecord](ctx, conn, "placements")
+	if err != nil {
+		return err
+	}
+	for _, placement := range placements {
+		if placement.ActivationBarrierBatchId == nil || *placement.ActivationBarrierBatchId != batchID {
+			continue
+		}
+		placement.ActivationBarrierBatchId = nil
+		placement.UpdatedAt = nowMS()
+		placement.RecordVersion++
+		if err := putConnRecord(ctx, conn, "placements", string(placement.DatabaseId), &placement); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// AbortMovement atomically proves that commit did not occur and only then
+// unfreezes the source under the same owner epoch. If ownerEpoch advanced or
+// authority moved, the no-commit proof failed and abort is rejected.
+func (s *EmbeddedStore) AbortMovement(ctx context.Context, req core.MovementAbortRequest) (*core.MovementAbortResult, error) {
+	var result *core.MovementAbortResult
+	err := s.writeTx(ctx, func(conn *sql.Conn) error {
+		aborted, err := abortMovementTx(ctx, conn, req)
+		if err != nil {
+			return err
+		}
+		result = aborted
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func abortMovementTx(ctx context.Context, conn *sql.Conn, req core.MovementAbortRequest) (*core.MovementAbortResult, error) {
+	op := "sqlite.registry.abortMovement"
+	movement, err := loadConnRecord[core.MovementRecord](ctx, conn, "movements", string(req.MovementId))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, typedNotFound(core.ErrorCodeMovementBlocked, op, "movement record not found")
+	}
+	if err != nil {
+		return nil, err
+	}
+	placement, err := loadConnRecord[core.PlacementRecord](ctx, conn, "placements", string(movement.DatabaseId))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, typedNotFound(core.ErrorCodeOwnerNotFound, op, "placement record not found")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if movement.State == core.MovementAborted && placement.OwnerInstanceId == movement.SourceInstanceId && placement.OwnerEpoch == movement.SourceOwnerEpoch {
+		return &core.MovementAbortResult{Movement: *movement, Placement: *placement, AlreadyAborted: true}, nil
+	}
+	if movement.RecordVersion != req.ExpectedMovementRecordVersion || placement.RecordVersion != req.ExpectedPlacementRecordVersion {
+		return nil, casConflict(op, max64(movement.RecordVersion, placement.RecordVersion))
+	}
+	if movement.State == core.MovementCompleted || placement.OwnerInstanceId != movement.SourceInstanceId || placement.OwnerEpoch != movement.SourceOwnerEpoch {
+		return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "no-commit proof failed; source must never be unfrozen after ownership commit", false).WithOwnerEpoch(placement.OwnerEpoch)
+	}
+	switch movement.State {
+	case core.MovementPlanned, core.MovementInitiated, core.MovementPrefetching, core.MovementQuiescing, core.MovementFinalCopying, core.MovementHandoffClosing, core.MovementVerifying, core.MovementSwitching, core.MovementAborting, core.MovementBlocked, core.MovementFailed:
+	default:
+		return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "movement state does not admit abort", false)
+	}
+	if req.WriteFenceId != nil && movement.WriteFenceId != nil && *req.WriteFenceId != *movement.WriteFenceId {
+		return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "write fence evidence does not match abort lineage", false)
+	}
+	if req.SchemaFreezeId != nil && movement.SchemaFreezeId != nil && *req.SchemaFreezeId != *movement.SchemaFreezeId {
+		return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "schema freeze evidence does not match abort lineage", false)
+	}
+	now := nowMS()
+	movement.State = core.MovementAborted
+	movement.UpdatedAt = now
+	movement.RecordVersion++
+	if movement.Evidence == nil {
+		movement.Evidence = core.JSONObject{}
+	}
+	movement.Evidence["abortReason"] = req.Reason
+	// The source resumes under the same owner epoch only because the atomic
+	// registry state above proves commit did not occur. Fences are released as
+	// compensating evidence rather than by forging a new ownership generation.
+	placement.State = core.PlacementActive
+	placement.TargetInstanceId = nil
+	placement.ActiveMovementId = nil
+	placement.WriteFenceId = nil
+	placement.WriteFenceSequence = nil
+	placement.SchemaFreezeId = nil
+	placement.UpdatedAt = now
+	placement.RecordVersion++
+	if err := putConnRecord(ctx, conn, "movements", string(movement.MovementId), movement); err != nil {
+		return nil, err
+	}
+	if err := putConnRecord(ctx, conn, "placements", string(placement.DatabaseId), placement); err != nil {
+		return nil, err
+	}
+	return &core.MovementAbortResult{Movement: *movement, Placement: *placement}, nil
+}
+
+// AbortShardBatch atomically aborts an uncommitted redistribution batch and
+// closes the direct-provisioning race: assignments return to the source under a
+// new generation while unactivated barrier-carrying placements are quarantined
+// in the control plane and can never become serving evidence.
+func (s *EmbeddedStore) AbortShardBatch(ctx context.Context, req core.ShardBatchAbortRequest) (*core.ShardBatchAbortResult, error) {
+	var result *core.ShardBatchAbortResult
+	err := s.writeTx(ctx, func(conn *sql.Conn) error {
+		aborted, err := abortShardBatchTx(ctx, conn, req)
+		if err != nil {
+			return err
+		}
+		result = aborted
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func abortShardBatchTx(ctx context.Context, conn *sql.Conn, req core.ShardBatchAbortRequest) (*core.ShardBatchAbortResult, error) {
+	op := "sqlite.registry.abortShardBatch"
+	batch, err := loadConnRecord[core.ShardMovementBatch](ctx, conn, "shard_movement_batches", string(req.BatchId))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, typedNotFound(core.ErrorCodeRegistryConflict, op, "shard movement batch not found")
+	}
+	if err != nil {
+		return nil, err
+	}
+	namespaceID, assignments, err := loadBatchAssignments(ctx, conn, batch)
+	if err != nil {
+		return nil, err
+	}
+	if batch.State == core.ShardMovementBatchAborted {
+		return &core.ShardBatchAbortResult{Batch: *batch, Assignment: assignments[0], AlreadyAborted: true}, nil
+	}
+	if batch.State == core.ShardMovementBatchCommitted {
+		return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "committed shard batch cannot be aborted", false).WithRecordVersion(batch.RecordVersion)
+	}
+	if batch.RecordVersion != req.ExpectedBatchRecordVersion {
+		return nil, casConflict(op, batch.RecordVersion)
+	}
+	if batch.AssignmentGeneration != req.ExpectedAssignmentGeneration {
+		return nil, casConflict(op, batch.AssignmentGeneration)
+	}
+	now := nowMS()
+	batch.State = core.ShardMovementBatchAborted
+	batch.UpdatedAt = now
+	batch.RecordVersion++
+	for i := range batch.Items {
+		if batch.Items[i].State != "completed" {
+			batch.Items[i].State = "aborted"
+		}
+	}
+	if err := putConnRecord(ctx, conn, "shard_movement_batches", string(batch.BatchId), batch); err != nil {
+		return nil, err
+	}
+	var first *core.ShardAssignment
+	for _, assignment := range assignments {
+		if assignment.Generation != req.ExpectedAssignmentGeneration {
+			return nil, casConflict(op, assignment.Generation)
+		}
+		assignment.OwnerInstanceId = batch.SourceInstanceId
+		assignment.Generation++
+		assignment.State = core.ShardAssignmentActive
+		assignment.TargetInstanceId = nil
+		assignment.ActiveBatchId = nil
+		assignment.UpdatedAt = now
+		assignment.RecordVersion++
+		if err := putConnRecord(ctx, conn, "shard_assignments", assignmentKey(namespaceID, uint32(assignment.ShardId)), &assignment); err != nil {
+			return nil, err
+		}
+		if first == nil {
+			copy := assignment
+			first = &copy
+		}
+	}
+	placements, err := scanConnRecords[core.PlacementRecord](ctx, conn, "placements")
+	if err != nil {
+		return nil, err
+	}
+	for _, placement := range placements {
+		if placement.ActivationBarrierBatchId == nil || *placement.ActivationBarrierBatchId != batch.BatchId {
+			continue
+		}
+		placement.State = core.PlacementQuarantined
+		placement.DataReadiness = core.DataReadinessUnknown
+		placement.UpdatedAt = now
+		placement.RecordVersion++
+		if err := putConnRecord(ctx, conn, "placements", string(placement.DatabaseId), &placement); err != nil {
+			return nil, err
+		}
+	}
+	return &core.ShardBatchAbortResult{Batch: *batch, Assignment: *first}, nil
 }
 
 var _ core.TenantDirectory = (*EmbeddedStore)(nil)
@@ -343,4 +714,207 @@ func registryInvariant(err error) error {
 		return errRegistryImpossible
 	}
 	return fmt.Errorf("embedded registry invariant: %w", err)
+}
+
+// StartMovement atomically starts one movement and binds placement authority to
+// it. The placement remains serving until FenceMovement; no write/schema fence
+// is invented before the durable quiescing transition.
+func (s *EmbeddedStore) StartMovement(ctx context.Context, movement core.MovementRecord) (*core.MovementRecord, error) {
+	var result *core.MovementRecord
+	err := s.writeTx(ctx, func(conn *sql.Conn) error {
+		if err := movement.Validate(); err != nil {
+			return err
+		}
+		if movement.State != core.MovementInitiated && movement.State != core.MovementPlanned {
+			return core.NewError(core.ErrorCodeMovementBlocked, "sqlite.registry.createMovement", "movement must start planned/initiated", false)
+		}
+		if movement.WriteFenceId != nil || movement.SchemaFreezeId != nil {
+			return core.NewError(core.ErrorCodeMovementBlocked, "sqlite.registry.createMovement", "movement cannot carry fences before durable quiescing", false)
+		}
+		placement, err := loadConnRecord[core.PlacementRecord](ctx, conn, "placements", string(movement.DatabaseId))
+		if errors.Is(err, sql.ErrNoRows) {
+			return typedNotFound(core.ErrorCodeOwnerNotFound, "sqlite.registry.createMovement", "placement record not found")
+		}
+		if err != nil {
+			return err
+		}
+		if placement.OwnerInstanceId != movement.SourceInstanceId || placement.OwnerEpoch != movement.SourceOwnerEpoch {
+			return core.NewError(core.ErrorCodeOwnerMoved, "sqlite.registry.createMovement", "movement source does not match current placement authority", false).WithOwnerEpoch(placement.OwnerEpoch).WithRecordVersion(placement.RecordVersion)
+		}
+		if placement.ActiveMovementId != nil || placement.WriteFenceId != nil || placement.ActivationBarrierBatchId != nil || placement.DataReadiness == core.DataReadinessUnknown {
+			return core.NewError(core.ErrorCodeMovementBlocked, "sqlite.registry.createMovement", "placement does not admit movement initiation", false).WithOwnerEpoch(placement.OwnerEpoch).WithRecordVersion(placement.RecordVersion)
+		}
+		if placement.State != core.PlacementActive && placement.State != core.PlacementMovingOut {
+			return core.NewError(core.ErrorCodeMovementBlocked, "sqlite.registry.createMovement", "placement state does not admit movement initiation", false).WithOwnerEpoch(placement.OwnerEpoch).WithRecordVersion(placement.RecordVersion)
+		}
+		now := nowMS()
+		movement.CreatedAt = now
+		movement.UpdatedAt = now
+		movement.RecordVersion = 1
+		target := movement.TargetInstanceId
+		placement.TargetInstanceId = &target
+		placement.ActiveMovementId = &movement.MovementId
+		placement.State = core.PlacementMovingOut
+		placement.UpdatedAt = now
+		placement.RecordVersion++
+		if err := putConnRecord(ctx, conn, "movements", string(movement.MovementId), &movement); err != nil {
+			return err
+		}
+		if err := putConnRecord(ctx, conn, "placements", string(placement.DatabaseId), placement); err != nil {
+			return err
+		}
+		result = &movement
+		return nil
+	})
+	return result, err
+}
+
+// FenceMovement atomically performs the quiescing barrier: placement write and
+// schema fences, movement fence lineage, and state quiescing are durable or none
+// are. Fence sequence is monotonically derived from placement evidence to avoid
+// a separate mutable sequence table.
+func (s *EmbeddedStore) FenceMovement(ctx context.Context, movementID core.MovementId, expectedMovementVersion int64, writeFenceID, schemaFreezeID core.FenceId) (*core.MovementRecord, *core.PlacementRecord, error) {
+	var movementOut *core.MovementRecord
+	var placementOut *core.PlacementRecord
+	err := s.writeTx(ctx, func(conn *sql.Conn) error {
+		movement, err := loadConnRecord[core.MovementRecord](ctx, conn, "movements", string(movementID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return typedNotFound(core.ErrorCodeMovementBlocked, "sqlite.registry.fenceMovement", "movement record not found")
+		}
+		if err != nil {
+			return err
+		}
+		placement, err := loadConnRecord[core.PlacementRecord](ctx, conn, "placements", string(movement.DatabaseId))
+		if err != nil {
+			return err
+		}
+		if movement.RecordVersion != expectedMovementVersion {
+			return casConflict("sqlite.registry.fenceMovement", movement.RecordVersion)
+		}
+		if movement.State != core.MovementInitiated && movement.State != core.MovementPrefetching && movement.State != core.MovementPlanned {
+			return core.NewError(core.ErrorCodeMovementBlocked, "sqlite.registry.fenceMovement", "movement state does not admit initial fencing", false)
+		}
+		if placement.ActiveMovementId == nil || *placement.ActiveMovementId != movement.MovementId || placement.WriteFenceId != nil {
+			return core.NewError(core.ErrorCodeMovementBlocked, "sqlite.registry.fenceMovement", "placement movement lineage does not admit fencing", false)
+		}
+		seq := int64(1)
+		if placement.WriteFenceSequence != nil {
+			seq = *placement.WriteFenceSequence + 1
+		}
+		now := nowMS()
+		movement.State = core.MovementQuiescing
+		movement.WriteFenceId = &writeFenceID
+		movement.SchemaFreezeId = &schemaFreezeID
+		movement.UpdatedAt = now
+		movement.RecordVersion++
+		placement.State = core.PlacementQuiesced
+		placement.WriteFenceId = &writeFenceID
+		placement.WriteFenceSequence = &seq
+		placement.SchemaFreezeId = &schemaFreezeID
+		placement.UpdatedAt = now
+		placement.RecordVersion++
+		if err := putConnRecord(ctx, conn, "movements", string(movement.MovementId), movement); err != nil {
+			return err
+		}
+		if err := putConnRecord(ctx, conn, "placements", string(placement.DatabaseId), placement); err != nil {
+			return err
+		}
+		movementOut, placementOut = movement, placement
+		return nil
+	})
+	return movementOut, placementOut, err
+}
+
+// TransitionMovement applies one validated forward state transition with CAS and
+// optional evidence fields. It deliberately cannot clear fences or commit; those
+// have dedicated atomic authority transitions.
+func (s *EmbeddedStore) TransitionMovement(ctx context.Context, movementID core.MovementId, expectedVersion int64, from, to core.MovementState, mutate func(*core.MovementRecord) error) (*core.MovementRecord, error) {
+	var result *core.MovementRecord
+	err := s.writeTx(ctx, func(conn *sql.Conn) error {
+		movement, err := loadConnRecord[core.MovementRecord](ctx, conn, "movements", string(movementID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return typedNotFound(core.ErrorCodeMovementBlocked, "sqlite.registry.transitionMovement", "movement record not found")
+		}
+		if err != nil {
+			return err
+		}
+		if movement.RecordVersion != expectedVersion {
+			return casConflict("sqlite.registry.transitionMovement", movement.RecordVersion)
+		}
+		if movement.State != from {
+			return core.NewError(core.ErrorCodeMovementBlocked, "sqlite.registry.transitionMovement", "movement is not in expected source state", false).WithRecordVersion(movement.RecordVersion)
+		}
+		copy := *movement
+		copy.State = to
+		copy.UpdatedAt = nowMS()
+		copy.RecordVersion++
+		if mutate != nil {
+			if err := mutate(&copy); err != nil {
+				return err
+			}
+			copy.State = to
+			copy.UpdatedAt = movement.UpdatedAt
+			copy.RecordVersion = movement.RecordVersion + 1
+		}
+		if err := copy.Validate(); err != nil {
+			return err
+		}
+		if err := putConnRecord(ctx, conn, "movements", string(movement.MovementId), &copy); err != nil {
+			return err
+		}
+		result = &copy
+		return nil
+	})
+	return result, err
+}
+
+// StartShardBatch atomically attaches one planned batch to every assignment in
+// its complete sqlite-query group. This is the redistribution activation
+// barrier for shard ownership; assignments never change one shard at a time.
+func (s *EmbeddedStore) StartShardBatch(ctx context.Context, batchID core.BatchId, expectedBatchRecordVersion int64) (*core.ShardMovementBatch, error) {
+	var result *core.ShardMovementBatch
+	err := s.writeTx(ctx, func(conn *sql.Conn) error {
+		batch, err := loadConnRecord[core.ShardMovementBatch](ctx, conn, "shard_movement_batches", string(batchID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return typedNotFound(core.ErrorCodeRegistryConflict, "sqlite.registry.startShardBatch", "shard movement batch not found")
+		}
+		if err != nil {
+			return err
+		}
+		if batch.RecordVersion != expectedBatchRecordVersion {
+			return casConflict("sqlite.registry.startShardBatch", batch.RecordVersion)
+		}
+		if batch.State != core.ShardMovementBatchPlanned {
+			return core.NewError(core.ErrorCodeMovementBlocked, "sqlite.registry.startShardBatch", "batch is not planned", false).WithRecordVersion(batch.RecordVersion)
+		}
+		namespaceID, assignments, err := loadBatchAssignments(ctx, conn, batch)
+		if err != nil {
+			return err
+		}
+		now := nowMS()
+		for _, assignment := range assignments {
+			if assignment.OwnerInstanceId != batch.SourceInstanceId || assignment.Generation != batch.AssignmentGeneration || assignment.ActiveBatchId != nil {
+				return core.NewError(core.ErrorCodeMovementBlocked, "sqlite.registry.startShardBatch", "assignment group does not match batch source/generation", false).WithRecordVersion(assignment.RecordVersion)
+			}
+		}
+		for _, assignment := range assignments {
+			assignment.State = core.ShardAssignmentRedistributing
+			assignment.TargetInstanceId = &batch.TargetInstanceId
+			assignment.ActiveBatchId = &batch.BatchId
+			assignment.UpdatedAt = now
+			assignment.RecordVersion++
+			if err := putConnRecord(ctx, conn, "shard_assignments", assignmentKey(namespaceID, uint32(assignment.ShardId)), &assignment); err != nil {
+				return err
+			}
+		}
+		batch.State = core.ShardMovementBatchExecuting
+		batch.UpdatedAt = now
+		batch.RecordVersion++
+		if err := putConnRecord(ctx, conn, "shard_movement_batches", string(batch.BatchId), batch); err != nil {
+			return err
+		}
+		result = batch
+		return nil
+	})
+	return result, err
 }
