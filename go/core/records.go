@@ -870,6 +870,7 @@ type PlacementRecord struct {
 	PhysicalShardIndex       *int               `json:"physicalShardIndex,omitempty"`
 	OwnerInstanceId          InstanceId         `json:"ownerInstanceId"`
 	OwnerEpoch               int64              `json:"ownerEpoch"`
+	PlacementGeneration      *int64             `json:"placementGeneration,omitempty"`
 	State                    PlacementState     `json:"state"`
 	DataReadiness            DataReadiness      `json:"dataReadiness"`
 	TargetInstanceId         *InstanceId        `json:"targetInstanceId,omitempty"`

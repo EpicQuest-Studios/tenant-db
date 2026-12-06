@@ -250,6 +250,9 @@ func (s *Registry) CommitMovement(ctx context.Context, req core.MovementCommitRe
 			return err
 		}
 		if movement.State == core.MovementCompleted {
+			if err := validateCompletedMovementRetry("postgres.registry.commitMovement", req, movement, placement); err != nil {
+				return err
+			}
 			if placement.OwnerInstanceId == movement.TargetInstanceId && placement.OwnerEpoch > movement.SourceOwnerEpoch {
 				result = &core.MovementCommitResult{Movement: *movement, Placement: *placement, AlreadyCommitted: true}
 				return nil
@@ -275,6 +278,7 @@ func (s *Registry) CommitMovement(ctx context.Context, req core.MovementCommitRe
 		placement.DataReadiness = req.TargetDataReadiness
 		placement.OwnerInstanceId = movement.TargetInstanceId
 		placement.OwnerEpoch++
+		advancePlacementGenerationOnCommit(placement)
 		placement.TargetInstanceId = nil
 		placement.ActiveMovementId = nil
 		placement.WriteFenceId = nil
@@ -295,6 +299,41 @@ func (s *Registry) CommitMovement(ctx context.Context, req core.MovementCommitRe
 		return nil, err
 	}
 	return result, nil
+}
+
+func validateCompletedMovementRetry(op string, req core.MovementCommitRequest, movement *core.MovementRecord, placement *core.PlacementRecord) error {
+	conflict := func(message string) error {
+		return core.NewError(core.ErrorCodeRegistryConflict, op, message, false).WithRecordVersion(movement.RecordVersion)
+	}
+	if req.FinalArtifactId != nil && (movement.FinalArtifactId == nil || *req.FinalArtifactId != *movement.FinalArtifactId) {
+		return conflict("completed movement retry final artifact does not match terminal commit evidence")
+	}
+	if req.SchemaFreezeId != nil && (movement.SchemaFreezeId == nil || *req.SchemaFreezeId != *movement.SchemaFreezeId) {
+		return conflict("completed movement retry schema freeze does not match terminal commit evidence")
+	}
+	if req.WriteFenceId != nil && (movement.WriteFenceId == nil || *req.WriteFenceId != *movement.WriteFenceId) {
+		return conflict("completed movement retry write fence does not match terminal commit evidence")
+	}
+	if req.TargetState != placement.State || req.TargetDataReadiness != placement.DataReadiness {
+		return conflict("completed movement retry target state/readiness does not match terminal placement evidence")
+	}
+	if req.FinalManifestSha256 != nil && movement.Evidence != nil {
+		if digest, ok := movement.Evidence["finalArtifactSha256"].(string); ok && digest != *req.FinalManifestSha256 {
+			return conflict("completed movement retry manifest digest does not match terminal evidence")
+		}
+	}
+	return nil
+}
+
+func advancePlacementGenerationOnCommit(placement *core.PlacementRecord) {
+	// Commit advances ownerEpoch first. A placement without an independent
+	// generation inherits that already-advanced epoch; an explicit generation
+	// advances monotonically in its own sequence.
+	next := placement.OwnerEpoch
+	if placement.PlacementGeneration != nil {
+		next = *placement.PlacementGeneration + 1
+	}
+	placement.PlacementGeneration = &next
 }
 
 func evidenceBool(obj core.JSONObject, names ...string) bool {

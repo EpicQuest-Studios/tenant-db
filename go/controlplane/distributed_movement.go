@@ -323,7 +323,7 @@ func (c *DistributedMovementController) Execute(ctx context.Context, req Distrib
 	if restore {
 		readiness = core.DataReadinessRestoreVerified
 	}
-	handoff := core.JSONObject{"distributed": true, "artifactDigest": artifact.StoredSha256, "artifactCoverage": string(artifact.Coverage)}
+	handoff := core.JSONObject{"distributed": true, "artifactDigest": artifact.StoredSha256, "artifactCoverage": string(artifact.Coverage), "finalArtifactSha256": artifact.ManifestSha256}
 	if restore {
 		handoff["rpoMilliseconds"] = req.RPO.Milliseconds()
 		handoff["attestationKind"] = string(req.Attestation.Kind)

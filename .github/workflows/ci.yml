@@ -235,6 +235,34 @@ jobs:
       - name: Diff normalized reports
         run: node .github/scripts/compare-phase4-reports.mjs /tmp/ts-phase4-report.json /tmp/go-phase4-report.json
 
+  phase5-cross-language-tck:
+    name: Cross-language phase5 TCK report diff
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.15.0'
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache-dependency-path: go/go.sum
+      - name: Install and build TypeScript
+        working-directory: typescript
+        run: |
+          npm ci
+          npm run build
+      - name: Emit TypeScript phase5 report
+        run: |
+          node --input-type=module -e "import { writeFile } from 'node:fs/promises'; import { runPhase5VectorDirectory, phase5MachineReadableReportJson } from './typescript/dist/testing/index.js'; const report = await runPhase5VectorDirectory('spec/conformance/vectors/phase5'); await writeFile('/tmp/ts-phase5-report.json', phase5MachineReadableReportJson(report)); if (report.failed !== 0 || report.skipped !== 0) process.exit(1);"
+      - name: Emit Go phase5 report
+        working-directory: go
+        run: go run ./tck/cmd/phase5report -out /tmp/go-phase5-report.json ../spec/conformance/vectors/phase5
+      - name: Diff normalized reports
+        run: node .github/scripts/compare-phase5-reports.mjs /tmp/ts-phase5-report.json /tmp/go-phase5-report.json
+
   postgres-cross-language-tck:
     name: Cross-language postgres-3 TCK report diff
     runs-on: ubuntu-latest
