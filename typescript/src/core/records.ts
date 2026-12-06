@@ -375,9 +375,12 @@ export interface ArtifactRecord {
   readonly tenantKey?: TenantKey;
   readonly databaseId?: DatabaseId;
   readonly purpose: ArtifactPurpose;
+  readonly coverage?: ArtifactCoverage;
   readonly state: ArtifactRecordState;
   readonly locator: ArtifactLocator;
   readonly manifestSha256: string;
+  readonly storedByteLength?: bigint;
+  readonly storedSha256?: string;
   readonly retentionClass: string;
   readonly retainUntil?: UtcTimestamp;
   readonly legalHoldId?: string;
@@ -1441,9 +1444,12 @@ export const artifactRecordCodec = createRecordCodec<ArtifactRecord>(
     tenantKey: tenantKeyField,
     databaseId: databaseIdField,
     purpose: enumSpec(ARTIFACT_PURPOSES),
+    coverage: enumSpec(ARTIFACT_COVERAGES),
     state: enumSpec(ARTIFACT_RECORD_STATES),
     locator: objectField,
     manifestSha256: schemaFingerprintField,
+    storedByteLength: bigintField,
+    storedSha256: schemaFingerprintField,
     retentionClass: stringField,
     retainUntil: timestampField,
     legalHoldId: stringField,

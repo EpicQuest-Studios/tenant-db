@@ -24,6 +24,33 @@ export interface LitestreamSupervisor {
   purgeObjects(replicaLocator: JsonObject, purgeScope: string): Promise<JsonObject>;
 }
 
+export interface LitestreamReplicationAdapterOptions {
+  /**
+   * Explicit machine-checkable evidence that this exact Litestream integration
+   * passed the replication conformance vector set. Without it the adapter is
+   * uncertified out-of-band DR only and every correctness-dependent operation
+   * fails closed, matching the Go reference adapter.
+   */
+  readonly certifiedConformanceEvidence?: JsonObject;
+}
+
+/** Accepts the repository's conformance evidence shape ({ passed, vectorSet }) or an explicitly certified equivalent. */
+export function isCertifiedLitestreamConformanceEvidence(value: unknown): boolean {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const evidence = value as { readonly certified?: unknown; readonly passed?: unknown; readonly vectorSet?: unknown };
+  return typeof evidence.vectorSet === "string" && evidence.vectorSet.length > 0 && (evidence.certified === true || evidence.passed === true);
+}
+
+function uncertified(operation: string): TenantDbError {
+  return new TenantDbError("REPLICATION_UNAVAILABLE", {
+    op: `${opname}.${operation}`,
+    backend: "replication",
+    retryable: false,
+    message: "litestream is uncertified out-of-band DR only and cannot be a movement correctness dependency",
+    details: { certificationStatus: "uncertified-out-of-band-dr-only", operation },
+  });
+}
+
 interface EnrollmentState {
   readonly databaseId: DatabaseId;
   readonly localPath: SafePath;
@@ -31,6 +58,7 @@ interface EnrollmentState {
   readonly locator: JsonObject;
   readonly generation: string;
   readonly ownerEpoch: string;
+  readonly certified: boolean;
   paused: boolean;
   detached: boolean;
   finalPosition?: JsonObject;
@@ -42,12 +70,14 @@ interface EnrollmentState {
  * or safe automatic failover. This adapter is therefore only a defensive
  * out-of-band disaster-recovery guardrail unless a deployment supplies the full
  * replication conformance evidence required by the control plane. Enrollment,
- * barriers, pause/detach, and final-backup assertions fail closed whenever the
- * supervisor cannot provide ownership-commit, fence, or quiescence evidence.
+ * positions, barriers, pause/resume/detach, purge, checkpoint, and final-backup
+ * assertions fail closed without that explicit certified evidence bundle. When
+ * certification is supplied, the adapter still requires ownership-commit,
+ * fence, or quiescence evidence rather than fabricating correctness proof.
  */
 export class LitestreamReplicationAdapter implements ReplicationAdapter {
   private readonly states = new Map<string, EnrollmentState>();
-  constructor(private readonly supervisor: LitestreamSupervisor) {}
+  constructor(private readonly supervisor: LitestreamSupervisor, private readonly options: LitestreamReplicationAdapterOptions = {}) {}
 
   private key(databaseId: DatabaseId): string { return databaseId; }
   private state(databaseId: DatabaseId): EnrollmentState {
@@ -56,7 +86,28 @@ export class LitestreamReplicationAdapter implements ReplicationAdapter {
     return state;
   }
 
+  private certified(replicaConfig?: JsonObject): boolean {
+    return isCertifiedLitestreamConformanceEvidence(this.options.certifiedConformanceEvidence)
+      || isCertifiedLitestreamConformanceEvidence(replicaConfig?.certifiedConformanceEvidence);
+  }
+
+  private requireCertified(operation: string, databaseId?: DatabaseId): void {
+    if (this.certified()) return;
+    if (databaseId !== undefined && this.states.get(this.key(databaseId))?.certified === true) return;
+    throw uncertified(operation);
+  }
+
+  private requireCertifiedForPurge(replicaLocator: JsonObject): void {
+    if (this.certified()) return;
+    for (const state of this.states.values()) {
+      if (state.certified && canonicalJson(state.locator) === canonicalJson(replicaLocator)) return;
+    }
+    throw uncertified("purge");
+  }
+
   async enrollReplica(databaseId: DatabaseId, localPath: SafePath, replicaConfig: JsonObject): Promise<ReplicaEnrollment> {
+    const certified = this.certified(replicaConfig);
+    if (!certified) throw uncertified("enroll");
     const proof = replicaConfig.ownershipCommitEvidence as JsonObject | undefined;
     if (proof?.committed !== true || typeof proof.ownerEpoch !== "string" || typeof proof.generation !== "string") {
       throw unavailable("Litestream enrollment requires post-commit ownership evidence; out-of-band DR is uncertified without it");
@@ -72,17 +123,19 @@ export class LitestreamReplicationAdapter implements ReplicationAdapter {
     }
     const locator = await this.supervisor.startReplica(databaseId, localPath, replicaConfig);
     this.states.set(this.key(databaseId), {
-      databaseId, localPath, replicaConfig, locator, generation: proof.generation, ownerEpoch: proof.ownerEpoch, paused: false, detached: false,
+      databaseId, localPath, replicaConfig, locator, generation: proof.generation, ownerEpoch: proof.ownerEpoch, certified, paused: false, detached: false,
     });
     return { databaseId, replicaLocator: locator };
   }
 
   async getReplicaPosition(databaseId: DatabaseId): Promise<ReplicaPosition> {
+    this.requireCertified("position", databaseId);
     this.state(databaseId);
     return { databaseId, position: await this.supervisor.position(databaseId) };
   }
 
   async waitForReplicaBarrier(databaseId: DatabaseId, writeFence: WriteFence): Promise<ReplicaBarrierReport> {
+    this.requireCertified("barrier", databaseId);
     const state = this.state(databaseId);
     const position = await this.supervisor.position(databaseId);
     const fenceSequence = writeFence.fenceSequence.toString();
@@ -99,6 +152,7 @@ export class LitestreamReplicationAdapter implements ReplicationAdapter {
   }
 
   async pauseReplica(databaseId: DatabaseId, reason: string): Promise<ReplicaPauseReport> {
+    this.requireCertified("pause", databaseId);
     const state = this.state(databaseId);
     const evidence = await this.supervisor.stopReplica(databaseId, reason);
     state.paused = true;
@@ -106,6 +160,7 @@ export class LitestreamReplicationAdapter implements ReplicationAdapter {
   }
 
   async resumeReplica(databaseId: DatabaseId): Promise<void> {
+    this.requireCertified("resume", databaseId);
     const state = this.state(databaseId);
     if (state.detached) throw unavailable("detached Litestream replica cannot be resumed");
     if (state.paused) await this.supervisor.startReplica(databaseId, state.localPath, { ...state.replicaConfig, resumeAfterCertifiedPause: true });
@@ -113,6 +168,7 @@ export class LitestreamReplicationAdapter implements ReplicationAdapter {
   }
 
   async detachReplica(databaseId: DatabaseId, finalBarrier?: WriteFence): Promise<ReplicaDetachReport> {
+    this.requireCertified("detach", databaseId);
     const state = this.state(databaseId);
     if (finalBarrier !== undefined && !state.paused) {
       await this.waitForReplicaBarrier(databaseId, finalBarrier);
@@ -125,6 +181,7 @@ export class LitestreamReplicationAdapter implements ReplicationAdapter {
   }
 
   async purgeReplica(replicaLocator: JsonObject, purgeScope: string): Promise<ReplicaPurgeReceipt> {
+    this.requireCertifiedForPurge(replicaLocator);
     const evidence = await this.supervisor.purgeObjects(replicaLocator, purgeScope);
     if (evidence.purged === true) {
       for (const [key, state] of this.states.entries()) {
@@ -139,6 +196,7 @@ export class LitestreamReplicationAdapter implements ReplicationAdapter {
   }
 
   async checkpointReplicaAware(databaseId: DatabaseId, mode: string): Promise<CheckpointReport> {
+    this.requireCertified("checkpoint", databaseId);
     this.state(databaseId);
     const evidence = await this.supervisor.checkpoint(databaseId, mode);
     return { databaseId, mode, checkpointed: evidence.checkpointed === true, evidence };
@@ -146,6 +204,7 @@ export class LitestreamReplicationAdapter implements ReplicationAdapter {
 
   /** Guard required before using an external post-freeze final backup as movement evidence. */
   assertFinalBackupBoundary(databaseId: DatabaseId, report: ReplicaBarrierReport): void {
+    this.requireCertified("final-backup-boundary", databaseId);
     const state = this.state(databaseId);
     if (!report.reached && !state.paused && !state.detached) {
       throw barrier("post-freeze Litestream backup requires reached barrier evidence or pause/detach proof");

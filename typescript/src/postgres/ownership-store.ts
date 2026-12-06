@@ -371,11 +371,12 @@ export class PostgresOwnershipStore implements OwnershipStore {
     if (artifact.databaseId !== movement.databaseId) throw movementBlocked(op, "final artifact database lineage does not match movement");
     if (expectedManifest === undefined || artifact.manifestSha256 !== expectedManifest) throw movementBlocked(op, "final artifact manifest digest does not match catalog evidence");
     const metadata = artifact.locator.metadata ?? {};
+    const catalogCoverage = artifact.coverage ?? metadata.coverage;
     if (movement.kind === "restore-failover") {
       if (!["backup", "archive", "movement-final"].includes(artifact.purpose)) {
         throw transferFailed(op, "restore failover artifact purpose is not restorable backup/archive/final lineage");
       }
-      if (!["consistent-snapshot", "archive-point", "complete-post-freeze"].includes(String(metadata.coverage ?? ""))) {
+      if (!["consistent-snapshot", "archive-point", "complete-post-freeze"].includes(String(catalogCoverage ?? ""))) {
         throw transferFailed(op, "restore failover artifact coverage is not a validated restorable consistency point");
       }
       const rpo = movement.evidence?.rpoEvidence as JsonObject | undefined;
@@ -388,7 +389,7 @@ export class PostgresOwnershipStore implements OwnershipStore {
       return;
     }
     if (artifact.purpose !== "movement-final") throw transferFailed(op, "commit artifact is not a movement-final artifact");
-    if (metadata.coverage !== "complete-post-freeze" || metadata.movementId !== movement.movementId || metadata.writeFenceId !== movement.writeFenceId) {
+    if (catalogCoverage !== "complete-post-freeze" || metadata.movementId !== movement.movementId || metadata.writeFenceId !== movement.writeFenceId) {
       throw movementBlocked(op, "final artifact catalog evidence is not complete-post-freeze lineage for this movement and fence");
     }
   }

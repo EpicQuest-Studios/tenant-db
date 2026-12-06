@@ -347,6 +347,7 @@ export class SqliteTenantRuntime implements TenantDbRuntime {
       ...(schemaFingerprint === undefined ? {} : { schemaFingerprint: parseSchemaFingerprint(schemaFingerprint) }),
       state: "current",
       updatedAt: now(),
+      recordVersion: current.recordVersion + 1n,
     } as SchemaUnitRecord, callOptions);
   }
 

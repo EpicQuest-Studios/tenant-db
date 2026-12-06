@@ -5,7 +5,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { createPostgresControlPlaneRegistry, type PostgresControlPlaneRegistry } from "../../src/postgres/control-plane-registry.js";
 import { epochMillisecondsToTimestamp } from "../../src/core/timestamps.js";
 import { createUuidV7, parseDatabaseId, parseTenantId, parseTenantKey, type DatabaseId, type InstanceId, type TenantKey, type VirtualShardId } from "../../src/core/ids.js";
-import type { ArtifactRecord, InstanceRecord, TenantArtifactManifest } from "../../src/core/records.js";
+import { artifactRecordCodec, type ArtifactRecord, type InstanceRecord, type TenantArtifactManifest } from "../../src/core/records.js";
 import { OperatorFailoverPolicy, type RpoEvidence } from "../../src/controlplane/failover-policy.js";
 import { RestoreFailoverCoordinator, type RestoreFailoverDataPlane } from "../../src/controlplane/restore-failover.js";
 import { RegistryRecoveryWorkflow, type RegistryScanObservation } from "../../src/controlplane/registry-recovery.js";
@@ -48,6 +48,103 @@ async function seed(registry: PostgresControlPlaneRegistry): Promise<void> {
   } satisfies ArtifactRecord);
 }
 
+test("PG artifact rows written in Go shape decode through registry-core and ownership commit", { skip: databaseUrl === undefined ? "TENANTDB_PG_URL is unset" : false, timeout: 30000 }, async (t) => {
+  const { registry, admin, schema } = await isolatedRegistry(t);
+  await seed(registry);
+  const goArtifactId = "018cc251-f400-7000-8000-000000000634";
+  const goMovementId = "018cc251-f400-7000-8000-000000000635";
+  const writeFenceId = "018cc251-f400-7000-8000-000000000636";
+  const storedSha256 = "c".repeat(64);
+  const goDocument = {
+    artifactId: goArtifactId,
+    tenantKey,
+    databaseId,
+    purpose: "movement-final",
+    coverage: "complete-post-freeze",
+    state: "available",
+    locator: {
+      transport: "object-storage",
+      backend: "s3",
+      artifactId: goArtifactId,
+      key: `artifacts/${goArtifactId}.tdba`,
+      versionId: "object-version-1",
+      manifestKey: `artifacts/${goArtifactId}.manifest.json`,
+      manifestVersionId: "manifest-version-1",
+      metadata: {
+        purpose: "movement-final",
+        coverage: "complete-post-freeze",
+        movementId: goMovementId,
+        writeFenceId,
+        writeFenceSequence: "1",
+      },
+    },
+    manifestSha256: digest,
+    storedByteLength: "128",
+    storedSha256,
+    retentionClass: "movement",
+    createdAt: ts(),
+    validatedAt: ts(),
+    recordVersion: "1",
+  };
+  await admin.unsafe(
+    `INSERT INTO ${schema}.canonical_records(record_table,record_key,document,record_version) VALUES('artifact_records',$1,$2::jsonb,1)`,
+    [goArtifactId, JSON.stringify(goDocument)],
+  );
+
+  const decoded = await registry.canonicalStore.transaction(async (tx) => {
+    const record = await tx.readRecord("artifact_records", goArtifactId, artifactRecordCodec, true);
+    if (record === undefined) throw new Error("inserted Go-shaped artifact row is missing");
+    return record;
+  });
+  assert.equal(decoded.coverage, "complete-post-freeze");
+  assert.equal(decoded.storedByteLength, 128n);
+  assert.equal(decoded.storedSha256, storedSha256);
+
+  const placement = await registry.ownershipStore.getPlacement(databaseId);
+  await registry.ownershipStore.compareAndSwapPlacement(databaseId, placement.recordVersion, {
+    kind: "state-transition",
+    actorRef: "phase5-postgres-test",
+    reason: "arrange Go artifact commit",
+    expectedState: "active",
+    targetState: "quiesced",
+    patch: { activeMovementId: goMovementId, targetInstanceId: target, schemaFreezeId, writeFenceId, writeFenceSequence: "1" },
+  });
+  await registry.ownershipStore.createMovement({
+    movementId: goMovementId,
+    idempotencyKey: "go-shaped-artifact-commit",
+    databaseId,
+    shardId,
+    kind: "operator-move",
+    sourceInstanceId: source,
+    targetInstanceId: target,
+    sourceOwnerEpoch: 1n,
+    sourceParticipation: "participating-source",
+    state: "switching",
+    schemaFreezeId,
+    writeFenceId,
+    finalArtifactId: goArtifactId,
+    evidence: { finalArtifactCompletePostFreeze: true, targetVerificationComplete: true, finalArtifactSha256: digest },
+    createdAt: ts(),
+    updatedAt: ts(),
+    recordVersion: 1n,
+  }, "go-shaped-artifact-commit");
+  const arranged = await registry.ownershipStore.getPlacement(databaseId);
+  const committed = await registry.ownershipStore.commitMovement({
+    movementId: goMovementId,
+    expectedMovementRecordVersion: 1n,
+    expectedPlacementRecordVersion: arranged.recordVersion,
+    targetState: "active",
+    targetDataReadiness: "copy-verified",
+    finalArtifactId: goArtifactId,
+    finalManifestSha256: digest,
+    schemaFreezeId,
+    writeFenceId,
+    writeFenceSequence: 1n,
+  });
+  assert.equal(committed.movement.state, "completed");
+  assert.equal(committed.placement.ownerInstanceId, target);
+  assert.equal((await registry.tenantDirectory.getArtifactRecord(goArtifactId)).storedByteLength, 128n);
+});
 
 test("PG tenant creation serializes concurrent same-tenant incarnations with distinct tenant keys", { skip: databaseUrl === undefined ? "TENANTDB_PG_URL is unset" : false, timeout: 30000 }, async (t) => {
   const { registry, admin, schema } = await isolatedRegistry(t);

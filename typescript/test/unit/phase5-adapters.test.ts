@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { JsonObject } from "../../src/core/canonical-json.js";
+import { TenantDbError } from "../../src/core/errors.js";
 import type { DatabaseId, InstanceId } from "../../src/core/ids.js";
 import type { SafePath, WriteFence } from "../../src/core/ports.js";
 import { epochMillisecondsToTimestamp } from "../../src/core/timestamps.js";
@@ -19,7 +20,7 @@ test("operator failover policy rejects heartbeat suspicion and accepts high-assu
   assert.equal(policy.evaluateRestoreFailover({ ...base, attestation: { kind: "operator-approved", authorityRef: "op", proofRef: "proof", createdAt: ts(), reversible: false } }).permitted, true);
 });
 
-test("litestream adapter enforces post-commit enrollment, generation uniqueness, and pause/detach barrier proof", async () => {
+function litestreamFixture(): { readonly positions: Map<string, LitestreamObservedPosition>; readonly supervisor: LitestreamSupervisor } {
   const positions = new Map<string, LitestreamObservedPosition>();
   const supervisor: LitestreamSupervisor = {
     startReplica: async (databaseId) => ({ process: "litestream", databaseId }),
@@ -29,12 +30,54 @@ test("litestream adapter enforces post-commit enrollment, generation uniqueness,
     listObjects: async () => [],
     purgeObjects: async () => ({ purged: true }),
   };
+  return { positions, supervisor };
+}
+
+function litestreamFence(databaseId: DatabaseId): WriteFence {
+  return { fenceId: "018cc251-f400-7000-8000-000000000701", databaseId, ownerEpoch: 2n, fenceSequence: 7n, scope: "application-writes-and-tenantdb-content", state: "active", createdAt: ts() };
+}
+
+test("litestream adapter fails closed as uncertified out-of-band DR without conformance evidence", async () => {
+  const { supervisor } = litestreamFixture();
   const adapter = new LitestreamReplicationAdapter(supervisor);
+  const db = "db-litestream" as DatabaseId;
+  const fence = litestreamFence(db);
+  const ownershipConfig = { ownershipCommitEvidence: { committed: true, ownerEpoch: "2", generation: "g1" } };
+  const operations: ReadonlyArray<readonly [string, () => Promise<unknown>]> = [
+    ["enroll", () => adapter.enrollReplica(db, "/tmp/db" as SafePath, ownershipConfig)],
+    ["position", () => adapter.getReplicaPosition(db)],
+    ["barrier", () => adapter.waitForReplicaBarrier(db, fence)],
+    ["pause", () => adapter.pauseReplica(db, "movement freeze")],
+    ["resume", () => adapter.resumeReplica(db)],
+    ["detach", () => adapter.detachReplica(db, fence)],
+    ["purge", () => adapter.purgeReplica({ process: "litestream", databaseId: db }, "tenant")],
+    ["checkpoint", () => adapter.checkpointReplicaAware(db, "passive")],
+  ];
+  for (const [operation, invoke] of operations) {
+    await assert.rejects(invoke, (error: unknown) => {
+      assert.ok(error instanceof TenantDbError);
+      assert.equal(error.code, "REPLICATION_UNAVAILABLE");
+      assert.equal(error.details?.operation, operation);
+      assert.match(error.message, /uncertified out-of-band DR only/);
+      return true;
+    });
+  }
+  assert.throws(
+    () => adapter.assertFinalBackupBoundary(db, { reached: false }),
+    (error: unknown) => error instanceof TenantDbError && error.code === "REPLICATION_UNAVAILABLE" && /uncertified out-of-band DR only/.test(error.message),
+  );
+  assert.deepEqual((await adapter.ownedObjects("litestream-test")).objects, []);
+});
+
+test("certified litestream adapter enforces post-commit enrollment, generation uniqueness, and pause/detach barrier proof", async () => {
+  const { positions, supervisor } = litestreamFixture();
+  const certifiedConformanceEvidence: JsonObject = { certified: true, vectorSet: "phase5-litestream-replication", reportRef: "conformance/phase5-litestream.json" };
+  const adapter = new LitestreamReplicationAdapter(supervisor, { certifiedConformanceEvidence });
   const db = "db-litestream" as DatabaseId;
   await assert.rejects(() => adapter.enrollReplica(db, "/tmp/db" as SafePath, {}), /post-commit ownership evidence/);
   await adapter.enrollReplica(db, "/tmp/db" as SafePath, { ownershipCommitEvidence: { committed: true, ownerEpoch: "2", generation: "g1" } });
   await assert.rejects(() => adapter.enrollReplica("db-other" as DatabaseId, "/tmp/other" as SafePath, { ownershipCommitEvidence: { committed: true, ownerEpoch: "3", generation: "g1" } }), /two owners/);
-  const fence: WriteFence = { fenceId: "018cc251-f400-7000-8000-000000000701", databaseId: db, ownerEpoch: 2n, fenceSequence: 7n, scope: "application-writes-and-tenantdb-content", state: "active", createdAt: ts() };
+  const fence = litestreamFence(db);
   await assert.rejects(() => adapter.waitForReplicaBarrier(db, fence), /neither paused nor detached/);
   await adapter.pauseReplica(db, "movement freeze");
   const barrier = await adapter.waitForReplicaBarrier(db, fence);
@@ -42,6 +85,14 @@ test("litestream adapter enforces post-commit enrollment, generation uniqueness,
   assert.equal(barrier.evidence?.barrierMode, "pause-or-detach-proof");
   positions.set(db, { generation: "g1", index: "8", fenceSequence: "7", updatedAt: ts() });
   assert.equal((await adapter.waitForReplicaBarrier(db, fence)).reached, true);
+
+  const enrollmentCertifiedAdapter = new LitestreamReplicationAdapter(supervisor);
+  const enrollmentDb = "db-litestream-enrollment-evidence" as DatabaseId;
+  await enrollmentCertifiedAdapter.enrollReplica(enrollmentDb, "/tmp/enrollment-db" as SafePath, {
+    certifiedConformanceEvidence: { passed: true, vectorSet: "phase5-litestream-replication" },
+    ownershipCommitEvidence: { committed: true, ownerEpoch: "2", generation: "g2" },
+  });
+  assert.equal((await enrollmentCertifiedAdapter.getReplicaPosition(enrollmentDb)).databaseId, enrollmentDb);
 });
 
 test("kubernetes adapter validates RWOP exclusive storage affinity and produces termination attestation", async () => {

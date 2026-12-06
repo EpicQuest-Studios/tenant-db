@@ -3,7 +3,7 @@
 This example is an operational end-to-end demonstration of the Phase 5 `multi-vm-portable` composition:
 
 - `registry-postgres`: PostgreSQL 18 canonical tenant/ownership/instance registry shared by all nodes
-- `object-store`: pinned MinIO `RELEASE.2025-02-18T16-25-55Z` S3-compatible object store
+- `object-store`: digest-pinned RustFS `1.0.7` S3-compatible object store (the Docker Hub `minio/minio` repository is no longer pullable)
 - `tenantdb-a`, `tenantdb-b`, `tenantdb-c`: independent tenant-db instance processes, each with its own durable SQLite storage-affinity volume and target-agent HTTP endpoint
 
 Run from this directory:
@@ -15,7 +15,7 @@ docker compose up --build
 `tenantdb-a` acts as the demo leader. It:
 
 1. creates/migrates the shared PostgreSQL control-plane registry;
-2. creates the `tenantdb-artifacts` MinIO bucket;
+2. creates the `tenantdb-artifacts` RustFS bucket;
 3. provisions a real SQLite tenant database on instance A;
 4. runs a durable copy movement to instance B;
 5. freezes writes, creates a real canonical `tdba1` movement-final artifact through the dependency-free TypeScript SigV4 S3 backend, publishes immutable bytes at `artifacts/{artifactId}.tdba` plus the manifest sidecar `artifacts/{artifactId}.manifest.json`;

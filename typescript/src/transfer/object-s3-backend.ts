@@ -159,14 +159,22 @@ export class S3ObjectStoreBackend implements ObjectStoreBackend {
     return { url, canonicalUri: path, canonicalQuery: canonical, host };
   }
 
-  private sign(method: string, target: ReturnType<S3ObjectStoreBackend["objectUrl"]>, payloadHash: string, now: Date): Record<string, string> {
+  private sign(method: string, target: ReturnType<S3ObjectStoreBackend["objectUrl"]>, payloadHash: string, now: Date, extraHeaders: Record<string, string>): Record<string, string> {
     const amzDate = now.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
     const date = amzDate.slice(0, 8);
-    const signedHeaders = this.options.sessionToken === undefined
-      ? "host;x-amz-content-sha256;x-amz-date"
-      : "host;x-amz-content-sha256;x-amz-date;x-amz-security-token";
-    let canonicalHeaders = `host:${target.host}\nx-amz-content-sha256:${payloadHash}\nx-amz-date:${amzDate}\n`;
-    if (this.options.sessionToken !== undefined) canonicalHeaders += `x-amz-security-token:${this.options.sessionToken}\n`;
+    const headersToSign = new Map<string, string>([
+      ["host", target.host],
+      ["x-amz-content-sha256", payloadHash],
+      ["x-amz-date", amzDate],
+    ]);
+    if (this.options.sessionToken !== undefined) headersToSign.set("x-amz-security-token", this.options.sessionToken);
+    for (const [name, value] of Object.entries(extraHeaders)) {
+      const lowerName = name.toLowerCase();
+      if (lowerName !== "authorization") headersToSign.set(lowerName, value.trim().replace(/\s+/g, " "));
+    }
+    const signedHeaderNames = [...headersToSign.keys()].sort();
+    const canonicalHeaders = signedHeaderNames.map((name) => `${name}:${headersToSign.get(name)}\n`).join("");
+    const signedHeaders = signedHeaderNames.join(";");
     const canonicalRequest = [method, target.canonicalUri, target.canonicalQuery, canonicalHeaders, signedHeaders, payloadHash].join("\n");
     const scope = `${date}/${this.options.region}/s3/aws4_request`;
     const stringToSign = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${sha256Hex(new TextEncoder().encode(canonicalRequest))}`;
@@ -186,7 +194,7 @@ export class S3ObjectStoreBackend implements ObjectStoreBackend {
 
   private async request(method: string, key: string, query: Query, body: Uint8Array, headers: Record<string, string> = {}, stream = false): Promise<Response> {
     const target = this.objectUrl(key, query);
-    const signed = this.sign(method, target, sha256Hex(body), new Date());
+    const signed = this.sign(method, target, sha256Hex(body), new Date(), headers);
     const response = await fetch(target.url, {
       method,
       headers: { ...signed, ...headers },

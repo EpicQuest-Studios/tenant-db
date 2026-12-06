@@ -669,8 +669,9 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
           throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "final artifact manifest digest does not match catalog evidence" });
         }
         const metadata = artifact.locator.metadata ?? {};
+        const catalogCoverage = artifact.coverage ?? metadata.coverage;
         if (movement.kind === "restore-failover") {
-          if (!["consistent-snapshot", "archive-point", "complete-post-freeze"].includes(String(metadata.coverage ?? ""))) {
+          if (!["consistent-snapshot", "archive-point", "complete-post-freeze"].includes(String(catalogCoverage ?? ""))) {
             throw new TenantDbError("TRANSFER_FAILED", { op, backend: "registry", retryable: false, message: "restore failover artifact coverage is not a validated restorable consistency point" });
           }
           const rpo = movement.evidence?.rpoEvidence as JsonObject | undefined;
@@ -680,7 +681,7 @@ export class EmbeddedOwnershipStore implements OwnershipStore {
           if (artifact.purpose === "movement-final" && metadata.movementId !== undefined && metadata.movementId !== movement.movementId) {
             throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "restore failover movement-final artifact lineage belongs to another movement" });
           }
-        } else if (metadata.coverage !== "complete-post-freeze" || metadata.movementId !== movement.movementId || metadata.writeFenceId !== movement.writeFenceId) {
+        } else if (catalogCoverage !== "complete-post-freeze" || metadata.movementId !== movement.movementId || metadata.writeFenceId !== movement.writeFenceId) {
           throw new TenantDbError("MOVEMENT_BLOCKED", { op, backend: "registry", retryable: false, message: "final artifact catalog evidence is not complete-post-freeze lineage for this movement and fence" });
         }
       }

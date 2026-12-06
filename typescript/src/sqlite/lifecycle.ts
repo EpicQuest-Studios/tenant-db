@@ -279,7 +279,7 @@ export class SqliteLifecycleService {
     return { payloadPath: staging.databasePath, backupEvidence, validation };
   }
   private async catalogArtifact(tenant: TenantRecord, produced: Awaited<ReturnType<SqliteArtifactFactory["produce"]>>, retentionClass: string, retainUntil?: string): Promise<ArtifactRecord> {
-    return await this.options.runtime.directory.putArtifactRecord({ artifactId: produced.artifactId, tenantKey: tenant.tenantKey, databaseId: tenant.databaseId, purpose: produced.manifest.purpose, state: "available", locator: produced.locator, manifestSha256: tdba1ManifestSha256(produced.header), retentionClass, ...(retainUntil === undefined ? {} : { retainUntil }), createdAt: this.now(), validatedAt: this.now(), recordVersion: 1n } as ArtifactRecord);
+    return await this.options.runtime.directory.putArtifactRecord({ artifactId: produced.artifactId, tenantKey: tenant.tenantKey, databaseId: tenant.databaseId, purpose: produced.manifest.purpose, coverage: produced.manifest.coverage, state: "available", locator: produced.locator, manifestSha256: tdba1ManifestSha256(produced.header), storedByteLength: produced.manifest.storedByteLength, storedSha256: produced.manifest.storedSha256, retentionClass, ...(retainUntil === undefined ? {} : { retainUntil }), createdAt: this.now(), validatedAt: this.now(), recordVersion: 1n } as ArtifactRecord);
   }
 
   async archiveTenant(tenantId: TenantId, archiveOptions: ArchiveOptions, idempotencyKey: string, callOptions?: CallOptions): Promise<LifecycleResult> {
