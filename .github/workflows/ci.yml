@@ -206,6 +206,35 @@ jobs:
       - name: Diff normalized reports
         run: node .github/scripts/compare-sqlite2-reports.mjs /tmp/ts-sqlite2-report.json /tmp/go-sqlite2-report.json /tmp/ts-sqlite2-normalized.json /tmp/go-sqlite2-normalized.json
 
+
+  phase4-cross-language-tck:
+    name: Cross-language phase4 TCK report diff
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.15.0'
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache-dependency-path: go/go.sum
+      - name: Install and build TypeScript
+        working-directory: typescript
+        run: |
+          npm ci
+          npm run build
+      - name: Emit TypeScript phase4 report
+        run: |
+          node --input-type=module -e "import { writeFile } from 'node:fs/promises'; import { runPhase4VectorDirectory, phase4MachineReadableReportJson } from './typescript/dist/testing/index.js'; const report = await runPhase4VectorDirectory('spec/conformance/vectors/phase4'); await writeFile('/tmp/ts-phase4-report.json', phase4MachineReadableReportJson(report)); if (report.failed !== 0 || report.skipped !== 0) process.exit(1);"
+      - name: Emit Go phase4 report
+        working-directory: go
+        run: go run ./tck/cmd/phase4report -out /tmp/go-phase4-report.json ../spec/conformance/vectors/phase4
+      - name: Diff normalized reports
+        run: node .github/scripts/compare-phase4-reports.mjs /tmp/ts-phase4-report.json /tmp/go-phase4-report.json
+
   postgres-cross-language-tck:
     name: Cross-language postgres-3 TCK report diff
     runs-on: ubuntu-latest

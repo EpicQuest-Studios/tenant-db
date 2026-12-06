@@ -113,10 +113,10 @@ func ValidateForwardTransition(kind core.MovementKind, from, to core.MovementSta
 // non-authoritative even when bytes are byte-for-byte valid.
 func ValidateActivationArtifactPurpose(purpose core.ArtifactPurpose) error {
 	if purpose == core.ArtifactPurposeMovementPrefetch {
-		return core.NewError(core.ErrorCodeMovementBlocked, "transfer.activation", "prefetch artifacts are non-authoritative and cannot activate a target", false)
+		return core.NewError(core.ErrorCodeTransferFailed, "transfer.activation", "prefetch artifacts are non-authoritative and cannot activate a target", false)
 	}
 	if purpose != core.ArtifactPurposeMovementFinal {
-		return core.NewError(core.ErrorCodeMovementBlocked, "transfer.activation", "target activation requires the complete post-freeze final artifact", false)
+		return core.NewError(core.ErrorCodeTransferFailed, "transfer.activation", "target activation requires the complete post-freeze final artifact", false)
 	}
 	return nil
 }

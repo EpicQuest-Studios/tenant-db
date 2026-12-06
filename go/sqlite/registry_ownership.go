@@ -347,10 +347,10 @@ func validateMovementCommitEvidence(ctx context.Context, conn *sql.Conn, req cor
 		return err
 	}
 	if artifact.Purpose == core.ArtifactPurposeMovementPrefetch {
-		return blocked("prefetch artifacts are non-authoritative and can never activate a target")
+		return core.NewError(core.ErrorCodeTransferFailed, op, "prefetch artifacts are non-authoritative and can never activate a target", false).WithOwnerEpoch(placement.OwnerEpoch).WithRecordVersion(placement.RecordVersion)
 	}
 	if artifact.Purpose != core.ArtifactPurposeMovementFinal {
-		return blocked("commit artifact is not a movement-final artifact")
+		return core.NewError(core.ErrorCodeTransferFailed, op, "commit artifact is not a movement-final artifact", false).WithOwnerEpoch(placement.OwnerEpoch).WithRecordVersion(placement.RecordVersion)
 	}
 	if artifact.State != core.ArtifactStateAvailable && artifact.State != core.ArtifactStatePublished {
 		return blocked("final movement artifact is not validated/available")

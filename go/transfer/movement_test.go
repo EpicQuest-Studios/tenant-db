@@ -25,7 +25,7 @@ func TestCopyVerifyAndActivationPurpose(t *testing.T) {
 	if err := VerifyCopyEvidence(t.Context(), *evidence); !core.IsCode(err, core.ErrorCodeDatabaseCorrupt) {
 		t.Fatalf("corrupt verify err=%v", err)
 	}
-	if err := ValidateActivationArtifactPurpose(core.ArtifactPurposeMovementPrefetch); !core.IsCode(err, core.ErrorCodeMovementBlocked) {
+	if err := ValidateActivationArtifactPurpose(core.ArtifactPurposeMovementPrefetch); !core.IsCode(err, core.ErrorCodeTransferFailed) {
 		t.Fatalf("prefetch activation err=%v", err)
 	}
 	if err := ValidateActivationArtifactPurpose(core.ArtifactPurposeMovementFinal); err != nil {

@@ -69,11 +69,11 @@ func TestMovementCommitRejectsPrefetchArtifact(t *testing.T) {
 	placementRecord.TargetInstanceId = &movement.TargetInstanceId
 	placementRecord.ActiveMovementId = &movement.MovementId
 	placementRecord.RecordVersion++
-	if _, err := store.CompareAndSwapPlacement(ctx, dbid, 1, core.Transition{Evidence: core.JSONObject{"state": string(core.PlacementQuiesced), "writeFenceId": string(fence), "writeFenceSequence": seq, "schemaFreezeId": string(fence), "targetInstanceId": string(movement.TargetInstanceId), "activeMovementId": string(movement.MovementId)}}); err != nil {
+	if _, err := store.CompareAndSwapPlacement(ctx, dbid, 1, core.Transition{Evidence: core.JSONObject{"state": string(core.PlacementQuiesced), "writeFenceId": string(fence), "writeFenceSequence": seq, "schemaFreezeId": string(freeze), "targetInstanceId": string(movement.TargetInstanceId), "activeMovementId": string(movement.MovementId)}}); err != nil {
 		t.Fatal(err)
 	}
 	_, err = store.CommitMovement(ctx, core.MovementCommitRequest{MovementId: movement.MovementId, ExpectedMovementRecordVersion: 1, ExpectedPlacementRecordVersion: 2, TargetDataReadiness: core.DataReadinessCopyVerified, FinalArtifactId: &artifactID, WriteFenceId: &fence, WriteFenceSequence: &seq, SchemaFreezeId: &freeze, TargetState: core.PlacementActive})
-	if !core.IsCode(err, core.ErrorCodeMovementBlocked) {
+	if !core.IsCode(err, core.ErrorCodeTransferFailed) {
 		t.Fatalf("prefetch commit error=%v", err)
 	}
 }
