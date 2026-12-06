@@ -153,19 +153,41 @@ func chmodRestrictive(path string) error {
 	return os.Chmod(path, 0o600)
 }
 
-// QuarantineFileSet moves .db, .db-wal and .db-shm as one logical file set to
-// the canonical quarantine layout. quarantineID must already be random and
-// free of tenant identity. The source file set must be verifiably closed.
+// QuarantineFileSet moves the canonical .db, .db-wal and .db-shm file set as
+// one logical file set to the canonical quarantine layout. quarantineID must
+// already be random and free of tenant identity. The source file set must be
+// verifiably closed.
 func QuarantineFileSet(storageRoot string, shardID uint32, databaseID core.DatabaseId, quarantineID, reason string, operationID *core.OperationId) (*core.QuarantineRecord, error) {
-	if quarantineID == "" || strings.Contains(quarantineID, "/") || strings.Contains(quarantineID, "\\") || quarantineID == "." || quarantineID == ".." {
-		return nil, fmt.Errorf("invalid quarantine id")
-	}
 	source, err := CanonicalDatabasePath(storageRoot, shardID, databaseID)
 	if err != nil {
 		return nil, err
 	}
+	return QuarantineFileSetAtPath(storageRoot, source, databaseID, quarantineID, reason, operationID)
+}
+
+// QuarantineFileSetAtPath is the storage-URI-aware form of QuarantineFileSet.
+// The source path must still belong to the instance storage root; movement
+// placements may use a non-canonical relative database filename, but they may
+// never quarantine or mutate bytes outside the owning root. Rename and chmod
+// failures are returned rather than discarded because post-commit cleanup is a
+// durable recovery obligation.
+func QuarantineFileSetAtPath(storageRoot, sourcePath string, databaseID core.DatabaseId, quarantineID, reason string, operationID *core.OperationId) (*core.QuarantineRecord, error) {
+	if quarantineID == "" || strings.Contains(quarantineID, "/") || strings.Contains(quarantineID, "\\") || quarantineID == "." || quarantineID == ".." {
+		return nil, fmt.Errorf("invalid quarantine id")
+	}
 	root, err := canonicalStorageRoot(storageRoot)
 	if err != nil {
+		return nil, err
+	}
+	source, err := filepath.Abs(sourcePath)
+	if err != nil {
+		return nil, err
+	}
+	source = filepath.Clean(source)
+	if !withinRoot(root, source) {
+		return nil, fmt.Errorf("source path escapes storage root")
+	}
+	if err := rejectSymlinkComponents(root, source); err != nil {
 		return nil, err
 	}
 	qdir := filepath.Join(root, "sqlite", "quarantine", string(databaseID), quarantineID)
@@ -186,10 +208,19 @@ func QuarantineFileSet(storageRoot string, shardID uint32, databaseID core.Datab
 			return nil, err
 		}
 		dst := filepath.Join(qdir, filepath.Base(src))
+		if _, err := os.Lstat(dst); err == nil {
+			if err := os.Remove(dst); err != nil {
+				return nil, err
+			}
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
 		if err := os.Rename(src, dst); err != nil {
 			return nil, err
 		}
-		_ = chmodRestrictive(dst)
+		if err := chmodRestrictive(dst); err != nil {
+			return nil, err
+		}
 	}
 	if err := fsyncDir(filepath.Dir(source)); err != nil && !os.IsNotExist(err) {
 		return nil, err

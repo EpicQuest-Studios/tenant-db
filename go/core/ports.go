@@ -170,6 +170,13 @@ type ShardBatchCommitResult struct {
 	AlreadyCommitted bool               `json:"alreadyCommitted"`
 }
 
+// DirectProvisionedPlacementResult is the atomic target-placement/batch-item
+// result used to close redistribution provisioning races.
+type DirectProvisionedPlacementResult struct {
+	Placement PlacementRecord    `json:"placement"`
+	Batch     ShardMovementBatch `json:"batch"`
+}
+
 // MovementAbortRequest is the durable no-commit-proof abort/unfreeze contract.
 // It is deliberately outside the required OwnershipStore interface so simple
 // embedded stores can implement the smaller SPI; the reference local registry
@@ -248,6 +255,7 @@ type OwnershipStore interface {
 	AbortMovement(ctx context.Context, abortRequest MovementAbortRequest) (*MovementAbortResult, error)
 	CommitShardBatch(ctx context.Context, batchCommitRequest ShardBatchCommitRequest) (*ShardBatchCommitResult, error)
 	AbortShardBatch(ctx context.Context, batchAbortRequest ShardBatchAbortRequest) (*ShardBatchAbortResult, error)
+	CreateDirectProvisionedPlacement(ctx context.Context, record PlacementRecord, idempotencyKey string) (*DirectProvisionedPlacementResult, error)
 }
 
 type InstanceFilter struct {

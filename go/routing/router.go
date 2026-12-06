@@ -244,14 +244,26 @@ func (r *Router) MarkForwardedForTenant(tenantContext core.TenantContext, reques
 	return out
 }
 
-func (r *Router) ValidateForwarded(tenantContext core.TenantContext, requestMeta core.RequestMeta) bool {
-	if !requestMeta.Forwarded || requestMeta.ForwardingProof == "" {
-		return false
-	}
+func (r *Router) validateForwardedExact(tenantContext core.TenantContext, requestMeta core.RequestMeta) bool {
 	unmarked := requestMeta
 	unmarked.Forwarded = false
 	unmarked.ForwardingProof = ""
 	return hmac.Equal([]byte(requestMeta.ForwardingProof), []byte(r.marker(tenantContext, unmarked)))
+}
+
+func (r *Router) ValidateForwarded(tenantContext core.TenantContext, requestMeta core.RequestMeta) bool {
+	if !requestMeta.Forwarded || requestMeta.ForwardingProof == "" {
+		return false
+	}
+	if r.validateForwardedExact(tenantContext, requestMeta) {
+		return true
+	}
+	// MarkForwarded is the backward-compatible core.Router method and has no
+	// tenant parameter; it necessarily mints a tenant-unbound proof. Accept that
+	// legacy proof shape while still preferring/accepting the tenant-bound proof
+	// produced by MarkForwardedForTenant. Application authentication remains a
+	// separate required hook and is what authorizes the tenant identity.
+	return r.validateForwardedExact(core.TenantContext{}, requestMeta)
 }
 
 // InProcessForwardingAdapter is the narrow optional reference adapter for
@@ -259,10 +271,16 @@ func (r *Router) ValidateForwarded(tenantContext core.TenantContext, requestMeta
 // the body (it never buffers or retries), propagates cancellation, enforces
 // the explicit at-most-once forwarding marker, and authenticates internal
 // traffic before invoking the endpoint handler exactly once.
+type forwardingProofValidator interface {
+	ValidateForwarded(core.TenantContext, core.RequestMeta) bool
+}
+
 type InProcessForwardingAdapter struct {
-	mu           sync.RWMutex
-	handlers     map[string]InProcessHandler
-	authenticate InProcessForwardingAuthenticator
+	mu              sync.RWMutex
+	handlers        map[string]InProcessHandler
+	authenticate    InProcessForwardingAuthenticator
+	proofValidator  forwardingProofValidator
+	consumedMarkers map[string]struct{}
 }
 
 type InProcessHandler func(context.Context, *core.ForwardingRequest) (*core.ForwardingResponse, error)
@@ -274,12 +292,29 @@ type InProcessForwardingAuthenticator func(context.Context, *core.ForwardingRequ
 
 type InProcessForwardingAdapterOptions struct {
 	Authenticate InProcessForwardingAuthenticator
+	// Router is the same trust-domain router whose MarkForwarded proof minted
+	// the request metadata. ForwardOnce invokes Router.ValidateForwarded itself;
+	// the application authentication hook is additional and can never substitute
+	// for forwarding-marker validation.
+	Router *Router
+	// ForwardingSecret is a convenience for narrow tests/compositions that do
+	// not otherwise need a router instance. It uses the identical Router proof
+	// validation implementation and must be at least 16 bytes.
+	ForwardingSecret []byte
 }
 
 func NewInProcessForwardingAdapter(options ...InProcessForwardingAdapterOptions) *InProcessForwardingAdapter {
-	adapter := &InProcessForwardingAdapter{handlers: make(map[string]InProcessHandler)}
+	adapter := &InProcessForwardingAdapter{handlers: make(map[string]InProcessHandler), consumedMarkers: make(map[string]struct{})}
 	if len(options) > 0 {
 		adapter.authenticate = options[0].Authenticate
+		switch {
+		case options[0].Router != nil:
+			adapter.proofValidator = options[0].Router
+		case len(options[0].ForwardingSecret) >= 16:
+			// ValidateForwarded does not use placement resolution, so a secret-only
+			// Router value is sufficient for this adapter's authentication boundary.
+			adapter.proofValidator = &Router{secret: append([]byte(nil), options[0].ForwardingSecret...)}
+		}
 	}
 	return adapter
 }
@@ -310,6 +345,19 @@ func (a *InProcessForwardingAdapter) ForwardOnce(ctx context.Context, request co
 	if !request.MarkedForwarded && !request.Metadata.Forwarded {
 		return nil, core.NewError(core.ErrorCodeOwnerMoved, "routing.forwardOnce", "forwarding request lacks the explicit at-most-once forwarding marker", false)
 	}
+	if !request.Metadata.Forwarded || a.proofValidator == nil || !a.proofValidator.ValidateForwarded(request.TenantContext, request.Metadata) {
+		return nil, core.NewError(core.ErrorCodeTenantUnauthorized, "routing.forwardOnce", "forwarding marker is missing or fails tamper-evident authentication proof validation", false)
+	}
+	markerKey := request.TargetEndpoint + "\x00" + request.Metadata.ForwardingProof
+	a.mu.Lock()
+	if _, replay := a.consumedMarkers[markerKey]; replay {
+		a.mu.Unlock()
+		return nil, core.NewError(core.ErrorCodeOwnerMoved, "routing.forwardOnce", "forwarding marker has already been consumed", false)
+	}
+	// Consumption is deliberately before application authentication and handler
+	// execution: forwarding is at-most-once, not at-most-once-success.
+	a.consumedMarkers[markerKey] = struct{}{}
+	a.mu.Unlock()
 	if a.authenticate == nil {
 		return nil, core.NewError(core.ErrorCodeTenantUnauthorized, "routing.forwardOnce", "internal forwarding authentication hook is required", false)
 	}

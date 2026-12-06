@@ -76,11 +76,19 @@ func ProvisionSQLiteQueryPhysicalShard(ctx context.Context, store core.Ownership
 // the batch activation barrier. Routing/admission must fail until the batch is
 // committed atomically; abort quarantines this evidence in the same registry tx.
 func PrepareDirectProvisionPlacement(ctx context.Context, store core.OwnershipStore, record core.PlacementRecord, batchID core.BatchId) (*core.PlacementRecord, error) {
-	if record.State != core.PlacementInactive && record.State != core.PlacementProvisioning {
-		return nil, core.NewError(core.ErrorCodeProvisioningBlocked, "controlplane.redistribution.directProvision", "direct-provisioned placement must start inactive/provisioning", false)
+	batch, err := store.GetShardMovementBatch(ctx, batchID)
+	if err != nil {
+		return nil, err
 	}
+	if record.ShardId < batch.FirstShardId || record.ShardId >= batch.FirstShardId+batch.ShardCount {
+		return nil, core.NewError(core.ErrorCodeProvisioningBlocked, "controlplane.redistribution.directProvision", "direct-provisioned placement shard is outside the batch range", false)
+	}
+	// Direct provisioning is target-only by construction. As in the reference
+	// controller, the batch barrier—not caller-supplied ownership evidence—
+	// determines the provisional owner and activation state.
+	record.OwnerInstanceId = batch.TargetInstanceId
 	record.ActivationBarrierBatchId = &batchID
-	record.DataReadiness = core.DataReadinessCopyVerified
+	record.State = core.PlacementInactive
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	record.UpdatedAt = now
 	if record.RecordVersion == 0 {
@@ -89,7 +97,11 @@ func PrepareDirectProvisionPlacement(ctx context.Context, store core.OwnershipSt
 	if err := record.Validate(); err != nil {
 		return nil, err
 	}
-	return store.CreatePlacement(ctx, record, "direct-placement:"+string(record.DatabaseId))
+	created, err := store.CreateDirectProvisionedPlacement(ctx, record, "direct-placement:"+string(record.DatabaseId))
+	if err != nil {
+		return nil, err
+	}
+	return &created.Placement, nil
 }
 
 // PlanRedistribution creates durable plan/batch records for canonical sqlite-
@@ -164,6 +176,23 @@ func PlanRedistribution(ctx context.Context, store core.OwnershipStore, namespac
 	return updatedPlan, batches, nil
 }
 
+func listAllMovementsForBatch(ctx context.Context, store core.OwnershipStore, batchID core.BatchId) ([]core.MovementRecord, error) {
+	out := make([]core.MovementRecord, 0)
+	cursor := ""
+	for {
+		limit := 500
+		page, err := store.ListMovements(ctx, core.MovementFilter{BatchId: &batchID}, core.PageRequest{Limit: &limit, Cursor: cursor})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, page.Items...)
+		if page.NextCursor == "" {
+			return out, nil
+		}
+		cursor = page.NextCursor
+	}
+}
+
 // ExecuteShardBatch executes copy movements, marks item completion, enters
 // completing, then uses the registry's single atomic shard-batch commit. Any
 // unreachable/unproven-dead source leaves the batch uncommitted and barriers in
@@ -173,43 +202,64 @@ func ExecuteShardBatch(ctx context.Context, store core.OwnershipStore, coordinat
 	if err != nil {
 		return nil, err
 	}
-	if starter, ok := store.(interface {
-		StartShardBatch(context.Context, core.BatchId, int64) (*core.ShardMovementBatch, error)
-	}); ok {
-		batch, err = starter.StartShardBatch(ctx, batchID, batch.RecordVersion)
-	} else {
-		err = core.NewError(core.ErrorCodeMovementBlocked, "controlplane.redistribution.executeBatch", "ownership store does not support atomic shard-batch start", false)
+	if batch.State == core.ShardMovementBatchPlanned {
+		if starter, ok := store.(interface {
+			StartShardBatch(context.Context, core.BatchId, int64) (*core.ShardMovementBatch, error)
+		}); ok {
+			batch, err = starter.StartShardBatch(ctx, batchID, batch.RecordVersion)
+		} else {
+			err = core.NewError(core.ErrorCodeMovementBlocked, "controlplane.redistribution.executeBatch", "ownership store does not support atomic shard-batch start", false)
+		}
+		if err != nil {
+			return nil, err
+		}
+	} else if batch.State != core.ShardMovementBatchExecuting {
+		return nil, core.NewError(core.ErrorCodeMovementBlocked, "controlplane.redistribution.executeBatch", "shard batch is not planned/executing", false).WithRecordVersion(batch.RecordVersion)
 	}
+	batchCoordinator, err := coordinator.ForTarget(ctx, batch.TargetInstanceId)
 	if err != nil {
 		return nil, err
 	}
-	failed := false
+	movements, err := listAllMovementsForBatch(ctx, store, batchID)
+	if err != nil {
+		return nil, err
+	}
+	movementByDatabase := make(map[core.DatabaseId]core.MovementRecord)
+	for _, movement := range movements {
+		movementByDatabase[movement.DatabaseId] = movement
+	}
 	for i := range batch.Items {
 		item := &batch.Items[i]
 		if item.DirectProvisioned {
 			item.State = "direct-provisioned"
 			continue
 		}
-		result, moveErr := coordinator.MoveDatabase(ctx, item.DatabaseId, uint32(batch.FirstShardId), core.MovementKindRebalance, &batchID)
-		if moveErr != nil {
-			item.State = "failed"
-			failed = true
+		if item.State == "completed" && item.MovementId != nil {
 			continue
+		}
+		var result *core.MovementCommitResult
+		var moveErr error
+		if existing, ok := movementByDatabase[item.DatabaseId]; ok {
+			// Batch execution is crash-resumable: a durable movement owned by this
+			// batch is resumed rather than replaced by a second ownership attempt.
+			result, moveErr = batchCoordinator.RunMovement(ctx, existing.MovementId)
+		} else {
+			result, moveErr = batchCoordinator.MoveDatabase(ctx, item.DatabaseId, uint32(batch.FirstShardId), core.MovementKindRebalance, &batchID)
+		}
+		if moveErr != nil {
+			return nil, core.WrapError(core.ErrorCodeMovementBlocked, "controlplane.redistribution.executeBatch", "batch movement failed; batch remains executing and uncommitted for retry/abort", true, moveErr)
+		}
+		if result == nil || result.Movement.State != core.MovementCompleted {
+			return nil, core.NewError(core.ErrorCodeMovementBlocked, "controlplane.redistribution.executeBatch", "batch movement did not reach completed state", true)
 		}
 		item.MovementId = &result.Movement.MovementId
 		item.State = "completed"
 	}
-	state := core.ShardMovementBatchCompleting
-	if failed {
-		state = core.ShardMovementBatchFailed
-	}
-	items := append([]core.ShardMovementBatchItem(nil), batch.Items...)
-	batch, err = store.CompareAndSwapShardMovementBatch(ctx, batchID, batch.RecordVersion, core.Transition{TargetState: string(state), Evidence: core.JSONObject{"items": items}})
+	items := make([]core.ShardMovementBatchItem, len(batch.Items))
+	copy(items, batch.Items)
+	batch, err = store.CompareAndSwapShardMovementBatch(ctx, batchID, batch.RecordVersion, core.Transition{TargetState: string(core.ShardMovementBatchCompleting), Evidence: core.JSONObject{"items": items}})
 	if err != nil {
 		return nil, err
-	}
-	if failed {
-		return nil, core.NewError(core.ErrorCodeMovementBlocked, "controlplane.redistribution.executeBatch", "one or more batch movements failed; batch remains uncommitted", true).WithRecordVersion(batch.RecordVersion)
 	}
 	return store.CommitShardBatch(ctx, core.ShardBatchCommitRequest{BatchId: batchID, ExpectedBatchRecordVersion: batch.RecordVersion, ExpectedAssignmentGeneration: batch.AssignmentGeneration})
 }
@@ -289,10 +339,13 @@ type redistributionUnit struct {
 	items      []core.ShardMovementBatchItem
 }
 
+type MovementCoordinatorFactory func(core.InstanceId) (*MovementCoordinator, error)
+
 type RedistributionControllerConfig struct {
-	Ownership   core.OwnershipStore
-	Instances   core.InstanceDirectory
-	Coordinator *MovementCoordinator
+	Ownership            core.OwnershipStore
+	Instances            core.InstanceDirectory
+	Coordinator          *MovementCoordinator
+	CoordinatorForTarget MovementCoordinatorFactory
 }
 
 // RedistributionController persists deterministic minimal-movement plans before
@@ -617,7 +670,18 @@ func (c *RedistributionController) ExecutePlan(ctx context.Context, planID core.
 		return nil, core.NewError(core.ErrorCodeMovementBlocked, "controlplane.redistribution.executePlan", "movement coordinator is required", false)
 	}
 	for _, batchID := range plan.BatchIds {
-		if _, err := ExecuteShardBatch(ctx, c.cfg.Ownership, c.cfg.Coordinator, batchID); err != nil {
+		coordinator := c.cfg.Coordinator
+		if c.cfg.CoordinatorForTarget != nil {
+			batch, batchErr := c.cfg.Ownership.GetShardMovementBatch(ctx, batchID)
+			if batchErr != nil {
+				return nil, batchErr
+			}
+			coordinator, err = c.cfg.CoordinatorForTarget(batch.TargetInstanceId)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if _, err := ExecuteShardBatch(ctx, c.cfg.Ownership, coordinator, batchID); err != nil {
 			return nil, err
 		}
 	}

@@ -374,6 +374,145 @@ func max64(a, b int64) int64 {
 	return b
 }
 
+func directProvisionReadinessVerified(readiness core.DataReadiness) bool {
+	switch readiness {
+	case core.DataReadinessLocalReady, core.DataReadinessCopyVerified, core.DataReadinessRestoreVerified:
+		return true
+	default:
+		return false
+	}
+}
+
+// CreateDirectProvisionedPlacement atomically creates the inactive/provisioning
+// target placement and appends its directProvisioned item to the governing
+// shard batch. The two records must advance together: a placement without a
+// batch item could bypass commit validation, while a batch item without the
+// placement would make the batch permanently uncommitable.
+func (s *EmbeddedStore) CreateDirectProvisionedPlacement(ctx context.Context, record core.PlacementRecord, idempotencyKey string) (*core.DirectProvisionedPlacementResult, error) {
+	op := "sqlite.registry.createDirectProvisionedPlacement"
+	if err := record.Validate(); err != nil {
+		return nil, err
+	}
+	if err := record.State.Validate(); err != nil {
+		return nil, err
+	}
+	if err := record.DataReadiness.Validate(); err != nil {
+		return nil, err
+	}
+	var result *core.DirectProvisionedPlacementResult
+	err := s.writeTx(ctx, func(conn *sql.Conn) error {
+		blocked := func(message string, version int64) error {
+			return core.NewError(core.ErrorCodeRegistryConflict, op, message, false).WithBackend(core.ErrorBackendRegistry).WithRecordVersion(version)
+		}
+		if record.ActivationBarrierBatchId == nil {
+			return blocked("direct-provisioned placement lacks its activation barrier batch", record.RecordVersion)
+		}
+		batchID := *record.ActivationBarrierBatchId
+		batch, err := loadConnRecord[core.ShardMovementBatch](ctx, conn, "shard_movement_batches", string(batchID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return typedNotFound(core.ErrorCodeRegistryConflict, op, "activation barrier shard batch not found")
+		}
+		if err != nil {
+			return err
+		}
+		if batch.State != core.ShardMovementBatchPlanned && batch.State != core.ShardMovementBatchExecuting {
+			return blocked("direct provisioning requires a planned/executing shard batch", batch.RecordVersion)
+		}
+		if record.OwnerInstanceId != batch.TargetInstanceId || record.ShardId < batch.FirstShardId || record.ShardId >= batch.FirstShardId+batch.ShardCount {
+			return blocked("direct-provisioned placement does not belong to the batch target/range", batch.RecordVersion)
+		}
+		if record.State != core.PlacementInactive && record.State != core.PlacementProvisioning {
+			return blocked("direct-provisioned placement must start inactive/provisioning", record.RecordVersion)
+		}
+		if !directProvisionReadinessVerified(record.DataReadiness) {
+			return blocked("direct-provisioned placement must carry verified data readiness", record.RecordVersion)
+		}
+		plan, err := loadConnRecord[core.RedistributionPlan](ctx, conn, "redistribution_plans", string(batch.PlanId))
+		if err != nil {
+			return err
+		}
+		assignment, err := loadConnRecord[core.ShardAssignment](ctx, conn, "shard_assignments", assignmentKey(plan.NamespaceId, uint32(record.ShardId)))
+		if errors.Is(err, sql.ErrNoRows) {
+			return blocked("shard assignment barrier is missing for direct provisioning", 0)
+		}
+		if err != nil {
+			return err
+		}
+		if assignment.ActiveBatchId == nil || *assignment.ActiveBatchId != batch.BatchId || assignment.TargetInstanceId == nil || *assignment.TargetInstanceId != batch.TargetInstanceId {
+			return blocked("shard assignment barrier does not match direct provisioning", assignment.RecordVersion)
+		}
+
+		setRecordDefaults(&record)
+		if idempotencyKey == "" {
+			idempotencyKey = string(record.DatabaseId)
+		}
+		scope := "direct-placement:" + string(record.DatabaseId)
+		var existingTable, existingKey string
+		idemErr := conn.QueryRowContext(ctx, "SELECT record_table,record_key FROM _tenant_registry_idempotency WHERE scope=? AND idempotency_key=?", scope, idempotencyKey).Scan(&existingTable, &existingKey)
+		if idemErr == nil {
+			if existingTable != "placements" {
+				return blocked("direct-provision idempotency key resolved to a different record table", record.RecordVersion)
+			}
+			existing, loadErr := loadConnRecord[core.PlacementRecord](ctx, conn, existingTable, existingKey)
+			if loadErr != nil {
+				return loadErr
+			}
+			currentBatch, batchErr := loadConnRecord[core.ShardMovementBatch](ctx, conn, "shard_movement_batches", string(batchID))
+			if batchErr != nil {
+				return batchErr
+			}
+			result = &core.DirectProvisionedPlacementResult{Placement: *existing, Batch: *currentBatch}
+			return nil
+		}
+		if !errors.Is(idemErr, sql.ErrNoRows) {
+			return idemErr
+		}
+		if _, err := loadConnRecord[core.PlacementRecord](ctx, conn, "placements", string(record.DatabaseId)); err == nil {
+			return blocked("placement already exists", record.RecordVersion)
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		for _, item := range batch.Items {
+			if item.DatabaseId == record.DatabaseId {
+				return blocked("batch already contains database item", batch.RecordVersion)
+			}
+		}
+
+		placementJSON, err := encodeRecord(&record)
+		if err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, "INSERT INTO placements(record_key,record_json,record_version,state,updated_at_unix_ms) VALUES(?,?,?,?,?)", string(record.DatabaseId), placementJSON, recordVersionOf(&record), stateOf(&record), time.Now().UnixMilli()); err != nil {
+			return err
+		}
+
+		oldBatchVersion := batch.RecordVersion
+		batch.Items = append(append([]core.ShardMovementBatchItem(nil), batch.Items...), core.ShardMovementBatchItem{DatabaseId: record.DatabaseId, State: "completed", DirectProvisioned: true})
+		batch.UpdatedAt = nowMS()
+		batch.RecordVersion++
+		batchJSON, err := encodeRecord(batch)
+		if err != nil {
+			return err
+		}
+		update, err := conn.ExecContext(ctx, "UPDATE shard_movement_batches SET record_json=?,record_version=?,state=?,updated_at_unix_ms=? WHERE record_key=? AND record_version=?", batchJSON, recordVersionOf(batch), stateOf(batch), time.Now().UnixMilli(), string(batch.BatchId), oldBatchVersion)
+		if err != nil {
+			return err
+		}
+		if rows, _ := update.RowsAffected(); rows != 1 {
+			return casConflict(op, oldBatchVersion)
+		}
+		if _, err := conn.ExecContext(ctx, "INSERT INTO _tenant_registry_idempotency(scope,idempotency_key,record_table,record_key,created_at_unix_ms) VALUES(?,?,?,?,?)", scope, idempotencyKey, "placements", string(record.DatabaseId), time.Now().UnixMilli()); err != nil {
+			return err
+		}
+		result = &core.DirectProvisionedPlacementResult{Placement: record, Batch: *batch}
+		return nil
+	})
+	if err != nil {
+		return nil, classifyDriverError(op, err)
+	}
+	return result, nil
+}
+
 // CommitShardBatch atomically commits batch state, every virtual shard in the
 // batch range, and every direct-provision activation barrier governed by that
 // batch. For sqlite-query shardCount=G, all G assignments advance in the same
@@ -424,6 +563,25 @@ func (s *EmbeddedStore) commitShardBatchTx(ctx context.Context, conn *sql.Conn, 
 			if item.State != "direct-provisioned" && item.State != "completed" {
 				return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "direct-provisioned batch item is not complete", false).WithRecordVersion(batch.RecordVersion)
 			}
+			placement, err := loadConnRecord[core.PlacementRecord](ctx, conn, "placements", string(item.DatabaseId))
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "direct-provisioned batch item placement is missing", false).WithRecordVersion(batch.RecordVersion)
+			}
+			if err != nil {
+				return nil, err
+			}
+			if placement.OwnerInstanceId != batch.TargetInstanceId {
+				return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "direct-provisioned placement does not belong to the batch target", false).WithRecordVersion(batch.RecordVersion)
+			}
+			if placement.State != core.PlacementInactive && placement.State != core.PlacementProvisioning {
+				return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "direct-provisioned placement is not inactive/provisioning", false).WithRecordVersion(batch.RecordVersion)
+			}
+			if !directProvisionReadinessVerified(placement.DataReadiness) {
+				return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "direct-provisioned placement lacks verified data readiness", false).WithRecordVersion(batch.RecordVersion)
+			}
+			if placement.ActivationBarrierBatchId == nil || *placement.ActivationBarrierBatchId != batch.BatchId {
+				return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "direct-provisioned placement activation barrier does not match batch", false).WithRecordVersion(batch.RecordVersion)
+			}
 			continue
 		}
 		if item.MovementId == nil {
@@ -436,8 +594,8 @@ func (s *EmbeddedStore) commitShardBatchTx(ctx context.Context, conn *sql.Conn, 
 		if err != nil {
 			return nil, err
 		}
-		if movement.State != core.MovementCompleted || movement.BatchId == nil || *movement.BatchId != batch.BatchId || item.State != "completed" {
-			return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "batch item movement is not complete", false).WithRecordVersion(batch.RecordVersion)
+		if movement.State != core.MovementCompleted || movement.DatabaseId != item.DatabaseId || movement.TargetInstanceId != batch.TargetInstanceId || movement.BatchId == nil || *movement.BatchId != batch.BatchId || item.State != "completed" {
+			return nil, core.NewError(core.ErrorCodeMovementBlocked, op, "batch item movement is not complete for this item, batch, and target", false).WithRecordVersion(batch.RecordVersion)
 		}
 	}
 	for _, assignment := range assignments {
@@ -955,19 +1113,35 @@ func (s *EmbeddedStore) StartShardBatch(ctx context.Context, batchID core.BatchI
 			return err
 		}
 		now := nowMS()
+		installingBarrier := len(assignments) != 0 && assignments[0].ActiveBatchId == nil
 		for _, assignment := range assignments {
-			if assignment.OwnerInstanceId != batch.SourceInstanceId || assignment.Generation != batch.AssignmentGeneration || assignment.ActiveBatchId != nil {
+			if assignment.OwnerInstanceId != batch.SourceInstanceId || assignment.Generation != batch.AssignmentGeneration {
 				return core.NewError(core.ErrorCodeMovementBlocked, "sqlite.registry.startShardBatch", "assignment group does not match batch source/generation", false).WithRecordVersion(assignment.RecordVersion)
 			}
+			if installingBarrier {
+				if assignment.ActiveBatchId != nil || assignment.TargetInstanceId != nil || assignment.State != core.ShardAssignmentActive {
+					return core.NewError(core.ErrorCodeMovementBlocked, "sqlite.registry.startShardBatch", "assignment group is not uniformly available for batch barrier installation", false).WithRecordVersion(assignment.RecordVersion)
+				}
+				continue
+			}
+			// Redistribution planning may install the assignment barrier before execution
+			// so direct provisioning is race-free even while the batch is still planned.
+			// Starting the batch then validates that exact barrier lineage instead of
+			// installing a second, potentially different ownership intent.
+			if assignment.ActiveBatchId == nil || *assignment.ActiveBatchId != batch.BatchId || assignment.TargetInstanceId == nil || *assignment.TargetInstanceId != batch.TargetInstanceId || assignment.State != core.ShardAssignmentRedistributing {
+				return core.NewError(core.ErrorCodeMovementBlocked, "sqlite.registry.startShardBatch", "assignment group does not match batch barrier lineage", false).WithRecordVersion(assignment.RecordVersion)
+			}
 		}
-		for _, assignment := range assignments {
-			assignment.State = core.ShardAssignmentRedistributing
-			assignment.TargetInstanceId = &batch.TargetInstanceId
-			assignment.ActiveBatchId = &batch.BatchId
-			assignment.UpdatedAt = now
-			assignment.RecordVersion++
-			if err := putConnRecord(ctx, conn, "shard_assignments", assignmentKey(namespaceID, uint32(assignment.ShardId)), &assignment); err != nil {
-				return err
+		if installingBarrier {
+			for _, assignment := range assignments {
+				assignment.State = core.ShardAssignmentRedistributing
+				assignment.TargetInstanceId = &batch.TargetInstanceId
+				assignment.ActiveBatchId = &batch.BatchId
+				assignment.UpdatedAt = now
+				assignment.RecordVersion++
+				if err := putConnRecord(ctx, conn, "shard_assignments", assignmentKey(namespaceID, uint32(assignment.ShardId)), &assignment); err != nil {
+					return err
+				}
 			}
 		}
 		batch.State = core.ShardMovementBatchExecuting
