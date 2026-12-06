@@ -22,12 +22,12 @@ node standalone.mjs
 Expected output is a JSON object with `"ok": true`, the generated `databaseId`, `ownerInstanceId: "standalone-instance"`, and one row (`alpha`). The temporary root is deleted by default. To retain and inspect the state:
 
 ```sh
-TENANTDB_STANDALONE_ROOT=/tmp/tenantdb-standalone node standalone.mjs --keep
+TENANTDB_ROOT=/tmp/tenantdb-standalone node standalone.mjs --keep
 ls /tmp/tenantdb-standalone/controlplane/registry.db
-TENANTDB_STANDALONE_ROOT=/tmp/tenantdb-standalone node standalone.mjs
+TENANTDB_ROOT=/tmp/tenantdb-standalone node standalone.mjs
 ```
 
-The second invocation uses the same fixed idempotency key (`standalone-demo-provision-v1`) and returns the same tenant/database incarnation rather than duplicate-provisioning it.
+`TENANTDB_STANDALONE_ROOT` remains accepted as a backwards-compatible alias. The second invocation uses the same fixed idempotency key (`standalone-demo-provision-v1`) and returns the same tenant/database incarnation rather than duplicate-provisioning it; the example row insert is also idempotent, so both runs report exactly one `alpha` row.
 
 ## Validation commands
 

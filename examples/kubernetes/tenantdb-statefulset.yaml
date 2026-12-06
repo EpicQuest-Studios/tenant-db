@@ -45,6 +45,13 @@ spec:
         - name: tenantdb
           image: tenantdb-example:local
           imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -ec
+          args:
+            - >-
+              export TENANTDB_INCARNATION_ID="${TENANTDB_INCARNATION_ID}-`date +%s%N`";
+              exec node instance.mjs
           ports:
             - name: target-agent
               containerPort: 8080
@@ -53,12 +60,20 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
             - name: TENANTDB_INSTANCE_ID
               value: "$(POD_NAME)"
-            - name: TENANTDB_STORAGE_PATH
-              value: /var/lib/tenantdb/data
+            - name: TENANTDB_INCARNATION_ID
+              value: "$(POD_NAME)-$(POD_UID)"
+            - name: TENANTDB_STORAGE_AFFINITY
+              value: "file:///tenantdb-data/$(POD_NAME)"
             - name: TENANTDB_AGENT_PORT
               value: "8080"
+            - name: TENANTDB_PEER_URLS
+              value: "tenantdb-0=http://tenantdb-0.tenantdb-headless:8080,tenantdb-1=http://tenantdb-1.tenantdb-headless:8080,tenantdb-2=http://tenantdb-2.tenantdb-headless:8080"
             - name: TENANTDB_PG_URL
               valueFrom:
                 secretKeyRef:
@@ -66,25 +81,31 @@ spec:
                   key: postgres-url
             - name: TENANTDB_REGISTRY_SCHEMA
               value: tenantdb_registry
-            - name: TENANTDB_S3_ENDPOINT
+            - name: TENANTDB_OBJECT_STORE_ENDPOINT
               valueFrom:
                 configMapKeyRef:
                   name: tenantdb-deployment
-                  key: s3-endpoint
-            - name: TENANTDB_S3_REGION
-              value: us-east-1
-            - name: TENANTDB_S3_BUCKET
-              value: tenantdb-artifacts
-            - name: TENANTDB_S3_ACCESS_KEY_ID
+                  key: object-store-endpoint
+            - name: TENANTDB_OBJECT_STORE_REGION
+              valueFrom:
+                configMapKeyRef:
+                  name: tenantdb-deployment
+                  key: object-store-region
+            - name: TENANTDB_OBJECT_STORE_BUCKET
+              valueFrom:
+                configMapKeyRef:
+                  name: tenantdb-deployment
+                  key: object-store-bucket
+            - name: TENANTDB_OBJECT_STORE_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
                   name: tenantdb-deployment
-                  key: s3-access-key-id
-            - name: TENANTDB_S3_SECRET_ACCESS_KEY
+                  key: object-store-access-key
+            - name: TENANTDB_OBJECT_STORE_SECRET_KEY
               valueFrom:
                 secretKeyRef:
                   name: tenantdb-deployment
-                  key: s3-secret-access-key
+                  key: object-store-secret-key
           readinessProbe:
             tcpSocket:
               port: target-agent
@@ -105,7 +126,7 @@ spec:
               memory: 1Gi
           volumeMounts:
             - name: tenant-data
-              mountPath: /var/lib/tenantdb/data
+              mountPath: /tenantdb-data
   volumeClaimTemplates:
     - metadata:
         name: tenant-data

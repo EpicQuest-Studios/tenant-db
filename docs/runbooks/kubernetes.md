@@ -25,12 +25,13 @@ kubectl get pods,pvc -l app.kubernetes.io/name=tenantdb
 
 Important pod environment values are:
 
-- `POD_NAME` from the downward API;
+- `POD_NAME` and `POD_UID` from the downward API;
 - `TENANTDB_INSTANCE_ID=$(POD_NAME)` for stable logical instance identity;
-- `TENANTDB_STORAGE_PATH=/var/lib/tenantdb/data` on that pod's exclusive PVC;
+- a fresh `TENANTDB_INCARNATION_ID` derived from pod identity plus process-start evidence;
+- `TENANTDB_STORAGE_AFFINITY=file:///tenantdb-data/$(POD_NAME)` on that pod's exclusive PVC, which is mounted at `/tenantdb-data`;
 - `TENANTDB_PG_URL` and `TENANTDB_REGISTRY_SCHEMA` for shared control-plane authority;
-- object endpoint/bucket/region/access credentials for artifact transport;
-- `TENANTDB_AGENT_PORT=8080` behind the headless service.
+- `TENANTDB_OBJECT_STORE_ENDPOINT`, `TENANTDB_OBJECT_STORE_BUCKET`, `TENANTDB_OBJECT_STORE_REGION`, `TENANTDB_OBJECT_STORE_ACCESS_KEY`, and `TENANTDB_OBJECT_STORE_SECRET_KEY` for artifact transport;
+- `TENANTDB_AGENT_PORT=8080` and `TENANTDB_PEER_URLS` for target-agent communication behind the headless service.
 
 Production deployments must additionally configure authenticated/TLS target-agent communication and forwarding secrets through Kubernetes Secrets/external KMS.
 

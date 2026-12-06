@@ -62,6 +62,20 @@ jobs:
   go:
     name: Go ${{ matrix.go }}
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: tenantdb
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d tenantdb"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     strategy:
       fail-fast: false
       matrix:
@@ -98,12 +112,23 @@ jobs:
       - name: Go Phase 6 benchmarks
         working-directory: go
         shell: bash
+        env:
+          TENANTDB_PG_URL: postgres://postgres:postgres@127.0.0.1:55432/tenantdb
+          TENANTDB_PG_DESTRUCTIVE: "1"
         run: |
           mkdir -p ../benchmark-artifacts
+          benchmark_packages=(./sqlite ./controlplane ./routing)
+          if [ -n "${TENANTDB_PG_URL:-}" ]; then
+            benchmark_packages+=(./postgres)
+          fi
           set +e
-          go test ./sqlite ./controlplane ./routing -run '^$' -bench . -benchmem 2>&1 | tee ../benchmark-artifacts/go-phase6-benchmarks.txt
+          go test "${benchmark_packages[@]}" -run '^$' -bench . -benchmem 2>&1 | tee ../benchmark-artifacts/go-phase6-benchmarks.txt
           benchmark_status="${PIPESTATUS[0]}"
           set -e
+          if [ "${benchmark_status}" -eq 0 ] && [ -n "${TENANTDB_PG_URL:-}" ] && ! grep -q '^BenchmarkPostgres' ../benchmark-artifacts/go-phase6-benchmarks.txt; then
+            echo "postgres Phase 6 benchmarks did not produce benchmark measurements" >&2
+            exit 1
+          fi
           exit "${benchmark_status}"
       - name: Upload Go benchmark artifacts
         if: always()
